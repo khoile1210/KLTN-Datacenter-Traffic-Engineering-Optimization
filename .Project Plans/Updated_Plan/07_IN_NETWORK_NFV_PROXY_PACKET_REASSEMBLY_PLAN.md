@@ -43,10 +43,10 @@ Hệ thống NFV Proxy được triển khai dưới dạng một tiến trình 
 |  ├── Gom dữ liệu TCP vào bộ đệm dòng (Stream Buffer)                                              |
 |  ├── Cắt luồng thành từng khối Flowcell cố định: S_cell = 64 KB (~43 gói MSS 1460B)               |
 |  ├── Gắn tiêu đề Flowcell Header: [ Flow_ID (4B) | Seq_Cell (4B) | Payload (64KB) ]                |
-|  └── Rải Flowcell ra các Uplink Ports theo vector trọng số w = [w1, w2, w3, w4] từ GAT-PPO DRL    |
+|  └── Rải Flowcell ra các Uplink Ports (K=2 Agg Uplinks / K=4 Core Paths) theo vector w từ GAT-PPO  |
 +──────────────────────────────────────────────────┬────────────────────────────────────────────────+
                                                    │
-                                                   ▼ (Truyền phân tán qua 4 Spine switches)
+                                                   ▼ (Truyền phân tán qua 2 Agg / 2 Core switches)
                                                    │
 +──────────────────────────────────────────────────▼────────────────────────────────────────────────+
 | ACCESS SWITCH ĐÍCH (EGRESS SWITCH)                                                                |

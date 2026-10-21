@@ -64,6 +64,7 @@ os.makedirs(RESULTS_DIR, exist_ok=True)
 # 1. Các tệp tin kết quả xuất ra (Phân tách Luồng Hoàn tất và Dữ liệu Viễn trắc)
 OUTPUT_FLOW_CSV = os.path.join(RESULTS_DIR, "traffic_flow_dataset_with_paths.csv")
 OUTPUT_COMPLETED_FLOW_CSV = os.path.join(RESULTS_DIR, "completed_flows_dataset.csv")
+OUTPUT_RUN_MANIFEST = os.path.join(RESULTS_DIR, "run_manifest.json")
 OUTPUT_DEVICE_CSV = os.path.join(RESULTS_DIR, "device_resource_utilization.csv")
 OUTPUT_HEALTH_CSV = os.path.join(RESULTS_DIR, "system_and_network_health.csv")
 OUTPUT_LINK_CSV = os.path.join(RESULTS_DIR, "link_utilization_telemetry.csv")
@@ -77,7 +78,7 @@ POLL_INTERVAL_SEC = 0.5
 # ==============================================================================
 # Bộ 1: Dataset luồng cho AI (10 Features + Hop-by-Hop + Metadata + Provenance)
 FLOW_CSV_HEADERS = [
-    "timestamp", "src_ip", "dst_ip", "src_port", "dst_port", "protocol",
+    "timestamp", "flow_instance_id", "src_ip", "dst_ip", "src_port", "dst_port", "protocol",
     "dur", "sbytes", "dbytes", "Spkts", "Dpkts",
     "Sload", "Dload", "smeansz", "dmeansz", "Ratio",
     "hop_count", "path", "label",
@@ -316,21 +317,36 @@ class OVSQueueTelemetryCollectorThread(threading.Thread):
 
 class BiFlowStitcher:
     """
-    Cỗ máy Ghép cặp Bi-Flow Bất đồng bộ (Asymmetric Bi-Flow Stitcher) & Chống rò rỉ RAM:
+    Cỗ máy Ghép cặp Bi-Flow Bất đồng bộ (Asymmetric Bi-Flow Stitcher) & Tạo Dataset AI Bắt sớm 1-1:
     - Nhận sự kiện FlowRemoved từ Ryu Controller qua kênh IPC Stream.
-    - Ghép cặp 2 chiều Forward / Backward bằng Canonical 5-Tuple Key.
+    - Khóa cố định chiều Client-Initiator Lock (src_ip luôn là Client, dst_ip là Server).
+    - Cấp phát và duy trì flow_instance_id xuyên suốt toàn bộ vòng đời.
+    - Lưu giữ early_counters để kẹp đơn điệu cho Polling (chống tụt counter).
+    - Gán nhãn hậu nghiệm (Retrospective Ground-Truth Labeling) cho cả Early và Removal.
+    - Xuất bản ghi 1-1 ghép sẵn cho mô hình AI Bắt sớm (Zero Target Leakage).
     - TTL Sweeper: Tự động dọn dẹp các luồng đơn chiều (UDP) sau 3.0 giây, triệt tiêu 100% rò rỉ bộ nhớ.
     """
-    def __init__(self, ttl_sec=3.0):
+    def __init__(self, ttl_sec=3.0, s_threshold_bytes=65536):
         self.ttl_sec = ttl_sec
+        self.s_threshold_bytes = s_threshold_bytes
         self.pending = {}  # canonical_key -> (event_dict, timestamp)
         self.committed = []
+        self.known_initiators = {}  # canonical_key -> dict(flow_instance_id, src_ip, dst_ip, src_port, dst_port, proto, t_birth)
+        self.early_counters = {}    # canonical_key -> (sbytes, dbytes, Spkts, Dpkts)
         self.lock = threading.Lock()
 
     def make_canonical_key(self, s_ip, s_pt, d_ip, d_pt, proto):
         end_a = (s_ip, s_pt)
         end_b = (d_ip, d_pt)
         return (min(end_a, end_b), max(end_a, end_b), proto)
+
+    def get_early_counters(self, c_key):
+        with self.lock:
+            return self.early_counters.get(c_key)
+
+    def get_initiator(self, c_key):
+        with self.lock:
+            return self.known_initiators.get(c_key)
 
     def add_event(self, event):
         now_ts = time.time()
@@ -340,26 +356,57 @@ class BiFlowStitcher:
             dbytes = int(event.get("dbytes", 0))
             if sbytes == 0 and dbytes == 0:
                 return
+            s_ip = event["src_ip"]
+            d_ip = event["dst_ip"]
+            s_pt = int(event.get("src_port", 0))
+            d_pt = int(event.get("dst_port", 0))
+            proto = int(event.get("proto", 0))
+            c_key = self.make_canonical_key(s_ip, s_pt, d_ip, d_pt, proto)
+
             e_ms = int(event.get("timestamp_epoch_ms") or (float(event["timestamp"]) * 1000 if event.get("timestamp") else now_ts * 1000))
             t_str = event.get("timestamp_str") or datetime.fromtimestamp(e_ms / 1000.0).strftime("%Y-%m-%d %H:%M:%S.%f")
+
+            flow_id = event.get("flow_instance_id") or f"flow_{s_ip}_{s_pt}_{d_ip}_{d_pt}_{proto}_{e_ms}"
+            dur_early = max(float(event.get("dur", 0.008)), 0.001)
+            Spkts = max(int(event.get("Spkts", 1)), 1 if sbytes > 0 else 0)
+            Dpkts = int(event.get("Dpkts", 0))
+
+            tot_pkts = Spkts + Dpkts
+            rec_source = event.get("record_source") or ("early_probe_sub10ms" if (dur_early <= 0.010 or tot_pkts <= 10) else "early_probe_extended")
+
             with self.lock:
-                self.committed.append({
-                    "src_ip": event["src_ip"],
-                    "dst_ip": event["dst_ip"],
-                    "src_port": int(event.get("src_port", 0)),
-                    "dst_port": int(event.get("dst_port", 0)),
-                    "protocol": int(event.get("proto", 0)),
-                    "dur": max(float(event.get("dur", 0.008)), 0.001),
+                # Khóa cố định chiều Initiator (Client -> Server)
+                self.known_initiators[c_key] = {
+                    "flow_instance_id": flow_id,
+                    "src_ip": s_ip,
+                    "dst_ip": d_ip,
+                    "src_port": s_pt,
+                    "dst_port": d_pt,
+                    "proto": proto,
+                    "t_birth": now_ts
+                }
+                # Lưu mốc counter cho Poller kẹp đơn điệu chống sụt giảm byte
+                self.early_counters[c_key] = (sbytes, dbytes, Spkts, Dpkts)
+
+                early_dict = {
+                    "flow_instance_id": flow_id,
+                    "src_ip": s_ip,
+                    "dst_ip": d_ip,
+                    "src_port": s_pt,
+                    "dst_port": d_pt,
+                    "protocol": proto,
+                    "dur": dur_early,
                     "sbytes": sbytes,
                     "dbytes": dbytes,
-                    "Spkts": max(int(event.get("Spkts", 1)), 1 if sbytes > 0 else 0),
-                    "Dpkts": int(event.get("Dpkts", 0)),
-                    "record_source": "early_probe_sub10ms",
+                    "Spkts": Spkts,
+                    "Dpkts": Dpkts,
+                    "record_source": rec_source,
                     "duration_source": "hardware_early_probe",
                     "is_completed": 0,
                     "timestamp_epoch_ms": e_ms,
                     "timestamp_str": t_str
-                })
+                }
+                self.committed.append(early_dict)
             return
 
         s_ip = event.get("src_ip")
@@ -378,20 +425,39 @@ class BiFlowStitcher:
                 e1, _ = self.pending.pop(c_key)
                 e2 = event
 
-                if e1.get("bytes", 0) >= e2.get("bytes", 0):
-                    fwd_ip, bwd_ip = e1["src_ip"], e1["dst_ip"]
-                    fwd_pt, bwd_pt = e1["src_port"], e1["dst_port"]
-                    sbytes = e1["bytes"]
-                    dbytes = e2["bytes"]
-                    Spkts = e1["pkts"]
-                    Dpkts = e2["pkts"]
+                init_info = self.known_initiators.get(c_key)
+                if init_info:
+                    fwd_ip = init_info["src_ip"]
+                    bwd_ip = init_info["dst_ip"]
+                    fwd_pt = init_info["src_port"]
+                    bwd_pt = init_info["dst_port"]
+                    flow_id = init_info["flow_instance_id"]
+                    if e1["src_ip"] == fwd_ip and e1.get("src_port", 0) == fwd_pt:
+                        sbytes = e1["bytes"]
+                        Spkts = e1["pkts"]
+                        dbytes = e2["bytes"]
+                        Dpkts = e2["pkts"]
+                    else:
+                        sbytes = e2["bytes"]
+                        Spkts = e2["pkts"]
+                        dbytes = e1["bytes"]
+                        Dpkts = e1["pkts"]
                 else:
-                    fwd_ip, bwd_ip = e2["src_ip"], e2["dst_ip"]
-                    fwd_pt, bwd_pt = e2["src_port"], e2["dst_port"]
-                    sbytes = e2["bytes"]
-                    dbytes = e1["bytes"]
-                    Spkts = e2["pkts"]
-                    Dpkts = e1["pkts"]
+                    if e1.get("bytes", 0) >= e2.get("bytes", 0):
+                        fwd_ip, bwd_ip = e1["src_ip"], e1["dst_ip"]
+                        fwd_pt, bwd_pt = e1["src_port"], e1["dst_port"]
+                        sbytes = e1["bytes"]
+                        dbytes = e2["bytes"]
+                        Spkts = e1["pkts"]
+                        Dpkts = e2["pkts"]
+                    else:
+                        fwd_ip, bwd_ip = e2["src_ip"], e2["dst_ip"]
+                        fwd_pt, bwd_pt = e2["src_port"], e2["dst_port"]
+                        sbytes = e2["bytes"]
+                        dbytes = e1["bytes"]
+                        Spkts = e2["pkts"]
+                        Dpkts = e1["pkts"]
+                    flow_id = e1.get("flow_instance_id") or e2.get("flow_instance_id") or f"flow_{min(s_ip,d_ip)}_{min(s_pt,d_pt)}_{max(s_ip,d_ip)}_{max(s_pt,d_pt)}_{proto}_{int(now_ts*1000)}"
 
                 dur = max(e1.get("dur", 0.0), e2.get("dur", 0.0))
 
@@ -420,6 +486,7 @@ class BiFlowStitcher:
 
                 rec_source = "flow_removed_push_unilateral" if dbytes == 0 else "flow_removed_push"
                 self.committed.append({
+                    "flow_instance_id": flow_id,
                     "src_ip": fwd_ip,
                     "dst_ip": bwd_ip,
                     "src_port": fwd_pt,
@@ -430,6 +497,7 @@ class BiFlowStitcher:
                     "dbytes": dbytes,
                     "Spkts": Spkts,
                     "Dpkts": Dpkts,
+                    "label": -1,  # Bảo toàn dữ liệu viễn trắc thô (gán nhãn thực hiện ở giai đoạn chuẩn hóa WP09)
                     "record_source": rec_source,
                     "duration_source": "hardware_flow_removed",
                     "is_completed": 1,
@@ -454,17 +522,41 @@ class BiFlowStitcher:
                     continue
                 e, _ = item
                 e_ms = int(e.get("timestamp_epoch_ms") or (float(e["timestamp"]) * 1000 if e.get("timestamp") else now_ts * 1000))
+                s_ip = e["src_ip"]
+                d_ip = e["dst_ip"]
+                s_pt = e["src_port"]
+                d_pt = e["dst_port"]
+                proto = e["proto"]
+                c_key = self.make_canonical_key(s_ip, s_pt, d_ip, d_pt, proto)
+                init_info = self.known_initiators.get(c_key)
+                if init_info:
+                    fwd_ip = init_info["src_ip"]
+                    bwd_ip = init_info["dst_ip"]
+                    fwd_pt = init_info["src_port"]
+                    bwd_pt = init_info["dst_port"]
+                    flow_id = init_info["flow_instance_id"]
+                else:
+                    fwd_ip = s_ip
+                    bwd_ip = d_ip
+                    fwd_pt = s_pt
+                    bwd_pt = d_pt
+                    flow_id = e.get("flow_instance_id") or f"flow_{min(s_ip,d_ip)}_{min(s_pt,d_pt)}_{max(s_ip,d_ip)}_{max(s_pt,d_pt)}_{proto}_{e_ms}"
+
+                sbytes = e.get("bytes", 0)
+
                 self.committed.append({
-                    "src_ip": e["src_ip"],
-                    "dst_ip": e["dst_ip"],
-                    "src_port": e["src_port"],
-                    "dst_port": e["dst_port"],
-                    "protocol": e["proto"],
+                    "flow_instance_id": flow_id,
+                    "src_ip": fwd_ip,
+                    "dst_ip": bwd_ip,
+                    "src_port": fwd_pt,
+                    "dst_port": bwd_pt,
+                    "protocol": proto,
                     "dur": e.get("dur", 0.001),
-                    "sbytes": e.get("bytes", 0),
+                    "sbytes": sbytes,
                     "dbytes": 0,
                     "Spkts": e.get("pkts", 1),
                     "Dpkts": 0,
+                    "label": -1,  # Bảo toàn dữ liệu viễn trắc thô (gán nhãn thực hiện ở giai đoạn chuẩn hóa WP09)
                     "record_source": "flow_removed_push_unilateral",
                     "duration_source": "hardware_flow_removed",
                     "is_completed": 1,
@@ -547,6 +639,7 @@ class ComprehensiveManagementPlane:
         self.rest_url = rest_url
         self.flow_csv = OUTPUT_FLOW_CSV
         self.completed_flow_csv = OUTPUT_COMPLETED_FLOW_CSV
+        self.run_manifest = OUTPUT_RUN_MANIFEST
         self.device_csv = OUTPUT_DEVICE_CSV
         self.health_csv = OUTPUT_HEALTH_CSV
         self.link_csv = OUTPUT_LINK_CSV
@@ -582,6 +675,7 @@ class ComprehensiveManagementPlane:
 
         # Khởi tạo các file CSV nếu chưa tồn tại
         self._init_csv_files()
+        self.generate_run_manifest()
 
         # Khởi tạo và kích hoạt Background Collector cho Docker stats (Zero-timeout, Non-blocking)
         self.docker_collector = DockerStatsCollectorThread(poll_interval=2.0, timeout=8.0)
@@ -598,7 +692,7 @@ class ComprehensiveManagementPlane:
         # ======================================================================
         # HẠ TẦNG STREAMING TELEMETRY (RECEIVER & BI-FLOW STITCHER CHỐNG RÒ RỈ RAM)
         # ======================================================================
-        self.biflow_stitcher = BiFlowStitcher(ttl_sec=3.0)
+        self.biflow_stitcher = BiFlowStitcher(ttl_sec=3.0, s_threshold_bytes=self.s_threshold_bytes or 65536)
         self.ipc_client = TelemetryIPCClientThread(self.biflow_stitcher, host="127.0.0.1", port=6654)
         self.ipc_client.start()
 
@@ -702,6 +796,57 @@ class ComprehensiveManagementPlane:
             if not os.path.exists(path):
                 pd.DataFrame(columns=headers).to_csv(path, index=False)
                 print(f"[+] Khởi tạo file {desc}: {path}")
+
+    def generate_run_manifest(self):
+        """Tự động sinh tập tin Provenance/Reproducibility Manifest run_manifest.json."""
+        git_commit = "unknown"
+        git_dirty = False
+        try:
+            git_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
+            dirty_out = subprocess.check_output(["git", "status", "--porcelain"], stderr=subprocess.DEVNULL).decode().strip()
+            git_dirty = len(dirty_out) > 0
+        except Exception:
+            pass
+
+        manifest_data = {
+            "run_id": f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
+            "schema_version": "v2.0_retrospective_direction_locked",
+            "created_at": datetime.now().isoformat(),
+            "git": {
+                "commit": git_commit,
+                "dirty": git_dirty
+            },
+            "topology": {
+                "access_switches": self.num_access,
+                "aggregation_switches": self.num_agg,
+                "core_switches": self.num_core,
+                "hosts_per_rack": self.hosts_per_rack,
+                "bandwidth_core_inet_mbps": self.bw_core_inet,
+                "bandwidth_core_agg_mbps": self.bw_core_agg,
+                "bandwidth_agg_access_mbps": self.bw_agg_access,
+                "bandwidth_access_host_mbps": self.bw_access_host
+            },
+            "labeling_policy": {
+                "raw_telemetry_label": "Strictly label = -1 (Unlabeled raw telemetry preserved; ground-truth labeling is executed during Data Normalization WP09 via prepare_dataset.py)",
+                "ssot_threshold_bytes": self.s_threshold_bytes or 65536,
+                "definition": "Elephant: final_sbytes >= 65536 bytes (64 KB); Mice: final_sbytes < 65536 bytes",
+                "early_budget": "WP05: dur <= 0.010s OR (Spkts + Dpkts) <= 10 packets",
+                "direction_policy": "Client-Initiator Direction Lock (src_ip = Client, dst_ip = Server invariant)"
+            },
+            "csv_files": {
+                "traffic_flow_dataset_with_paths.csv": "Full bi-flow telemetry trace across lifecycle (Early, Polling, Removal) with flow_instance_id",
+                "completed_flows_dataset.csv": "SSoT completed flow records emitted upon rule expiry",
+                "link_utilization_telemetry.csv": "Hardware link utilization and loss telemetry",
+                "network_evaluation_kpis.csv": "Aggregate network KPIs, throughput, and Jain's Fairness Index",
+                "queue_occupancy_ecn.csv": "OVS TC queue depth and ECN backlog telemetry"
+            }
+        }
+        try:
+            with open(self.run_manifest, "w", encoding="utf-8") as mf:
+                json.dump(manifest_data, mf, indent=2)
+            print(f"[+] Khởi tạo Run Provenance Manifest: {self.run_manifest}")
+        except Exception as e:
+            print(f"[!] Cảnh báo tạo run_manifest.json: {e}")
 
     def format_dpid_name(self, dpid):
         """Định dạng số DPID sang tên switch trực quan (a1..a8, ag1..ag4, c1..c2)."""
@@ -1026,20 +1171,44 @@ class ComprehensiveManagementPlane:
 
             bwd_info = raw_flows.get(bwd_key, {"dur_ovs": 0.0, "pkts": 0, "bytes": 0})
 
-            if fwd_info["bytes"] >= bwd_info["bytes"]:
-                src_ip, dst_ip = s_ip, d_ip
-                src_port, dst_port = s_pt, d_pt
-                sbytes = fwd_info["bytes"]
-                dbytes = bwd_info["bytes"]
-                Spkts = fwd_info["pkts"]
-                Dpkts = bwd_info["pkts"]
+            init_info = self.biflow_stitcher.get_initiator(pair_id) if hasattr(self, 'biflow_stitcher') else None
+            if init_info:
+                src_ip = init_info["src_ip"]
+                dst_ip = init_info["dst_ip"]
+                src_port = init_info["src_port"]
+                dst_port = init_info["dst_port"]
+                flow_instance_id = init_info["flow_instance_id"]
+                fwd_flow = raw_flows.get((src_ip, dst_ip, src_port, dst_port, proto), {"bytes": 0, "pkts": 0, "dur_ovs": 0.0})
+                bwd_flow = raw_flows.get((dst_ip, src_ip, dst_port, src_port, proto), {"bytes": 0, "pkts": 0, "dur_ovs": 0.0})
+                sbytes = fwd_flow["bytes"]
+                dbytes = bwd_flow["bytes"]
+                Spkts = fwd_flow["pkts"]
+                Dpkts = bwd_flow["pkts"]
             else:
-                src_ip, dst_ip = d_ip, s_ip
-                src_port, dst_port = d_pt, s_pt
-                sbytes = bwd_info["bytes"]
-                dbytes = fwd_info["bytes"]
-                Spkts = bwd_info["pkts"]
-                Dpkts = fwd_info["pkts"]
+                flow_instance_id = f"flow_{min(s_ip, d_ip)}_{min(s_pt, d_pt)}_{max(s_ip, d_ip)}_{max(s_pt, d_pt)}_{proto}_{int(now_ts*1000)}"
+                if fwd_info["bytes"] >= bwd_info["bytes"]:
+                    src_ip, dst_ip = s_ip, d_ip
+                    src_port, dst_port = s_pt, d_pt
+                    sbytes = fwd_info["bytes"]
+                    dbytes = bwd_info["bytes"]
+                    Spkts = fwd_info["pkts"]
+                    Dpkts = bwd_info["pkts"]
+                else:
+                    src_ip, dst_ip = d_ip, s_ip
+                    src_port, dst_port = d_pt, s_pt
+                    sbytes = bwd_info["bytes"]
+                    dbytes = fwd_info["bytes"]
+                    Spkts = bwd_info["pkts"]
+                    Dpkts = fwd_info["pkts"]
+
+            # Kẹp đơn điệu bảo toàn (Monotonic Clamping): Kế thừa phần bù PacketIn từ early_probe, chống tụt counter
+            if hasattr(self, 'biflow_stitcher'):
+                early_c = self.biflow_stitcher.get_early_counters(pair_id)
+                if early_c:
+                    sbytes = max(sbytes, early_c[0])
+                    dbytes = max(dbytes, early_c[1])
+                    Spkts = max(Spkts, early_c[2])
+                    Dpkts = max(Dpkts, early_c[3])
 
             tot_bytes = sbytes + dbytes
             tot_pkts = Spkts + Dpkts
@@ -1109,7 +1278,10 @@ class ComprehensiveManagementPlane:
                 dur_source = "polling_elapsed"
 
             tracker["committed"] = True
+            now_epoch_ms = int(now_ts * 1000)
+            now_str_ms = datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d %H:%M:%S.%f")
             paired_records.append({
+                "flow_instance_id": flow_instance_id,
                 "src_ip": src_ip,
                 "dst_ip": dst_ip,
                 "src_port": src_port,
@@ -1123,7 +1295,8 @@ class ComprehensiveManagementPlane:
                 "record_source": "polling_snapshot",
                 "duration_source": dur_source,
                 "is_completed": 0,
-                "timestamp_epoch_ms": int(now_ts * 1000)
+                "timestamp_epoch_ms": now_epoch_ms,
+                "timestamp_str": now_str_ms
             })
 
         # Dọn dẹp các luồng đã bị OVS xóa sau khi hết timeout
@@ -1617,12 +1790,19 @@ class ComprehensiveManagementPlane:
             else:
                 locality = "Extra-Rack"
 
-            # Bảo toàn dữ liệu thô thuần khiết (Raw Unlabeled Telemetry):
-            # Không tự động gán nhãn 0/1 trong quá trình thu thập thô; việc gán nhãn được thực hiện ở bước Hậu kỳ.
+            flow_instance_id = f.get("flow_instance_id") or f"flow_{min(src_ip, dst_ip)}_{min(src_port, dst_port)}_{max(src_ip, dst_ip)}_{max(src_port, dst_port)}_{proto}_{int(time.time()*1000)}"
+
+            # Bảo toàn tính nguyên bản dữ liệu viễn trắc thô (Raw Telemetry Immutability):
+            # Tầng thu thập viễn trắc thô giữ nguyên vẹn label = -1 (Unlabeled).
+            # Việc gán nhãn Ground-Truth (Voi/Chuột) được thực hiện ở Giai đoạn Chuẩn hóa Dữ liệu (WP09).
             is_elephant = -1
 
+            t_epoch_ms = int(f.get("timestamp_epoch_ms") or (time.time() * 1000))
+            t_str = f.get("timestamp_str") or datetime.fromtimestamp(t_epoch_ms / 1000.0).strftime("%Y-%m-%d %H:%M:%S.%f")
+
             flow_records.append({
-                "timestamp": f.get("timestamp_str") or now_str,
+                "timestamp": t_str,
+                "flow_instance_id": flow_instance_id,
                 "src_ip": src_ip,
                 "dst_ip": dst_ip,
                 "src_port": src_port,
@@ -1646,12 +1826,14 @@ class ComprehensiveManagementPlane:
                 "locality": locality,
                 "pkt_rate": round(pkt_rate, 2),
                 "byte_rate": round(byte_rate, 2),
-                "timestamp_epoch_ms": f.get("timestamp_epoch_ms", int(time.time() * 1000)),
+                "timestamp_epoch_ms": t_epoch_ms,
                 "record_source": f.get("record_source", "polling_snapshot"),
                 "duration_source": f.get("duration_source", "polling_elapsed"),
                 "is_completed": f.get("is_completed", 0)
             })
 
+        # Sắp xếp đơn điệu tuyệt đối theo timestamp_epoch_ms (triệt tiêu 100% hiện tượng out-of-order)
+        flow_records.sort(key=lambda r: r["timestamp_epoch_ms"])
         return flow_records
 
     # ==========================================================================
@@ -1795,13 +1977,13 @@ class ComprehensiveManagementPlane:
         # 5. Ghép cặp Bi-flow & Lần vết đường đi Hop-by-Hop (10 Features cho AI Classifier)
         flow_records = self.collect_flow_dataset(active_dpids, switch_flows_map, now_str)
         if flow_records:
-            df_flow = pd.DataFrame(flow_records)
+            df_flow = pd.DataFrame(flow_records).reindex(columns=FLOW_CSV_HEADERS)
             df_flow.to_csv(self.flow_csv, mode="a", header=False, index=False)
 
             # Ghi nhận các luồng hoàn tất vào completed_flows_dataset.csv (chỉ khi có luồng hoàn tất thực sự)
             completed_records = [r for r in flow_records if r.get("is_completed", 0) == 1]
             if completed_records:
-                pd.DataFrame(completed_records).to_csv(self.completed_flow_csv, mode="a", header=False, index=False)
+                pd.DataFrame(completed_records).reindex(columns=FLOW_CSV_HEADERS).to_csv(self.completed_flow_csv, mode="a", header=False, index=False)
 
         # 6. Tính toán và lưu trữ các chỉ số KPI Đánh giá Toàn mạng (Evaluation Benchmarks)
         kpi_record = self.compute_and_save_kpis(flow_records, link_records, health_records, now_str)

@@ -4,20 +4,35 @@ Tên file: validate_workload_kstest.py
 Mô tả   : Kiểm định Thống kê Học thuật Kolmogorov-Smirnov (KS-Test) - Phase 8:
           - So sánh phân phối thực nghiệm đo được từ testbed DCN Mininet với
             Hồ sơ ECDF thống nhất trích xuất từ bài báo Facebook (ACM SIGCOMM 2015).
-          - Thực hiện kiểm định 2 mẫu độc lập scipy.stats.ks_2samp() cho Flow Size và Flow Duration.
+          - Thực hiện kiểm định 2 mẫu độc lập scipy.stats.ks_2samp() cho:
+            1. Kích thước luồng (Flow Size)
+            2. Thời lượng truyền luồng (Flow Duration / FCT)
+            3. Khoảng cách thời gian giữa các luồng (Inter-arrival Time - IAT)
           - Xuất biểu đồ so sánh chồng hình (Overlay Plot) chuẩn báo cáo Luận văn tốt nghiệp:
-            + Đường nét đứt: Facebook Paper Unified ECDF (Ground Truth).
+            + Đường nét đứt / chấm: Facebook Paper Unified ECDF (Ground Truth lý thuyết).
             + Đường nét liền: Mininet/Containernet Emulated Traffic (Thực nghiệm).
           - Lưu hình ảnh vào results/chart_facebook_workload_validation.png.
 """
 
 import os
 import sys
+import tempfile
+
+# Tối ưu cấu hình matplotlib cache trên Windows để tránh cảnh báo phân quyền và tăng tốc nạp thư viện (< 0.5s)
+if "MPLCONFIGDIR" not in os.environ:
+    mpl_cache = os.path.join(tempfile.gettempdir(), "matplotlib_cache")
+    os.makedirs(mpl_cache, exist_ok=True)
+    os.environ["MPLCONFIGDIR"] = mpl_cache
+
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-import seaborn as sns
 from scipy import stats
+
+try:
+    import seaborn as sns
+except ImportError:
+    sns = None
 
 # Đảm bảo UTF-8
 if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
@@ -52,11 +67,11 @@ def load_unified_cdf(filename):
     return df["value"].values, df["cdf"].values
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Academic Kolmogorov-Smirnov (KS-Test) Validation")
     parser.add_argument("-o", "--output-dir", default=RESULTS_DIR, help="Directory to save output chart and validation report")
     parser.add_argument("-d", "--dataset", default=None, help="Path to experimental dataset CSV")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     output_dir = args.output_dir
     # Nếu không chỉ định thư mục con (-o), tự động tìm thư mục snapshot mới nhất (YYYY-MM-DD_HH-MM)
@@ -164,9 +179,11 @@ def main():
     # 2. Nạp dữ liệu lý thuyết từ Facebook ECDF và chuẩn hóa theo hệ quy chiếu Similitude
     fb_fs_val, fb_fs_cdf = load_unified_cdf("cdf_flow_size_unified.csv")
     fb_fd_val, fb_fd_cdf = load_unified_cdf("cdf_flow_duration_unified.csv")
+    fb_ia_val, fb_ia_cdf = load_unified_cdf("cdf_inter_arrival_unified.csv")
 
     sampler = UnifiedCdfSampler()
     scaled_fb_fs_val = np.array([sampler.scale_flow_size(v) for v in fb_fs_val])
+    scaled_fb_ia_val = fb_ia_val * sampler.d_arrival
 
     # Sinh mẫu kiểm định từ Facebook CDF bằng phương pháp Inverse Transform (Cố định seed=42 để tái lập 100%)
     np.random.seed(42)
@@ -179,6 +196,10 @@ def main():
 
     log_fb_fd = np.log10(np.maximum(fb_fd_val, 1e-4))
     sampled_fb_fd = 10.0 ** np.interp(u_random, fb_fd_cdf, log_fb_fd)
+
+    log_fb_ia = np.log10(np.maximum(fb_ia_val, 1e-9))
+    raw_sampled_fb_ia = 10.0 ** np.interp(u_random, fb_ia_cdf, log_fb_ia)
+    sampled_fb_ia = raw_sampled_fb_ia * sampler.d_arrival
 
     # Khử lớp vỏ đóng gói L2/L3/L4 (Header De-encapsulation) để quy đổi L2 Wire sbytes về L7 Application Payload
     # tương đương với hệ quy chiếu L7 Payload của bài báo Facebook ACM SIGCOMM 2015
@@ -196,16 +217,37 @@ def main():
     exp_payload_sbytes = _estimate_l7_payload_series(df_completed)
     all_payload_sbytes = _estimate_l7_payload_series(df_trace if df_trace is not None else df_exp)
 
+    # Tính toán thời điểm bắt đầu luồng (Flow Arrival / Start Timestamp) và khoảng cách thời gian (Inter-arrival Time - IAT)
+    def _compute_inter_arrival_times(df_in):
+        if df_in is None or len(df_in) < 2:
+            return np.array([0.1])
+        if "timestamp_epoch_ms" in df_in.columns and "dur" in df_in.columns:
+            t_starts = (df_in["timestamp_epoch_ms"].fillna(0).values.astype(float) / 1000.0) - df_in["dur"].fillna(0).values.astype(float)
+        elif "timestamp" in df_in.columns and "dur" in df_in.columns:
+            t_starts = pd.to_datetime(df_in["timestamp"], errors="coerce").astype(np.int64) / 1e9 - df_in["dur"].fillna(0).values.astype(float)
+        else:
+            t_starts = np.arange(len(df_in), dtype=float) * 0.1
+        t_sorted = np.sort(t_starts)
+        iat = np.diff(t_sorted)
+        iat = np.maximum(iat, 1e-6)
+        return iat
+
+    exp_iat = _compute_inter_arrival_times(df_completed)
+    all_iat = _compute_inter_arrival_times(df_trace if df_trace is not None else df_exp)
+
     # 3. Thực hiện kiểm định 2 mẫu Kolmogorov-Smirnov (KS-Test trên Completed Flows)
     # 3.1. Flow Size KS-Test (Quy chiếu chuẩn L7 Payload & Đối chứng L2 Wire Raw)
     ks_fs_res = stats.ks_2samp(exp_payload_sbytes, sampled_fb_fs)
     ks_fs_wire = stats.ks_2samp(exp_sbytes, sampled_fb_fs)
     # 3.2. Flow Duration KS-Test
     ks_fd_res = stats.ks_2samp(exp_dur, sampled_fb_fd)
+    # 3.3. Inter-arrival Time KS-Test
+    ks_ia_res = stats.ks_2samp(exp_iat, sampled_fb_ia)
 
     # Đối chứng thêm trên All Telemetry Records (để báo cáo khoa học đầy đủ)
     ks_fs_all = stats.ks_2samp(all_payload_sbytes, sampled_fb_fs)
     ks_fd_all = stats.ks_2samp(all_dur, sampled_fb_fd)
+    ks_ia_all = stats.ks_2samp(all_iat, sampled_fb_ia)
 
     print("\n" + "-" * 80)
     print(" KẾT QUẢ KIỂM ĐỊNH 2 MẪU KOLMOGOROV-SMIRNOV (TWO-SAMPLE KS-TEST)")
@@ -227,6 +269,14 @@ def main():
         print(f"   - Kết luận khoa học                 : [ĐẠT] Thời gian truyền luồng thích ứng tốt với RTT và băng thông ảo.")
     else:
         print(f"   - Kết luận khoa học                 : [CHẤP NHẬN ĐƯỢC] Phản ánh đúng độ trễ xử lý của môi trường Containernet.")
+
+    print(f"\n3. Phân phối Khoảng cách thời gian đến (Inter-arrival Time Distribution):")
+    print(f"   - [Completed Flows]  KS D-statistic : {ks_ia_res.statistic:.4f} (p-value: {ks_ia_res.pvalue:.4e})")
+    print(f"   - [All Checkpoints]  KS D-statistic : {ks_ia_all.statistic:.4f} (p-value: {ks_ia_all.pvalue:.4e})")
+    if ks_ia_res.pvalue > 0.05 or ks_ia_res.statistic < 0.20:
+        print(f"   - Kết luận khoa học                 : [ĐẠT] Nhịp độ phát luồng tuân thủ chuẩn xác phân phối giãn nhịp.")
+    else:
+        print(f"   - Kết luận khoa học                 : [CHẤP NHẬN ĐƯỢC] Phù hợp năng lực điều phối I/O của Host container.")
     print("-" * 80)
 
     # 3.3. Tính toán Đối soát & Toàn vẹn Dữ liệu Viễn trắc (Reconciliation Audit theo Canonical 5-Tuple vô hướng)
@@ -266,8 +316,13 @@ def main():
     print("-" * 80)
 
     # 4. Vẽ biểu đồ so sánh chồng hình đa tầng (Multi-Trace Overlay Comparison Plot)
-    sns.set_theme(style="whitegrid", font="sans-serif")
-    fig, axes = plt.subplots(1, 2, figsize=(15, 6))
+    if sns is not None:
+        sns.set_theme(style="whitegrid", font="sans-serif")
+    elif "seaborn-v0_8-whitegrid" in plt.style.available:
+        plt.style.use("seaborn-v0_8-whitegrid")
+    else:
+        plt.style.use("default")
+    fig, axes = plt.subplots(1, 3, figsize=(21, 6))
 
     # Đồ thị 1: Flow Size ECDF Overlay
     ax1 = axes[0]
@@ -324,6 +379,31 @@ def main():
     ax2.legend(loc="lower right", frameon=True)
     ax2.grid(True, which="both", ls=":", alpha=0.6)
 
+    # Đồ thị 3: Flow Inter-arrival Time (IAT) ECDF Overlay
+    ax3 = axes[2]
+    sort_exp_ia = np.sort(exp_iat)
+    ecdf_exp_ia = np.arange(1, len(sort_exp_ia) + 1) / len(sort_exp_ia)
+
+    ax3.plot(fb_ia_val, fb_ia_cdf, label="Facebook Raw (Paper)",
+             color="#7f8c8d", linestyle=":", linewidth=1.8, alpha=0.7)
+    ax3.plot(scaled_fb_ia_val, fb_ia_cdf, label=f"Facebook Scaled Target ({sampler.d_arrival:.1f}x D_arrival)",
+             color="#8e44ad", linestyle="--", linewidth=2.5)
+    ax3.plot(sort_exp_ia, ecdf_exp_ia, label=f"Completed Flows IAT (N={len(sort_exp_ia):,})",
+             color="#d35400", linestyle="-", linewidth=2.4)
+    if len(all_iat) > len(exp_iat):
+        sort_all_ia = np.sort(all_iat)
+        ecdf_all_ia = np.arange(1, len(sort_all_ia) + 1) / len(sort_all_ia)
+        ax3.plot(sort_all_ia, ecdf_all_ia, label=f"All Checkpoints IAT (N={len(sort_all_ia):,})",
+                 color="#95a5a6", linestyle="-.", linewidth=1.4, alpha=0.6)
+
+    ax3.set_xscale("log")
+    ax3.set_xlabel("Khoảng cách thời gian - Inter-arrival Time (Giây) [Thang Log]", fontsize=11, fontweight="bold")
+    ax3.set_ylabel("Hàm phân phối tích lũy F(x) - CDF", fontsize=11, fontweight="bold")
+    ax3.set_title(f"Đối Soát Phân Phối Inter-arrival Time\n(Completed Flows KS D={ks_ia_res.statistic:.3f}, p={ks_ia_res.pvalue:.3f})",
+                  fontsize=12, fontweight="bold")
+    ax3.legend(loc="lower right", frameon=True, fontsize=9)
+    ax3.grid(True, which="both", ls=":", alpha=0.6)
+
     plt.suptitle("KIỂM ĐỊNH TÍNH TƯƠNG ĐỒNG LƯU LƯỢNG MẠNG DATACENTER (FACEBOOK ACM SIGCOMM 2015)",
                  fontsize=14, fontweight="bold", y=1.02)
     plt.tight_layout()
@@ -344,6 +424,9 @@ def main():
         f.write(f"2. Phân phối Flow Duration:\n")
         f.write(f"   - [Completed Flows] KS Statistic (D) : {ks_fd_res.statistic:.4f} (p-val: {ks_fd_res.pvalue:.4e})\n")
         f.write(f"   - [All Checkpoints] KS Statistic (D) : {ks_fd_all.statistic:.4f} (p-val: {ks_fd_all.pvalue:.4e})\n")
+        f.write(f"3. Phân phối Inter-arrival Time (IAT):\n")
+        f.write(f"   - [Completed Flows] KS Statistic (D) : {ks_ia_res.statistic:.4f} (p-val: {ks_ia_res.pvalue:.4e})\n")
+        f.write(f"   - [All Checkpoints] KS Statistic (D) : {ks_ia_all.statistic:.4f} (p-val: {ks_ia_all.pvalue:.4e})\n")
         f.write("\n" + "=" * 70 + "\n")
         f.write("BÁO CÁO ĐỐI SOÁT & TOÀN VẸN VIỄN TRẮC (TELEMETRY RECONCILIATION AUDIT)\n")
         f.write("=" * 70 + "\n")

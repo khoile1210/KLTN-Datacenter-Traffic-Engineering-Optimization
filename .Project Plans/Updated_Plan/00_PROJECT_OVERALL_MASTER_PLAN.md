@@ -6,8 +6,8 @@
 > **Sinh viên thực hiện:** Lê Phan Tuấn Khôi (MSSV: MMTT2023_2), Ngô Mạnh Kiên (MSSV: MMTT2023_2)  
 > **Giảng viên hướng dẫn:** ThS. Nguyễn Khánh Thuật  
 > **Cố vấn Kiến trúc Kỹ thuật:** Senior SDN Architect (Gemini 4 Argon)  
-> **Phiên bản:** v4.5 (Kiến trúc Phân tầng 2 Miền Thời gian: Fast-Path Data Plane Reflex & Closed-Loop SDN-AI Governance)  
-> **Ngày cập nhật:** 2026-10-18  
+> **Phiên bản:** v4.6 (Kiến trúc Phân tầng 2 Miền Thời gian: Fast-Path Data Plane Reflex & Closed-Loop SDN-AI Governance)  
+> **Ngày cập nhật:** 2026-10-21  
 
 ---
 
@@ -40,8 +40,8 @@ Equal-Cost Multi-Path (ECMP) là chuẩn công nghiệp mặc định trên các
 |  - Tốc độ xử lý: Nano-giây đến Micro-giây tại OVS Datapath, Zero-PacketIn, Zero-Drop               |
 |                                                                                                    |
 |  [ MIỀN 2: SLOW-PATH SDN-AI CLOSED-LOOP GOVERNANCE (Seconds / Continuous) ]                        |
-|  - Đối tượng: Luồng Voi bền vững (Persistent Elephant Flows > 100KB, duration > 100ms)             |
-|  - Phát hiện sớm: Mô hình Machine Learning (XGBoost / LightGBM) suy luận dưới 1ms                 |
+|  - Đối tượng: Luồng Voi bền vững (Persistent Elephant Flows >= 64KB, chuẩn Presto SSoT)            |
+|  - Phát hiện sớm: Mô hình Machine Learning (XGBoost / LightGBM) suy luận dưới 1ms (Early Probe 8ms)|
 |  - Bẻ hướng: Ryu Controller cài luật Priority 1000 điều hướng vào cổng "proxy-int"                |
 |  - Cắt & Rải đa đường: Ingress NFV Proxy chia khối 64KB rải theo ma trận tỷ lệ GAT-PPO DRL        |
 |  - Tái sắp xếp: Egress NFV Proxy đệm và sắp xếp lại đúng TCP Seq Num (Out-of-Order = 0%)           |
@@ -64,13 +64,13 @@ flowchart TD
     end
 
     subgraph Tier2["📈 TẦNG 2: QUẢN TRỊ & GIÁM SÁT VI MÔ (MANAGEMENT & TELEMETRY PLANE)"]
-        MGMT["Management Engine (management_plane.py)<br/><i>(Docker Stats Async, Topo Graph, Path Tracing, 5 Tệp CSV)</i>"]
-        EBPF_Loader["eBPF Loader (ebpf_loader.py)<br/><i>(BCC / LLVM Kernel Hook Loader & Perf Ring Buffer Reader)</i>"]
-        EBPF_Kernel["Kernel C XDP/TC Hook (ebpf_telemetry.c)<br/><i>(Đo Microburst 10ms & Đếm nhãn ECN CE ip->tos & 0x03)</i>"]
+        MGMT["Management Engine (management_plane.py)<br/><i>(IPC Push + Polling 0.5s, Docker Stats Async, 7 Tệp CSV + Manifest)</i>"]
+        EBPF_Loader["eBPF Loader (ebpf_loader.py)<br/><i>(BCC / LLVM XDP Loader, Perf Ring Buffer & 3-Tier Fallback)</i>"]
+        EBPF_Kernel["Kernel C XDP Hook & Tracepoint (ebpf_telemetry.c)<br/><i>(XDP Ingress 10ms Microburst, FCT us, ECN CE & SoftIRQ Runtime)</i>"]
     end
 
     subgraph Tier3["🎮 TẦNG 3: ĐIỀU KHIỂN SDN (SDN CONTROL PLANE - RYU OPENFLOW 1.3)"]
-        Ryu_Controller["Ryu Controller (controller.py)<br/><i>(Debounce Discovery, Proxy ARP, Bi-flow Rules, Steering Priority 1000)</i>"]
+        Ryu_Controller["Ryu Controller (controller.py)<br/><i>(Debounce Discovery, Proxy ARP, Bi-flow idle=2s, Early Probe 8ms)</i>"]
         MultiTable["OpenFlow 1.3 Pipeline<br/><i>(Table 0: Classification, Priority 150/60 • Table 1: ECMP Priority 100)</i>"]
     end
 
@@ -96,9 +96,9 @@ Hệ thống kế hoạch cập nhật được phân chia thành 8 chuyên đ�
 | STT | Mã Kế Hoạch | Tên Chuyên Đề Kế Hoạch Chi Tiết | Trọng Tâm Công Nghệ & Cơ Sở Khoa Học | Trạng Thái |
 | :---: | :--- | :--- | :--- | :---: |
 | 1 | [`01_DATA_PLANE`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/01_DATA_PLANE_TOPOLOGY_INFRASTRUCTURE_PLAN.md) | **Hạ tầng Mạng 2-Cluster Clos & Phản xạ Data Plane ECN** | Clos Spine-Leaf, OVS Datapath, Ma trận đồng dạng 4 miền ($\alpha, \beta, \tau$), RED/ECN queue threshold $K=30\text{ KB}$, Mô hình hàng đợi $M/M/1/K$. | **Đã hoàn thành 100%** |
-| 2 | [`02_SDN_CONTROL`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/02_SDN_CONTROL_PLANE_OPENFLOW_PIPELINE_PLAN.md) | **Mặt phẳng Điều khiển Ryu & OpenFlow 1.3 Multi-Table** | Pipeline 2 bảng OpenFlow 1.3, Table 0 Bi-flow Priority 150, ECN CE Counter Priority 60, Table 1 ECMP Priority 100, LLDP Debounce, Proxy ARP. | **Đã hoàn thành 100%** |
-| 3 | [`03_TRAFFIC_ENGINE`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/03_UNIFIED_TRAFFIC_SIMULATION_ENGINE_PLAN.md) | **Động cơ Sinh tải Thống nhất Facebook DCN (SIGCOMM 2015)** | Hòa trộn ECDF lồi, Lấy mẫu biến đổi ngược $\log_{10}$, Piecewise Scaling, 4 cấp Locality, Dual Protocol (18.4% UDP, 81.6% TCP), Kiểm định KS-Test. | **Đã hoàn thành 100%** |
-| 4 | [`04_DEEP_TELEMETRY`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/04_DEEP_TELEMETRY_EBPF_MANAGEMENT_PLANE_PLAN.md) | **Giám sát Vi mô Toàn diện & In-Kernel eBPF Telemetry** | eBPF TC hook nano-giây, Perf Ring Buffer, Docker Stats đa luồng không timeout, Lần vết Hop-by-Hop đường đi, 5 tệp CSV dữ liệu thời gian thực. | **Đã hoàn thành 100%** |
+| 2 | [`02_SDN_CONTROL`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/02_SDN_CONTROL_PLANE_OPENFLOW_PIPELINE_PLAN.md) | **Mặt phẳng Điều khiển Ryu & OpenFlow 1.3 Multi-Table** | Pipeline 2 bảng OpenFlow 1.3, Table 0 Bi-flow Priority 150 (`idle_timeout=2s`), Coalesced Early Probe (`8ms`), ECN CE Priority 60, Table 1 ECMP Priority 100, LLDP Debounce, Proxy ARP. | **Đã hoàn thành 100%** |
+| 3 | [`03_TRAFFIC_ENGINE`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/03_UNIFIED_TRAFFIC_SIMULATION_ENGINE_PLAN.md) | **Động cơ Sinh tải Thống nhất Facebook DCN (SIGCOMM 2015)** | Hòa trộn phân vị Log-Quantile Barycenter $F_{\text{unified}}^{-1}(u)$, Lấy mẫu nghịch đảo $\log_{10}$, Piecewise Scaling ($S_{\text{threshold}}=64\text{KB}$), 4 cấp Locality, Dual Protocol (18.4% UDP, 81.6% TCP), Kiểm định KS-Test ($D=0.0858 \sim 0.0885$). | **Đã hoàn thành 100%** |
+| 4 | [`04_DEEP_TELEMETRY`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/04_DEEP_TELEMETRY_EBPF_MANAGEMENT_PLANE_PLAN.md) | **Giám sát Vi mô Toàn diện & In-Kernel eBPF Telemetry** | eBPF XDP hook nano-giây + SoftIRQ tracepoint, TCP Loopback IPC (`127.0.0.1:6654`), Docker Stats đa luồng, Lần vết Hop-by-Hop đường đi, 7 tệp CSV + `early_flow_classification_dataset.csv`. | **Đã hoàn thành 100%** |
 | 5 | [`05_AI_CLASSIFIER`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/05_AI_EARLY_FLOW_CLASSIFIER_PLAN.md) | **Tầng Học Máy: Phân loại Luồng Voi/Chuột Sớm Dưới 1ms** | XGBoost / LightGBM, Bộ 10 Features Bi-flow, Ngưỡng Ground-truth Pareto P90/P95, Ngân sách trễ $<1\text{ ms}$, $\text{F1-Score} > 92\%$, $\text{Recall} > 95\%$. | **Sẵn sàng triển khai** |
 | 6 | [`06_INTELLIGENT_ROUTING`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/06_INTELLIGENT_ROUTING_GAT_PPO_DRL_PLAN.md) | **Định tuyến Đa đường Thông minh (GAT + PPO DRL)** | Graph Attention Network nhúng topo, DRL PPO tối ưu tỷ lệ chia tải, Môi trường Gymnasium DCN, Hàm phần thưởng Bisection BW & Link Fairness. | **Sẵn sàng triển khai** |
 | 7 | [`07_NFV_PROXY`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/07_IN_NETWORK_NFV_PROXY_PACKET_REASSEMBLY_PLAN.md) | **Ứng dụng Nhúng NFV Proxy: Phân mảnh & Tái hợp TCP** | Access switch proxy-int, Flowcell Slicing 64KB theo tỷ lệ PPO, Egress Buffer tái tổ hợp theo TCP Seq Num, Triệt tiêu rủi ro Out-of-Order ($0\%$). | **Thiết kế chi tiết** |
@@ -121,21 +121,26 @@ c:\Users\USER\Desktop\SDN KLTN\
 │   ├── 05_AI_EARLY_FLOW_CLASSIFIER_PLAN.md
 │   ├── 06_INTELLIGENT_ROUTING_GAT_PPO_DRL_PLAN.md
 │   ├── 07_IN_NETWORK_NFV_PROXY_PACKET_REASSEMBLY_PLAN.md
-│   └── 08_PERFORMANCE_EVALUATION_ACADEMIC_BENCHMARK_PLAN.md
+│   ├── 08_PERFORMANCE_EVALUATION_ACADEMIC_BENCHMARK_PLAN.md
+│   ├── 09_DATA_NORMALIZATION_AND_FEATURE_ENGINEERING_PLAN.md
+│   └── 10_SCIENTIFIC_TERMINOLOGY_AND_REFERENCE_MANUAL.md
 │
 ├── controller/                                 [MẶT PHẲNG ĐIỀU KHIỂN & TELEMETRY ĐÃ HOÀN THIỆN]
-│   ├── controller.py                           <── WP2 (Ryu OpenFlow 1.3 Multi-Table Pipeline)
+│   ├── controller.py                           <── WP2 (Ryu OpenFlow 1.3 Multi-Table Pipeline & IPC Push)
 │   ├── spine_leaf_topo.py                      <── WP1 (Containernet Clos Topo & RED/ECN qdisc)
-│   ├── management_plane.py                     <── WP4 (Comprehensive Telemetry Engine)
+│   ├── management_plane.py                     <── WP4 (Comprehensive 5-Tier Telemetry Engine)
 │   ├── traffic_generator.py                    <── WP3 (Facebook Synthetic Traffic Generator)
-│   ├── unified_sampler.py                      <── WP3 (Mathematical Inverse ECDF Sampler)
+│   ├── unified_sampler.py                      <── WP3 (Mathematical Inverse ECDF Sampler - UnifiedCdfSampler)
 │   ├── microburst_generator.py                 <── WP1 & WP3 (Heavy Jitter / Ephemeral Microburst)
 │   ├── dcn_flow_engine.py                      <── WP3 (High-performance TCP/UDP Flow Socket)
-│   ├── ebpf_telemetry.c                        <── WP4 (Kernel-space eBPF / TC Network Hook)
-│   ├── ebpf_loader.py                          <── WP4 (BCC eBPF Userspace Loader)
+│   ├── ebpf_telemetry.c                        <── WP4 (Kernel-space eBPF XDP Hook & SoftIRQ Tracepoint)
+│   ├── ebpf_loader.py                          <── WP4 (BCC eBPF Userspace Loader with 3-Tier Fallback)
+│   ├── standardize_dataset_v2.py               <── WP5 & WP9 (1-to-1 Early Probe & Completed Flow Joiner)
+│   ├── validate_workload_kstest.py             <── WP3 & WP8 (Two-Sample KS-Test & L7 Payload De-encapsulation)
+│   ├── visualize_all_results.py                <── WP8 (300 DPI Academic Plotting & Summary Report Engine)
 │   ├── topology_config.json                    <── WP1 (Master IaC Infrastructure Schema)
 │   ├── traffic_config.json                     <── WP1 & WP3 (Traffic Matrix & ECN Settings)
-│   └── supply/                                 <── WP3 (Các script phân tích thống kê ECDF & KS-Test)
+│   └── supply/                                 <── WP3 (digitize_paper_plots.py, blend_cdfs.py)
 │
 ├── ml_engine/                                  [TẦNG HỌC MÁY & DRL ROUTING - SẴN SÀNG TRIỂN KHAI]
 │   ├── classifier/                             <── WP5 (Huấn luyện & Suy luận XGBoost / LightGBM)
@@ -147,12 +152,16 @@ c:\Users\USER\Desktop\SDN KLTN\
 ├── evaluate/                                   [KỊCH BẢN THỰC NGHIỆM ĐỐI SÁNH BENCHMARK]
 │   └── benchmark_scenarios.py                  <── WP8 (Chạy tự động 5 Kịch bản & Xuất Biểu đồ 300 DPI)
 │
-└── results/                                    [KHO DỮ LIỆU THỰC NGHIỆM & KẾT QUẢ ĐO LƯỜNG]
-    ├── traffic_flow_dataset_with_paths.csv     <── Bộ dữ liệu 10 features luồng phục vụ AI
-    ├── link_utilization_telemetry.csv          <── Telemetry băng thông từng liên kết thời gian thực
-    ├── device_resource_utilization.csv         <── Telemetry CPU/RAM/IO của Host và Switch OVS
-    ├── system_and_network_health.csv           <── Giám sát trạng thái TCAM và sức khỏe switch
-    └── network_evaluation_kpis.csv             <── Báo cáo các chỉ số học thuật (FCT, Loss, Goodput)
+└── results/                                    [KHO DỮ LIỆU THỰC NGHIỆM & KẾT QUẢ ĐO LƯỜNG (2026-10-20_15-10 & 17-56)]
+    ├── traffic_flow_dataset_with_paths.csv     <── 29 cột: Toàn bộ vết vòng đời luồng (79,979 dòng ở đợt 60p)
+    ├── completed_flows_dataset.csv             <── 29 cột: Luồng hoàn tất chuẩn SSoT (31,557 luồng ở đợt 60p)
+    ├── early_flow_classification_dataset.csv   <── 32 cột: Ghép 1-1 đặc trưng bắt sớm & nhãn Ground-Truth (31,557 mẫu)
+    ├── queue_occupancy_ecn.csv                 <── 9 cột: Độ sâu hàng đợi Linux TC & nhãn ECN CE (1,566,000 dòng)
+    ├── link_utilization_telemetry.csv          <── 12 cột: Băng thông từng liên kết thời gian thực (593,892 dòng)
+    ├── device_resource_utilization.csv         <── 14 cột: CPU/RAM/IO/TCAM của 33 Host và 14 Switch OVS (344,439 dòng)
+    ├── system_and_network_health.csv           <── 16 cột: Giám sát trạng thái TCAM và sức khỏe switch
+    ├── network_evaluation_kpis.csv             <── 12 cột: Báo cáo chỉ số học thuật (FCT, Loss, Jain's Index, Goodput)
+    └── microburst_client_ground_truth.csv      <── 11 cột: Nhật ký Ground-Truth client của các xung Microburst
 ```
 
 ---

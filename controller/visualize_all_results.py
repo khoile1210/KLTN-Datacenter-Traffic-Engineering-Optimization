@@ -13,6 +13,14 @@ Mô tả   : Sinh toàn bộ hệ thống biểu đồ trực quan hóa dữ li�
 
 import os
 import sys
+import tempfile
+
+# Tối ưu cấu hình matplotlib cache trên Windows để triệt tiêu cảnh báo phân quyền và tăng tốc nạp thư viện (< 0.5s)
+if "MPLCONFIGDIR" not in os.environ:
+    mpl_cache = os.path.join(tempfile.gettempdir(), "matplotlib_cache")
+    os.makedirs(mpl_cache, exist_ok=True)
+    os.environ["MPLCONFIGDIR"] = mpl_cache
+
 import json
 from datetime import datetime
 import numpy as np
@@ -36,13 +44,14 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESULTS_DIR = os.path.join(BASE_DIR, "results")
 
 if cli_args.output_dir:
-    TARGET_DIR = cli_args.output_dir
+    TARGET_DIR = os.path.abspath(cli_args.output_dir)
 else:
     NOW_STR = datetime.now().strftime("%Y-%m-%d_%H-%M")
     TARGET_DIR = os.path.join(RESULTS_DIR, NOW_STR)
     if os.path.exists(TARGET_DIR):
         NOW_STR = datetime.now().strftime("%Y-%m-%d_%H-%M_%S")
         TARGET_DIR = os.path.join(RESULTS_DIR, NOW_STR)
+    TARGET_DIR = os.path.abspath(TARGET_DIR)
 
 os.makedirs(TARGET_DIR, exist_ok=True)
 
@@ -53,6 +62,24 @@ plt.rcParams['axes.edgecolor'] = '#bdc3c7'
 plt.rcParams['axes.linewidth'] = 0.8
 
 
+def safe_savefig(out_path, **kwargs):
+    """Lưu biểu đồ an toàn, chống lỗi file lock trên Windows khi file đang mở xem."""
+    try:
+        plt.savefig(out_path, **kwargs)
+    except OSError:
+        alt_path = out_path.replace(".png", "_tmp.png")
+        try:
+            plt.savefig(alt_path, **kwargs)
+            try:
+                if os.path.exists(out_path):
+                    os.remove(out_path)
+            except Exception:
+                pass
+            os.replace(alt_path, out_path)
+        except Exception:
+            pass
+
+
 def move_csv_files_to_target():
     """Di chuyển toàn bộ các file CSV từ thư mục gốc results/ vào TARGET_DIR."""
     import shutil
@@ -61,7 +88,7 @@ def move_csv_files_to_target():
         return moved_files
     for fname in os.listdir(RESULTS_DIR):
         src_path = os.path.join(RESULTS_DIR, fname)
-        if os.path.isfile(src_path) and fname.lower().endswith(".csv"):
+        if os.path.isfile(src_path) and (fname.lower().endswith(".csv") or fname.lower() == "run_manifest.json"):
             dst_path = os.path.join(TARGET_DIR, fname)
             if os.path.abspath(src_path) != os.path.abspath(dst_path):
                 shutil.move(src_path, dst_path)
@@ -217,7 +244,7 @@ def plot_traffic_flows():
     plt.suptitle("ĐẶC TRƯNG LƯU LƯỢNG MẠNG (TRAFFIC FLOWS CHARACTERISTICS)", fontsize=14, fontweight="bold", y=0.99)
     plt.tight_layout()
     out_file = os.path.join(TARGET_DIR, "01_traffic_flows_characteristics.png")
-    plt.savefig(out_file, dpi=300, bbox_inches="tight")
+    safe_savefig(out_file, dpi=300, bbox_inches="tight")
     plt.close()
     print(f"  [+] Đã lưu: {out_file}")
 
@@ -312,7 +339,7 @@ def plot_device_resources():
     plt.suptitle("GIÁM SÁT TÀI NGUYÊN THIẾT BỊ & SWITCH OVS (DEVICE TELEMETRY)", fontsize=14, fontweight="bold", y=0.99)
     plt.tight_layout()
     out_file = os.path.join(TARGET_DIR, "02_device_resource_utilization.png")
-    plt.savefig(out_file, dpi=300, bbox_inches="tight")
+    safe_savefig(out_file, dpi=300, bbox_inches="tight")
     plt.close()
     print(f"  [+] Đã lưu: {out_file}")
 
@@ -359,7 +386,7 @@ def plot_link_utilization():
     plt.suptitle("VIỄN TRẮC ĐƯỜNG TRUYỀN & HIỆU SUẤT LIÊN KẾT (LINK TELEMETRY)", fontsize=14, fontweight="bold", y=1.02)
     plt.tight_layout()
     out_file = os.path.join(TARGET_DIR, "03_link_utilization_telemetry.png")
-    plt.savefig(out_file, dpi=300, bbox_inches="tight")
+    safe_savefig(out_file, dpi=300, bbox_inches="tight")
     plt.close()
     print(f"  [+] Đã lưu: {out_file}")
 
@@ -398,11 +425,45 @@ def plot_network_kpis():
     ax2.legend(loc='upper right', frameon=True)
     ax2.grid(True, ls=":", alpha=0.6)
     
-    # 3. Jain's Fairness Index
+    # 3. Jain's Fairness Index (Dual-Perspective: Link-Level Core ECMP & Flow-Level Elephant)
     ax3 = axes[1, 0]
-    ax3.plot(df['time_min'], df['jains_fairness_index'], color='#9b59b6', linewidth=1.6, label="Chỉ số Jain's Fairness")
+    
+    # 3.1. Phương án A: Link-Level Core ECMP Fairness (Lọc chu kỳ rảnh rỗi & Làm mịn Moving Average 30s)
+    if 'bisection_utilization_pct' in df.columns:
+        active_mask = df['bisection_utilization_pct'] > 0.05
+        df['jain_link_active'] = np.where(active_mask, df['jains_fairness_index'], np.nan)
+        df['jain_link_smooth'] = df['jain_link_active'].interpolate(limit=10).rolling(window=30, min_periods=3).mean()
+        ax3.plot(df['time_min'], df['jain_link_smooth'], color='#8e44ad', linewidth=2.0, label="PA A: Link-Level Core ECMP (Smoothed)")
+    else:
+        ax3.plot(df['time_min'], df['jains_fairness_index'], color='#8e44ad', linewidth=1.6, label="Chỉ số Jain's Fairness")
+
+    # 3.2. Phương án B: Flow-Level Fairness giữa các Luồng Voi (Contending Elephant Flows)
+    trace_path = resolve_csv_path("traffic_flow_dataset_with_paths.csv")
+    if os.path.exists(trace_path):
+        try:
+            df_tr = pd.read_csv(trace_path)
+            if 'sbytes' in df_tr.columns and 'Sload' in df_tr.columns:
+                df_tr['ts_sec'] = pd.to_datetime(df_tr['timestamp']).dt.floor('s')
+                elephants = df_tr[df_tr['sbytes'] >= 65536]
+                if len(elephants) > 0:
+                    def _jain_calc(sloads):
+                        if len(sloads) <= 1:
+                            return 1.0
+                        arr = sloads.values
+                        s1 = np.sum(arr)
+                        s2 = np.sum(arr ** 2)
+                        return (s1 ** 2) / (len(arr) * s2) if s2 > 0 else 1.0
+
+                    flow_jain = elephants.groupby('ts_sec')['Sload'].apply(_jain_calc).reset_index()
+                    flow_jain.columns = ['ts_sec', 'jain_flow']
+                    flow_jain['time_min'] = (flow_jain['ts_sec'] - df['timestamp'].iloc[0]).dt.total_seconds() / 60.0
+                    flow_jain['jain_flow_smooth'] = flow_jain['jain_flow'].rolling(window=30, min_periods=3).mean()
+                    ax3.plot(flow_jain['time_min'], flow_jain['jain_flow_smooth'], color='#d35400', linewidth=2.0, label="PA B: Flow-Level Elephant (Smoothed)")
+        except Exception:
+            pass
+
     ax3.axhline(y=1.0, color='#7f8c8d', linestyle='--', label='Công bằng tuyệt đối (1.0)')
-    ax3.set_ylim(-0.05, 1.1)
+    ax3.set_ylim(-0.05, 1.05)
     ax3.set_title("Chỉ Số Công Bằng Băng Thông (Jain's Fairness Index)", fontsize=11, fontweight="bold")
     ax3.set_xlabel("Thời gian chạy thực nghiệm (Phút)", fontsize=10)
     ax3.set_ylabel("Chỉ số công bằng (0.0 - 1.0)", fontsize=10)
@@ -421,7 +482,7 @@ def plot_network_kpis():
     plt.suptitle("CHỈ SỐ HIỆU NĂNG MẠNG TOÀN CỤC (GLOBAL NETWORK KPIS)", fontsize=14, fontweight="bold", y=0.99)
     plt.tight_layout()
     out_file = os.path.join(TARGET_DIR, "04_network_evaluation_kpis.png")
-    plt.savefig(out_file, dpi=300, bbox_inches="tight")
+    safe_savefig(out_file, dpi=300, bbox_inches="tight")
     plt.close()
     print(f"  [+] Đã lưu: {out_file}")
 
@@ -472,7 +533,134 @@ def plot_microbursts():
     plt.suptitle("ĐẶC TÍNH XUNG BÙNG NỔ (MICROBURST CLIENT GROUND TRUTH)", fontsize=14, fontweight="bold", y=1.02)
     plt.tight_layout()
     out_file = os.path.join(TARGET_DIR, "05_microburst_ground_truth.png")
-    plt.savefig(out_file, dpi=300, bbox_inches="tight")
+    safe_savefig(out_file, dpi=300, bbox_inches="tight")
+    plt.close()
+    print(f"  [+] Đã lưu: {out_file}")
+
+
+def plot_jains_fairness_analysis():
+    kpi_path = resolve_csv_path("network_evaluation_kpis.csv")
+    if not os.path.exists(kpi_path):
+        return
+    print("[*] Đang vẽ 06_jains_fairness_comprehensive_analysis.png...")
+    df_kpi = pd.read_csv(kpi_path)
+    df_kpi['timestamp'] = pd.to_datetime(df_kpi['timestamp'])
+    df_kpi['time_min'] = (df_kpi['timestamp'] - df_kpi['timestamp'].iloc[0]).dt.total_seconds() / 60.0
+
+    # 1. Method A: Link-level Fairness (Active Core Links)
+    active_mask = df_kpi.get('bisection_utilization_pct', pd.Series(0, index=df_kpi.index)) > 0.05
+    df_kpi['jain_link_active'] = np.where(active_mask, df_kpi['jains_fairness_index'], np.nan)
+    df_kpi['jain_link_rolling'] = df_kpi['jain_link_active'].interpolate(limit=10).rolling(window=30, min_periods=3).mean()
+
+    # 2. Method B: Flow-level Fairness (Elephant Flows)
+    trace_path = resolve_csv_path("traffic_flow_dataset_with_paths.csv")
+    flow_jain = None
+    if os.path.exists(trace_path):
+        try:
+            df_trace = pd.read_csv(trace_path)
+            if 'sbytes' in df_trace.columns and 'Sload' in df_trace.columns:
+                df_trace['ts_sec'] = pd.to_datetime(df_trace['timestamp']).dt.floor('s')
+                elephants = df_trace[df_trace['sbytes'] >= 65536]
+                if len(elephants) > 0:
+                    def calc_jain(sloads):
+                        if len(sloads) <= 1:
+                            return 1.0
+                        arr = sloads.values
+                        sum_s = np.sum(arr)
+                        sum_sq = np.sum(arr ** 2)
+                        return (sum_s ** 2) / (len(arr) * sum_sq) if sum_sq > 0 else 1.0
+
+                    flow_jain = elephants.groupby('ts_sec')['Sload'].apply(calc_jain).reset_index()
+                    flow_jain.columns = ['ts_sec', 'jain_flow']
+                    flow_jain['time_min'] = (flow_jain['ts_sec'] - df_kpi['timestamp'].iloc[0]).dt.total_seconds() / 60.0
+                    flow_jain['jain_flow_rolling'] = flow_jain['jain_flow'].rolling(window=30, min_periods=3).mean()
+        except Exception:
+            pass
+
+    # 3. Core 1 vs Core 2 Split
+    link_path = resolve_csv_path("link_utilization_telemetry.csv")
+    core_grp_active = None
+    if os.path.exists(link_path):
+        try:
+            df_link = pd.read_csv(link_path)
+            core_links = df_link[df_link['link_type'] == 'Core-Agg'].copy()
+            if len(core_links) > 0:
+                core_links['core_node'] = np.where(core_links['src_node'].isin(['c1', 'c2']), core_links['src_node'], core_links['dst_node'])
+                core_grp = core_links.groupby(['timestamp', 'core_node'])['tx_rate_mbps'].sum().unstack(fill_value=0)
+                core_grp.index = pd.to_datetime(core_grp.index)
+                core_grp['sum'] = core_grp['c1'] + core_grp['c2']
+                core_grp_active = core_grp[core_grp['sum'] > 0.5].copy()
+                core_grp_active['c1_pct'] = core_grp_active['c1'] / core_grp_active['sum'] * 100.0
+                core_grp_active['time_min'] = (core_grp_active.index - df_kpi['timestamp'].iloc[0]).total_seconds() / 60.0
+                core_grp_active['c1_rolling'] = core_grp_active['c1_pct'].rolling(window=20, min_periods=3).mean()
+        except Exception:
+            pass
+
+    fig, axes = plt.subplots(2, 2, figsize=(16, 11))
+
+    # Panel 1: Method A - Link-Level
+    ax1 = axes[0, 0]
+    if active_mask.any():
+        ax1.scatter(df_kpi['time_min'][active_mask], df_kpi['jain_link_active'][active_mask], color='#9b59b6', alpha=0.15, s=8, label='Tức thời (khi có tải)')
+    ax1.plot(df_kpi['time_min'], df_kpi['jain_link_rolling'], color='#8e44ad', linewidth=2.2, label='Trung bình trượt 30s (Smoothed)')
+    ax1.axhline(y=1.0, color='#7f8c8d', linestyle='--', alpha=0.7, label='Công bằng tuyệt đối (1.0)')
+    ax1.set_ylim(0.0, 1.05)
+    ax1.set_title('Phương án A: Công Bằng Tải Đường Truyền Trục Core (Link-Level ECMP)', fontsize=11, fontweight='bold')
+    ax1.set_xlabel('Thời gian chạy thực nghiệm (Phút)', fontsize=10)
+    ax1.set_ylabel("Jain's Index (0.0 - 1.0)", fontsize=10)
+    ax1.legend(loc='lower right', frameon=True)
+    ax1.grid(True, ls=':', alpha=0.6)
+
+    # Panel 2: Method B - Flow-Level
+    ax2 = axes[0, 1]
+    if flow_jain is not None and len(flow_jain) > 0:
+        ax2.scatter(flow_jain['time_min'], flow_jain['jain_flow'], color='#e67e22', alpha=0.18, s=8, label='Tức thời (luồng Voi đồng thời)')
+        ax2.plot(flow_jain['time_min'], flow_jain['jain_flow_rolling'], color='#d35400', linewidth=2.2, label='Trung bình trượt 30s (Smoothed)')
+        med_flow = flow_jain['jain_flow'].median()
+        ax2.axhline(y=med_flow, color='#27ae60', linestyle=':', linewidth=1.8, label=f'Trung vị toàn mạng: {med_flow:.3f}')
+    ax2.axhline(y=1.0, color='#7f8c8d', linestyle='--', alpha=0.7, label='Công bằng tuyệt đối (1.0)')
+    ax2.set_ylim(0.0, 1.05)
+    ax2.set_title('Phương án B: Công Bằng Băng Thông giữa các Luồng Voi (Flow-Level Elephant)', fontsize=11, fontweight='bold')
+    ax2.set_xlabel('Thời gian chạy thực nghiệm (Phút)', fontsize=10)
+    ax2.set_ylabel("Jain's Index (0.0 - 1.0)", fontsize=10)
+    ax2.legend(loc='lower right', frameon=True)
+    ax2.grid(True, ls=':', alpha=0.6)
+
+    # Panel 3: Core 1 vs Core 2 Split
+    ax3 = axes[1, 0]
+    if core_grp_active is not None and len(core_grp_active) > 0:
+        ax3.plot(core_grp_active['time_min'], core_grp_active['c1_rolling'], color='#2980b9', linewidth=2.0, label='Core 1 (c1) Tải %')
+        ax3.plot(core_grp_active['time_min'], 100.0 - core_grp_active['c1_rolling'], color='#16a085', linewidth=2.0, label='Core 2 (c2) Tải %')
+        ax3.axhline(y=50.0, color='#e74c3c', linestyle='--', linewidth=1.5, label='Cân bằng lý tưởng 50/50')
+    ax3.set_ylim(0.0, 100.0)
+    ax3.set_title('Tỷ Lệ Phân Bổ Lưu Lượng ECMP Giữa 2 Switch Core (c1 vs c2)', fontsize=11, fontweight='bold')
+    ax3.set_xlabel('Thời gian chạy thực nghiệm (Phút)', fontsize=10)
+    ax3.set_ylabel('Tỷ lệ tải (%)', fontsize=10)
+    ax3.legend(loc='upper right', frameon=True)
+    ax3.grid(True, ls=':', alpha=0.6)
+
+    # Panel 4: CDF Comparison
+    ax4 = axes[1, 1]
+    if flow_jain is not None and len(flow_jain) > 0:
+        sort_flow = np.sort(flow_jain['jain_flow'].dropna())
+        ecdf_flow = np.arange(1, len(sort_flow) + 1) / len(sort_flow)
+        ax4.plot(sort_flow, ecdf_flow, color='#d35400', linewidth=2.4, label=f'Flow-Level Elephant (N={len(sort_flow):,}, Mean={sort_flow.mean():.2f})')
+
+    sort_link = np.sort(df_kpi['jain_link_active'].dropna())
+    if len(sort_link) > 0:
+        ecdf_link = np.arange(1, len(sort_link) + 1) / len(sort_link)
+        ax4.plot(sort_link, ecdf_link, color='#8e44ad', linewidth=2.0, linestyle='-.', label=f'Link-Level Active (N={len(sort_link):,}, Mean={sort_link.mean():.2f})')
+
+    ax4.set_title('Hàm Phân Phối Tích Lũy (ECDF) Chỉ Số Công Bằng', fontsize=11, fontweight='bold')
+    ax4.set_xlabel("Jain's Fairness Index", fontsize=10)
+    ax4.set_ylabel('F(x) - Xác suất tích lũy', fontsize=10)
+    ax4.legend(loc='lower right', frameon=True)
+    ax4.grid(True, ls=':', alpha=0.6)
+
+    plt.suptitle("PHÂN TÍCH CHUYÊN SÂU CHỈ SỐ CÔNG BẰNG BĂNG THÔNG (JAIN'S FAIRNESS INDEX)", fontsize=14, fontweight='bold', y=0.99)
+    plt.tight_layout()
+    out_file = os.path.join(TARGET_DIR, "06_jains_fairness_comprehensive_analysis.png")
+    safe_savefig(out_file, dpi=300, bbox_inches="tight")
     plt.close()
     print(f"  [+] Đã lưu: {out_file}")
 
@@ -506,7 +694,7 @@ def create_summary_report():
 4. **`04_network_evaluation_kpis.png`**:
    - Diễn biến theo thời gian của số lượng luồng đồng thời (Total, Mice, Elephant).
    - Tổng thông lượng mạng toàn cục (Throughput Mbps).
-   - Chỉ số công bằng Jain's Fairness Index và độ lệch chuẩn tải đường truyền.
+   - Chỉ số công bằng Jain's Fairness Index song quy chiếu (Link-level vs Flow-level).
    - Thời gian hoàn thành luồng Mice (FCT Duration).
 
 5. **`05_microburst_ground_truth.png`**:
@@ -514,9 +702,14 @@ def create_summary_report():
    - Tương quan giữa thời lượng xung (ms) và dung lượng phát (KB).
    - Tần suất phát xung trên các Host nguồn.
 
-6. **`chart_facebook_workload_validation.png` & `ks_test_results.txt`**:
-   - Biểu đồ đối soát chồng hình (Overlay Plot) 2 đường cong thực nghiệm vs lý thuyết Facebook (ACM SIGCOMM 2015).
-   - Kết quả kiểm định thống kê 2 mẫu Kolmogorov-Smirnov (KS-Test).
+6. **`06_jains_fairness_comprehensive_analysis.png`**:
+   - Phân tích chuyên sâu chỉ số công bằng Jain's Fairness Index theo 2 phương án: Phương án A (Link-level Core ECMP Fairness) và Phương án B (Flow-level Elephant Fairness).
+   - Tỷ lệ phân bổ lưu lượng ECMP giữa 2 Core switch (c1 vs c2).
+   - Hàm phân phối tích lũy ECDF so sánh độ công bằng của 2 phương án.
+
+7. **`chart_facebook_workload_validation.png` & `ks_test_results.txt`**:
+   - Biểu đồ đối soát chồng hình 3 thành phần (Overlay Plot) thực nghiệm vs lý thuyết Facebook (ACM SIGCOMM 2015): Flow Size, Flow Duration, và Inter-arrival Time (IAT).
+   - Kết quả kiểm định thống kê 2 mẫu Kolmogorov-Smirnov (KS-Test) trên cả 3 chỉ số then chốt.
 """
     with open(report_file, "w", encoding="utf-8") as f:
         f.write(content)
@@ -528,26 +721,34 @@ def main():
     print(f" KHỞI TẠO TIẾN TRÌNH TRỰC QUAN HÓA TOÀN DIỆN DỮ LIỆU SDN DCN")
     print(f" Thư mục đích: {TARGET_DIR}")
     print("=" * 80)
-    
-    # 1. Di chuyển toàn bộ các file CSV thô từ results/ vào TARGET_DIR
-    move_csv_files_to_target()
 
+    # 1. Sinh toàn bộ hệ thống biểu đồ từ nguồn CSV (trong results/ hoặc TARGET_DIR)
     plot_traffic_flows()
     plot_device_resources()
     plot_link_utilization()
     plot_network_kpis()
     plot_microbursts()
+    plot_jains_fairness_analysis()
 
-    # Chạy kiểm định thống kê học thuật KS-Test và lưu biểu đồ vào TARGET_DIR
+    # 2. Chạy kiểm định thống kê học thuật KS-Test và lưu biểu đồ vào TARGET_DIR
     kstest_script = os.path.join(os.path.dirname(__file__), "validate_workload_kstest.py")
     if os.path.exists(kstest_script):
-        import subprocess
         print("[*] Đang thực thi validate_workload_kstest.py...")
-        subprocess.run([sys.executable, kstest_script, "-o", TARGET_DIR])
+        try:
+            try:
+                from validate_workload_kstest import main as kstest_main
+            except ImportError:
+                from controller.validate_workload_kstest import main as kstest_main
+            kstest_main(["-o", TARGET_DIR])
+        except Exception as e:
+            print(f"[!] Chuyển sang chạy subprocess kstest do: {e}")
+            import subprocess
+            subprocess.run([sys.executable, kstest_script, "-o", TARGET_DIR], env=os.environ.copy())
 
+    # 3. Xuất báo cáo tóm tắt
     create_summary_report()
     
-    # Quét lại lần cuối nếu có file CSV mới phát sinh trong quá trình chạy
+    # 4. Di chuyển toàn bộ các file CSV thô từ results/ vào TARGET_DIR (Hoàn tất chu trình)
     move_csv_files_to_target()
 
     print("\n[V] Hoàn tất toàn bộ biểu đồ trực quan hóa dữ liệu thực nghiệm!")

@@ -340,11 +340,22 @@ class MultiTierEcmpController(app_manager.RyuApp):
                 # FAST IN-MEMORY DEDUP WITH TTL (1.5s): Đảm bảo luật 5-tuple Priority 150 được cài trước khi đẩy PacketOut
                 biflow_signature = tuple(sorted([(src_ip, src_port), (dst_ip, dst_port)])) + (proto,)
                 now_ts = time.time()
+                prev_info = self.installed_biflows.get(biflow_signature)
                 if (
-                    biflow_signature not in self.installed_biflows
-                    or (now_ts - self.installed_biflows[biflow_signature]) >= 1.5
+                    prev_info is None
+                    or (now_ts - (prev_info.get("t_birth", 0) if isinstance(prev_info, dict) else prev_info)) >= 1.5
                 ):
-                    self.installed_biflows[biflow_signature] = now_ts
+                    now_ts_ms = int(now_ts * 1000)
+                    flow_instance_id = f"flow_{src_ip}_{src_port}_{dst_ip}_{dst_port}_{proto}_{now_ts_ms}"
+                    self.installed_biflows[biflow_signature] = {
+                        "flow_instance_id": flow_instance_id,
+                        "src_ip": src_ip,
+                        "dst_ip": dst_ip,
+                        "src_port": src_port,
+                        "dst_port": dst_port,
+                        "proto": proto,
+                        "t_birth": now_ts
+                    }
 
                     # Đảm bảo đã có ECMP group cho dst_ip
                     if (dpid, self.group_id_map.get(dst_ip, 0)) not in self.installed_groups:
@@ -361,7 +372,7 @@ class MultiTierEcmpController(app_manager.RyuApp):
                             k: v for k, v in sw_probes.items() if v[0] >= cutoff_p
                         }
                         sw_probes = self.pending_early_probes[dpid]
-                    sw_probes[biflow_signature] = (now_ts, src_ip, dst_ip, src_port, dst_port, proto)
+                    sw_probes[biflow_signature] = (now_ts, flow_instance_id, src_ip, dst_ip, src_port, dst_port, proto)
                     if dpid not in self.active_early_timers:
                         self.active_early_timers.add(dpid)
                         hub.spawn_after(0.008, self._fire_early_probe, datapath, dpid)
@@ -500,24 +511,44 @@ class MultiTierEcmpController(app_manager.RyuApp):
             true_dur = max(dur_raw, 0.001)
 
         # Giải phóng cache installed_biflows & pending_early_probes ngay khi luồng kết thúc
+        biflow_info = None
         if s_pt > 0 and d_pt > 0:
             biflow_sig = tuple(sorted([(s_ip, s_pt), (d_ip, d_pt)])) + (proto,)
-            self.installed_biflows.pop(biflow_sig, None)
-            # Nếu luồng cực ngắn chưa kịp bắn early probe thì phát luôn hoặc dọn dẹp
+            biflow_info = self.installed_biflows.get(biflow_sig)
+            # Nếu luồng cực ngắn chưa kịp bắn early probe thì dọn dẹp
             sw_probes = self.pending_early_probes.get(dpid)
             if sw_probes:
                 sw_probes.pop(biflow_sig, None)
+
+        now_ts = time.time()
+        now_str_us = datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d %H:%M:%S.%f")
+        now_ts_ms = int(now_ts * 1000)
+
+        if biflow_info and isinstance(biflow_info, dict):
+            flow_instance_id = biflow_info.get("flow_instance_id", f"flow_{min(s_ip, d_ip)}_{min(s_pt, d_pt)}_{max(s_ip, d_ip)}_{max(s_pt, d_pt)}_{proto}_{now_ts_ms}")
+            orig_src_ip = biflow_info.get("src_ip", s_ip)
+            orig_dst_ip = biflow_info.get("dst_ip", d_ip)
+            orig_src_pt = biflow_info.get("src_port", s_pt)
+            orig_dst_pt = biflow_info.get("dst_port", d_pt)
+        else:
+            flow_instance_id = f"flow_{min(s_ip, d_ip)}_{min(s_pt, d_pt)}_{max(s_ip, d_ip)}_{max(s_pt, d_pt)}_{proto}_{now_ts_ms}"
+            orig_src_ip = s_ip
+            orig_dst_ip = d_ip
+            orig_src_pt = s_pt
+            orig_dst_pt = d_pt
 
         acct_key = (dpid, s_ip, d_ip, s_pt, d_pt, proto)
         pi_bytes, pi_pkts, _ = self.packet_in_accounting.pop(acct_key, (0, 0, 0.0))
         total_bytes = int(msg.byte_count) + int(pi_bytes)
         total_pkts = int(msg.packet_count) + int(pi_pkts)
 
-        now_ts = time.time()
-        now_str_us = datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d %H:%M:%S.%f")
-
         event_rec = {
             "type": "FLOW_REMOVED",
+            "flow_instance_id": flow_instance_id,
+            "orig_src_ip": orig_src_ip,
+            "orig_dst_ip": orig_dst_ip,
+            "orig_src_port": orig_src_pt,
+            "orig_dst_port": orig_dst_pt,
             "dpid": dpid,
             "src_ip": s_ip,
             "dst_ip": d_ip,
@@ -530,7 +561,7 @@ class MultiTierEcmpController(app_manager.RyuApp):
             "reason": int(msg.reason),
             "timestamp": now_ts,
             "timestamp_str": now_str_us,
-            "timestamp_epoch_ms": int(now_ts * 1000)
+            "timestamp_epoch_ms": now_ts_ms
         }
 
         try:
@@ -602,7 +633,11 @@ class MultiTierEcmpController(app_manager.RyuApp):
             probe_info = sw_probes.pop(sig, None)
             if not probe_info:
                 continue
-            t_start, src_ip, dst_ip, src_port, dst_port, proto = probe_info
+            if len(probe_info) == 7:
+                t_start, flow_instance_id, src_ip, dst_ip, src_port, dst_port, proto = probe_info
+            else:
+                t_start, src_ip, dst_ip, src_port, dst_port, proto = probe_info
+                flow_instance_id = f"flow_{src_ip}_{src_port}_{dst_ip}_{dst_port}_{proto}_{int(t_start * 1000)}"
 
             fwd_b, fwd_p, fwd_dur = stats_map.get((src_ip, dst_ip, src_port, dst_port, proto), (0, 0, 0.0))
             bwd_b, bwd_p, bwd_dur = stats_map.get((dst_ip, src_ip, dst_port, src_port, proto), (0, 0, 0.0))
@@ -619,19 +654,19 @@ class MultiTierEcmpController(app_manager.RyuApp):
             if sbytes == 0 and dbytes == 0:
                 continue
 
-            # Đồng bộ hướng luồng (Forward là chiều có dung lượng lớn hơn) khớp 100% với BiFlowStitcher
-            if dbytes > sbytes:
-                src_ip, dst_ip = dst_ip, src_ip
-                src_port, dst_port = dst_port, src_port
-                sbytes, dbytes = dbytes, sbytes
-                Spkts, Dpkts = Dpkts, Spkts
+            # KHÓA CỐ ĐỊNH CHIỀU KHỞI TẠO (Client-Initiator Direction Lock):
+            # src_ip luôn là Client (Flow Initiator), dst_ip luôn là Server.
+            # sbytes luôn là chiều gửi fwd_bytes, dbytes luôn là chiều nhận bwd_bytes.
+            # Tuyệt đối không hoán đổi src_ip/dst_ip khi dbytes > sbytes!
 
             # Thời gian quan sát thực tế tại cửa sổ sớm (< 10ms)
             elapsed = max(now_ts - t_start, fwd_dur, bwd_dur, 0.001)
             dur_early = min(elapsed, 0.0099) if (now_ts - t_start) < 0.015 else elapsed
+            rec_source = "early_probe_sub10ms" if (dur_early <= 0.010 or (Spkts + Dpkts) <= 10) else "early_probe_extended"
 
             early_rec = {
                 "type": "EARLY_FLOW_STATS",
+                "flow_instance_id": flow_instance_id,
                 "dpid": dpid,
                 "src_ip": src_ip,
                 "dst_ip": dst_ip,
@@ -643,6 +678,7 @@ class MultiTierEcmpController(app_manager.RyuApp):
                 "Spkts": Spkts,
                 "Dpkts": Dpkts,
                 "dur": round(dur_early, 6),
+                "record_source": rec_source,
                 "timestamp": now_ts,
                 "timestamp_str": now_str_us,
                 "timestamp_epoch_ms": int(now_ts * 1000)

@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SDN Spine-Leaf Datacenter Topology Viewer</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background-color: #0f172a;
+      color: #f8fafc;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+    header {
+      background: #1e293b;
+      padding: 12px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid #334155;
+      z-index: 10;
+    }
+    .title-group h1 {
+      font-size: 1.15rem;
+      font-weight: 700;
+      color: #38bdf8;
+    }
+    .title-group p {
+      font-size: 0.8rem;
+      color: #94a3b8;
+      margin-top: 2px;
+    }
+    .controls {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+    }
+    button, a.btn {
+      background: #0284c7;
+      color: white;
+      border: none;
+      padding: 7px 14px;
+      border-radius: 6px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      transition: background 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    button:hover, a.btn:hover {
+      background: #0369a1;
+    }
+    button.secondary {
+      background: #334155;
+    }
+    button.secondary:hover {
+      background: #475569;
+    }
+    #viewer-container {
+      flex: 1;
+      position: relative;
+      overflow: hidden;
+      cursor: grab;
+      background: #0b1120;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+    }
+    #viewer-container:active {
+      cursor: grabbing;
+    }
+    #topo-img {
+      max-width: 95%;
+      max-height: 95%;
+      object-fit: contain;
+      transform-origin: center center;
+      transition: transform 0.08s ease-out;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+      border-radius: 8px;
+    }
+    .footer-bar {
+      background: #1e293b;
+      padding: 8px 24px;
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.75rem;
+      color: #94a3b8;
+      border-top: 1px solid #334155;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 4px;
+      background: #0369a1;
+      color: #e0f2fe;
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="title-group">
+      <h1>SDN Spine-Leaf Topology Interactive Viewer</h1>
+      <p>Containernet Docker Multi-Tier DCN Topology (Wedge 40 ToR + Facebook 6-pack CSW/FSW)</p>
+    </div>
+    <div class="controls">
+      <span class="badge" id="zoom-level">Zoom: 100%</span>
+      <button class="secondary" onclick="zoomIn()">+ Phóng to</button>
+      <button class="secondary" onclick="zoomOut()">- Thu nhỏ</button>
+      <button class="secondary" onclick="resetZoom()">⟲ Reset</button>
+      <a href="topology.png" download="SDN_Spine_Leaf_Topology.png" class="btn">Tải ảnh PNG (300 DPI)</a>
+      <a href="topology.svg" download="SDN_Spine_Leaf_Topology.svg" class="btn secondary">Tải file Vector SVG</a>
+    </div>
+  </header>
+
+  <div id="viewer-container">
+    <img id="topo-img" src="topology.png" alt="SDN Spine-Leaf Topology Diagram" />
+  </div>
+
+  <div class="footer-bar">
+    <span>💡 Dùng chuột kéo để di chuyển (Pan), lăn chuột (Scroll) để Phóng to/Thu nhỏ</span>
+    <span>1 Controller | 1 Inet Gateway | 14 OVS Switches | 32 Docker Hosts (8 Racks x 4 Hosts)</span>
+  </div>
+
+  <script>
+    let scale = 1;
+    let panning = false;
+    let pointX = 0;
+    let pointY = 0;
+    let startX = 0;
+    let startY = 0;
+    const img = document.getElementById('topo-img');
+    const container = document.getElementById('viewer-container');
+    const zoomText = document.getElementById('zoom-level');
+
+    function updateTransform() {
+      img.style.transform = `translate(${pointX}px, ${pointY}px) scale(${scale})`;
+      zoomText.innerText = `Zoom: ${Math.round(scale * 100)}%`;
+    }
+
+    function zoomIn() {
+      scale = Math.min(scale * 1.25, 6.0);
+      updateTransform();
+    }
+
+    function zoomOut() {
+      scale = Math.max(scale / 1.25, 0.4);
+      updateTransform();
+    }
+
+    function resetZoom() {
+      scale = 1;
+      pointX = 0;
+      pointY = 0;
+      updateTransform();
+    }
+
+    container.onmousedown = function (e) {
+      e.preventDefault();
+      startX = e.clientX - pointX;
+      startY = e.clientY - pointY;
+      panning = true;
+    };
+
+    document.onmouseup = function () {
+      panning = false;
+    };
+
+    document.onmousemove = function (e) {
+      if (!panning) return;
+      e.preventDefault();
+      pointX = e.clientX - startX;
+      pointY = e.clientY - startY;
+      updateTransform();
+    };
+
+    container.onwheel = function (e) {
+      e.preventDefault();
+      const xs = (e.clientX - pointX) / scale;
+      const ys = (e.clientY - pointY) / scale;
+      const delta = -e.deltaY;
+      (delta > 0) ? (scale *= 1.15) : (scale /= 1.15);
+      scale = Math.min(Math.max(0.4, scale), 6.0);
+      pointX = e.clientX - xs * scale;
+      pointY = e.clientY - ys * scale;
+      updateTransform();
+    };
+  </script>
+</body>
+</html>

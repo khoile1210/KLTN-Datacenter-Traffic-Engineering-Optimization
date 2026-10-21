@@ -7,18 +7,18 @@
 > **Cố vấn chuyên môn:** Senior SDN Architect (Gemini 4 Argon)
 > **Trạng thái thực tế:** **ĐÃ HOÀN THÀNH 100% & THỰC NGHIỆM ĐẠT CHUẨN (PHASE 1 CORE RUNTIME)**
 > **Mã nguồn liên quan:** [`controller/ebpf_telemetry.c`](file:///c:/Users/USER/Desktop/SDN%20KLTN/controller/ebpf_telemetry.c), [`controller/ebpf_loader.py`](file:///c:/Users/USER/Desktop/SDN%20KLTN/controller/ebpf_loader.py), [`controller/management_plane.py`](file:///c:/Users/USER/Desktop/SDN%20KLTN/controller/management_plane.py), [`results/`](file:///c:/Users/USER/Desktop/SDN%20KLTN/results/)
-> **Bộ dữ liệu kiểm chứng:** Snapshot `results/2026-10-18_21-03/` (75,197 bản ghi luồng, 1.55 triệu bản ghi hàng đợi Linux TC)
+> **Bộ dữ liệu kiểm chứng:** Snapshot `results/2026-10-20_15-10/` (60 phút: 31,557 luồng hoàn tất SSoT, 79,979 dòng vết luồng, 1.566 triệu bản ghi hàng đợi Linux TC) & `results/2026-10-20_17-56/` (30 phút: 15,670 luồng hoàn tất, 38,897 dòng vết luồng)
 
 ---
 
 ## 1. MỤC TIÊU & PHẠM VI KỸ THUẬT
 
-1. **Giám sát Mạng Cấp độ Nano-giây trong Không gian Hạt nhân (In-Kernel Telemetry):** Triển khai chương trình eBPF/XDP gắn trực tiếp vào subsystem Linux Traffic Control (`clsact` hook) tại các cổng switch, cho phép bóc tách tiêu đề gói tin và đo đạc độ trễ tức thời mà không gây trễ chuyển tiếp (`XDP_PASS`).
+1. **Giám sát Mạng Cấp độ Nano-giây trong Không gian Hạt nhân (In-Kernel Telemetry):** Triển khai chương trình eBPF/XDP gắn trực tiếp vào điểm móc **Generic XDP (`XDP_FLAGS_SKB_MODE`, `xdp_ingress_telemetry`)** và Kernel Tracepoint (`irq:softirq_entry/exit`), kết hợp kiến trúc dự phòng 3 tầng (**3-Tier Graceful Fallback**), cho phép bóc tách tiêu đề gói tin, đo FCT vi mô và phát hiện Microburst trong cửa sổ trượt $10\text{ ms}$ mà không gây trễ chuyển tiếp (`XDP_PASS`).
 2. **Bắt và Đếm Nhãn Tắc nghẽn ECN (Congestion Experienced - CE) Thời gian Thực:** Giám sát trường Type of Service (TOS) trong tiêu đề IPv4 để phát hiện tức thì các gói tin bị đánh dấu `CE = 0x03` khi đi qua các hàng đợi switch bị nghẽn, kiểm chứng hiệu quả cơ chế Fast-Path Data Plane.
-3. **Triển khai Tầng Quản trị Đa luồng Không Block (Zero-Timeout Async Management Plane):** Khắc phục triệt để lỗi timeout lệnh `docker stats` khi hệ thống chạy 47 containers đồng thời bằng cơ chế Background Polling Thread (`DockerStatsCollectorThread`) và bộ nhớ đệm RAM (`threading.Lock`), thu nạp thành công 241,461 bản ghi container đầy đủ 33 hosts.
-4. **Viễn trắc Độ sâu Hàng đợi Switch & Bộ đệm Linux TC (Switch Queue Depth & Buffer Occupancy):** Thực thi lệnh đơn shot `tc -s -j qdisc show` theo chu kỳ để ghi nhận chính xác `backlog_bytes`, `qlen`, `drops`, `overlimits` trên từng giao diện switch OVS và veth host (đạt 1,558,872 bản ghi).
-5. **Bóc tách Bộ 10 Đặc trưng Chuẩn Bi-Flow & Lần vết Đường đi Từng chặng (Full Hop-by-Hop Path Tracing):** Tự động ghép cặp các luồng hai chiều đối xứng, tính toán 10 features đầu vào cho AI, và vẽ chi tiết chuỗi hop vật lý từ Host phát qua các switch tới Host nhận.
-6. **Xuất bản 6 Luồng Dữ liệu CSV Chuẩn hóa:** Phục vụ đồng thời 3 mục đích: Huấn luyện mô hình AI, Giám sát sức khỏe hạ tầng thời gian thực và Báo cáo đánh giá KPI học thuật.
+3. **Triển khai Tầng Quản trị Đa luồng Không Block (Zero-Timeout Async Management Plane):** Khắc phục triệt để lỗi timeout lệnh `docker stats` khi hệ thống chạy 47 thực thể đồng thời bằng cơ chế Background Polling Thread (`DockerStatsCollectorThread`, chu kỳ `2.0s`) và bộ nhớ đệm RAM (`threading.Lock`), thu nạp thành công 344,439 bản ghi thiết bị đầy đủ 33 hosts + 14 switches.
+4. **Viễn trắc Độ sâu Hàng đợi Switch & Bộ đệm Linux TC (`OVSQueueTelemetryCollectorThread`):** Thực thi lệnh đơn shot `tc -s -j qdisc show` mỗi `0.5s` để ghi nhận chính xác `backlog_bytes`, `qlen`, `drops`, `ecn_marked`, `overlimits` trên từng giao diện switch OVS và veth host (đạt 1,566,000 bản ghi ở đợt 60p).
+5. **Bóc tách Bộ 10 Đặc trưng Chuẩn Bi-Flow, Coalesced Sub-10ms Early Probe & Lần vết Đường đi Từng chặng (Full Hop-by-Hop Path Tracing):** Tự động ghép cặp các luồng hai chiều đối xứng qua `BiFlowStitcher` (TTL `3.0s`), bắt sớm đặc trưng ở mốc `8ms` (`early_probe_sub10ms`), và vẽ chi tiết chuỗi hop vật lý qua delta bucket của ECMP Group Table.
+6. **Xuất bản 7 Luồng Dữ liệu CSV Chuẩn hóa + Manifest (+ 1 Tập Chuẩn hóa AI 1-to-1):** Phục vụ đồng thời 3 mục đích: Huấn luyện mô hình AI Early Classification không rò rỉ nhãn, Giám sát sức khỏe hạ tầng thời gian thực và Báo cáo đánh giá KPI học thuật.
 
 ---
 
@@ -56,11 +56,11 @@ Hệ thống đo lường kết hợp giữa xử lý gói tin siêu tốc trong
 +───────────────────────────────────────────────────────────────────────────────────────────────────+
 | LINUX KERNEL SPACE (MẶT PHẲNG HẠT NHÂN - ZERO-COPY WIRE-SPEED)                                    |
 +───────────────────────────────────────────────────────────────────────────────────────────────────+
-|  Gói tin Ingress / Egress ──► TC clsact hook (ebpf_telemetry.c)                                   |
-|                                ├── Bóc tách Ethernet, IPv4, TCP/UDP headers                       |
-|                                ├── Kiểm tra TOS byte: (ip->tos & 0x03) == 0x03 ──► Đếm nhãn ECN CE|
-|                                ├── Tính delta timestamp nano-giây: dt = now - last_seen           |
-|                                └── Đẩy cấu trúc telemetry_event_t vào BPF_PERF_OUTPUT(events)     |
+|  Gói tin Ingress ──► Generic XDP Hook (ebpf_telemetry.c: xdp_ingress_telemetry)                   |
+|                      ├── Bóc tách Ethernet, IPv4, TCP/UDP headers & cờ SYN/FIN/RST                 |
+|                      ├── Kiểm tra TOS byte: (ip->tos & 0x03) == 0x03 ──► Đếm nhãn ECN CE           |
+|                      ├── Cửa sổ trượt 10ms (>=50KB) ──► BPF_PERF_OUTPUT(burst_events)              |
+|                      └── Tracepoint irq:softirq_entry/exit ──► Đo thời gian NET_RX_SOFTIRQ         |
 |                                                                                                   |
 |  Linux TC Qdisc Buffer (Kernel Subsystem) ──► Single-Shot Netlink Batch ("tc -s -j qdisc show")   |
 |                                ├── Độ sâu hàng đợi: backlog_bytes, backlog_packets, qlen          |
@@ -83,13 +83,15 @@ Hệ thống đo lường kết hợp giữa xử lý gói tin siêu tốc trong
 |     - Ghép cặp Bi-flow đối xứng 5-tuple: (src_ip, dst_ip, s_port, d_port, proto).                 |
 |     - Truy vết toàn bộ chuỗi chặng: h1_1 -> a1[in:3->out:1] -> ag1[in:1->out:5] -> ... -> h5_2.   |
 |                                                                                                   |
-|  4. Xuất bản 6 Tệp Tin CSV Dữ Liệu Thời Gian Thực:                                                |
-|     - results/traffic_flow_dataset_with_paths.csv   (Dataset huấn luyện AI & Chuỗi thời gian)     |
-|     - results/device_resource_utilization.csv       (Giám sát CPU/RAM containers & OVS)           |
-|     - results/system_and_network_health.csv         (Giám sát dung lượng TCAM & packet drops)     |
-|     - results/link_utilization_telemetry.csv        (Băng thông & tỷ lệ sử dụng từng liên kết)    |
-|     - results/network_evaluation_kpis.csv           (Báo cáo tổng hợp KPI mạng toàn cục)          |
-|     - results/queue_occupancy_ecn.csv               (Giám sát độ sâu buffer & nhãn ECN thời gian thực) |
+|  4. Xuất bản 7 Tệp Tin CSV Dữ Liệu Thời Gian Thực (+ 1 Tập Chuẩn hóa AI):                         |
+|     - results/traffic_flow_dataset_with_paths.csv     (29 cột: Toàn bộ vết vòng đời luồng)        |
+|     - results/completed_flows_dataset.csv             (29 cột: Luồng hoàn tất chuẩn SSoT)         |
+|     - results/early_flow_classification_dataset.csv   (32 cột: Ghép 1-1 Early Probe & Final Label)|
+|     - results/device_resource_utilization.csv         (Giám sát CPU/RAM containers & OVS)         |
+|     - results/system_and_network_health.csv           (Giám sát dung lượng TCAM & packet drops)   |
+|     - results/link_utilization_telemetry.csv          (Băng thông & tỷ lệ sử dụng từng liên kết)  |
+|     - results/network_evaluation_kpis.csv             (Báo cáo tổng hợp KPI mạng toàn cục)        |
+|     - results/queue_occupancy_ecn.csv                 (Giám sát độ sâu buffer & nhãn ECN)         |
 +───────────────────────────────────────────────────────────────────────────────────────────────────+
 ```
 
@@ -101,10 +103,10 @@ Hệ thống viễn trắc hoạt động dựa trên sự phối hợp chặt c
 
 ### 4.1. Phía Ryu Controller ([`controller/controller.py`](file:///c:/Users/USER/Desktop/SDN%20KLTN/controller/controller.py))
 
-1. **`flow_removed_handler(self, ev)` (`@set_ev_cls(ofp_event.EventOFPFlowRemoved, MAIN_DISPATCHER)`):**
-   - **Cơ chế:** Khi cài đặt luật 5-tuple Bi-flow ở Priority 150 tại Table 0, Controller gán cờ `flags=ofproto.OFPFF_SEND_FLOW_REM` và `idle_timeout=5s`.
-   - **Hoạt động:** Khi luồng truyền xong hoặc hết thời gian rỗi, Switch OVS tự động đẩy bản tin OpenFlow `OFPFlowRemoved` lên Controller. Hàm này bóc tách ngay lập tức: `duration_sec`, `duration_nsec` (độ phân giải nanosecond), `packet_count`, `byte_count` và bộ 5-tuple.
-   - **Đẩy dữ liệu:** Stream trực tiếp qua Non-blocking TCP Loopback IPC Socket sang `management_plane.py` mà không gây nghẽn tiến trình điều khiển.
+1. **`flow_removed_handler(self, ev)` & `flow_stats_reply_handler(self, ev)`:**
+   - **Cơ chế:** Khi cài đặt luật 5-tuple Bi-flow ở Priority 150 tại Table 0, Controller gán cờ `flags=ofproto.OFPFF_SEND_FLOW_REM` (chỉ tại Ingress Switch) và **`idle_timeout=2s`**, đồng thời hẹn giờ `8ms` gửi `OFPFlowStatsRequest(table_id=0)` gom nhóm.
+   - **Hoạt động:** Khi nhận `EventOFPFlowStatsReply` (bắt sớm ở ~8ms) hoặc `EventOFPFlowRemoved` (khi luồng kết thúc sau `2s` rỗi), Controller bóc tách `duration_sec`, `duration_nsec`, cộng bù gói tin đầu tiên từ `packet_in_accounting`, và trừ lùi `idle_timeout=2.0s` để thu được True FCT chính xác.
+   - **Đẩy dữ liệu:** Stream trực tiếp qua Non-blocking TCP Loopback IPC Socket (`127.0.0.1:6654`, JSONL queue 50,000) sang `management_plane.py` mà không gây nghẽn tiến trình điều khiển.
 2. **Module REST API OpenFlow Tích Hợp (`ryu.app.ofctl_rest`):**
    - Ryu chạy REST Server mặc định tại cổng `:8080`, cung cấp các endpoint viễn trắc chuẩn:
      - `GET /stats/flow/{dpid}`: Gửi bản tin `OFPFlowStatsRequest` tới switch OVS và trả về danh sách toàn bộ Flow Rules đang nạp trong phần cứng.
@@ -143,30 +145,31 @@ Hệ thống viễn trắc hoạt động dựa trên sự phối hợp chặt c
 
 Để mô hình Machine Learning nhận diện chính xác bản chất luồng dữ liệu, Management Plane tổng hợp bộ 10 đặc trưng đối xứng 2 chiều:
 
-|  STT   | Tên Đặc Trưng | Đơn vị | Phương Pháp Tính Toán & Cơ Sở Toán Học                            | Ý Nghĩa Kỹ Thuật                                            |
-| :----: | :------------ | :----: | :---------------------------------------------------------------- | :---------------------------------------------------------- |
-| **1**  | **`dur`**     |  Giây  | $dur = \text{duration\_sec} + \frac{\text{duration\_nsec}}{10^9}$ | **True FCT:** Thời gian sống thực tế của luồng trên switch. |
-| **2**  | **`sbytes`**  | Bytes  | Tổng số byte truyền chiều Forward ($s \to d$).                    | Thể hiện dung lượng tải phát đi của ứng dụng.               |
-| **3**  | **`dbytes`**  | Bytes  | Tổng số byte phản hồi chiều Backward ($d \to s$).                 | Phản ánh phản hồi dịch vụ (RPC reply hoặc TCP ACK).         |
-| **4**  | **`Spkts`**   |  Gói   | Tổng số gói tin chiều Forward ($s \to d$).                        | Đánh giá tần suất phát gói của client.                      |
-| **5**  | **`Dpkts`**   |  Gói   | Tổng số gói tin chiều Backward ($d \to s$).                       | Đánh giá mức độ phản hồi của server.                        |
-| **6**  | **`Sload`**   |  bps   | $Sload = \frac{8 \cdot sbytes}{\max(dur, 0.001)}$                 | Tốc độ truyền tải tức thời chiều gửi.                       |
-| **7**  | **`Dload`**   |  bps   | $Dload = \frac{8 \cdot dbytes}{\max(dur, 0.001)}$                 | Tốc độ truyền tải tức thời chiều nhận.                      |
-| **8**  | **`smeansz`** | Bytes  | $smeansz = \frac{sbytes}{\max(Spkts, 1)}$                         | Kích thước gói tin trung bình chiều gửi.                    |
-| **9**  | **`dmeansz`** | Bytes  | $dmeansz = \frac{dbytes}{\max(Dpkts, 1)}$                         | Kích thước gói tin trung bình chiều nhận.                   |
-| **10** | **`Ratio`**   | Tỷ số  | $Ratio = \frac{sbytes}{\max(dbytes, 1)}$                          | Tỷ lệ bất đối xứng lưu lượng (Asymmetry ratio).             |
+|  STT   | Tên Đặc Trưng |  Đơn vị   | Phương Pháp Tính Toán & Cơ Sở Toán Học                                                        | Ý Nghĩa Kỹ Thuật                                            |
+| :----: | :------------ | :-------: | :-------------------------------------------------------------------------------------------- | :---------------------------------------------------------- |
+| **1**  | **`dur`**     |   Giây    | $dur = \max\!\left(0.001,\; \text{duration\_sec} + \frac{\text{duration\_nsec}}{10^9} - 2.0\right)$ | **True FCT:** Thời gian sống thực tế của luồng trên switch. |
+| **2**  | **`sbytes`**  |   Bytes   | Tổng số byte truyền chiều Forward ($s \to d$, đã cộng bù gói đầu `packet_in_accounting`).     | Thể hiện dung lượng tải phát đi của ứng dụng.               |
+| **3**  | **`dbytes`**  |   Bytes   | Tổng số byte phản hồi chiều Backward ($d \to s$).                                             | Phản ánh phản hồi dịch vụ (RPC reply hoặc TCP ACK).         |
+| **4**  | **`Spkts`**   |    Gói    | $\max\!\big(\text{packet\_count}_{\text{fwd}},\; \lceil sbytes / 1514 \rceil\big)$            | Đánh giá tần suất phát gói của client (bảo vệ sàn MTU).     |
+| **5**  | **`Dpkts`**   |    Gói    | $\max\!\big(\text{packet\_count}_{\text{bwd}},\; \lceil dbytes / 1514 \rceil\big)$            | Đánh giá mức độ phản hồi của server.                        |
+| **6**  | **`Sload`**   | `Bytes/s` | $Sload = \frac{sbytes}{\max(dur, 10^{-6})}$                                                   | Tốc độ truyền tải tức thời chiều gửi (`management_plane.py:1763`). |
+| **7**  | **`Dload`**   | `Bytes/s` | $Dload = \frac{dbytes}{\max(dur, 10^{-6})}$                                                   | Tốc độ truyền tải tức thời chiều nhận (`management_plane.py:1764`). |
+| **8**  | **`smeansz`** |   Bytes   | $smeansz = \frac{sbytes}{\max(Spkts, 1)}$                                                     | Kích thước gói tin trung bình chiều gửi ($\le 1514\text{B}$). |
+| **9**  | **`dmeansz`** |   Bytes   | $dmeansz = \frac{dbytes}{\max(Dpkts, 1)}$                                                     | Kích thước gói tin trung bình chiều nhận.                   |
+| **10** | **`Ratio`**   |   Tỷ số   | $Ratio = \frac{sbytes}{dbytes + 10^{-6}}$                                                     | Tỷ lệ bất đối xứng lưu lượng (Asymmetry ratio).             |
 
-### 5.2. Đặc trưng Bổ sung & Gán Nhãn Ground-Truth
+### 5.2. Đặc trưng Bổ sung & Gán Nhãn Ground-Truth Chống Rò rỉ Tương lai (Zero Horizon Leakage)
 
-Ngoài 10 features cơ bản, hệ thống tự động bóc tách các trường ngữ cảnh mạng:
+Ngoài 10 features cơ bản, hệ thống tự động bóc tách các trường ngữ cảnh mạng và định danh vòng đời:
 
-- **`locality`:** Phân vùng không gian (0: Intra-Rack, 1: Intra-Cluster, 2: Intra-DC, 3: Extra-DC).
-- **`hop_count` & `full_path`:** Số lượng chặng switch và chuỗi đường đi chi tiết.
-- **`label`:** Nhãn phân loại Ground-Truth chuẩn Presto:
+- **`flow_instance_id`, `timestamp_epoch_ms`, `record_source`, `duration_source`, `is_completed`:** Định danh duy nhất từng phiên truyền và phân biệt rõ bản ghi bắt sớm (`early_probe_sub10ms`), bản ghi quét định kỳ (`periodic_poll_500ms` có lọc Single-Commit chống dòng Zombie), và bản ghi kết thúc phần cứng (`flow_removed_push`, `is_completed = 1`).
+- **`locality`:** Phân vùng không gian (`Intra-Rack`, `Intra-Cluster`, `Intra-DC`, `Extra-DC`).
+- **`hop_count` & `path`:** Số lượng chặng switch (1, 3, hoặc 5) và chuỗi đường đi chi tiết.
+- **`label`:** Trong suốt quá trình thu thập thời gian thực, `management_plane.py` giữ `label = -1` (Raw Unlabeled Telemetry) để triệt tiêu hoàn toàn nguy cơ rò rỉ nhãn tương lai (*Target/Horizon Leakage*). Sau khi luồng kết thúc, kịch bản hậu xử lý [`controller/standardize_dataset_v2.py`](file:///c:/Users/USER/Desktop/SDN%20KLTN/controller/standardize_dataset_v2.py) ghép 1-đối-1 bản ghi bắt sớm với bản ghi hoàn tất và gán nhãn chuẩn Presto SSoT theo dung lượng chiều đi cuối đời (`final_sbytes`):
   $$
-  label = \begin{cases} 1 \ (\text{Elephant Flow}), & \text{nếu } sbytes + dbytes \ge 64\text{ KB} \ (65,536\text{ Bytes}) \\ 0 \ (\text{Mice Flow}), & \text{nếu } sbytes + dbytes < 64\text{ KB} \end{cases}
+  label = \begin{cases} 1 \ (\text{Elephant Flow}), & \text{nếu } \text{final\_sbytes} \ge 64\text{ KB} \ (65,536\text{ Bytes}) \\ 0 \ (\text{Mice Flow}), & \text{nếu } \text{final\_sbytes} < 64\text{ KB} \end{cases}
   $$
-- **`polling_interval`:** Chu kỳ quét đồng bộ OpenFlow/Link/Flow Telemetry được tối ưu ở mức $\Delta t = 0.5\text{s}$ ($500\text{ ms}$), đảm bảo độ nhạy cao trong việc ghi nhận lưu lượng tức thời.
+- **`polling_interval`:** Chu kỳ quét đồng bộ OpenFlow/Link/Flow/Queue Telemetry được tối ưu ở mức $\Delta t = 0.5\text{s}$ ($500\text{ ms}$).
 
 ---
 
@@ -185,24 +188,26 @@ Hàm `trace_full_path()` trong [`controller/management_plane.py`](file:///c:/Use
 
 ---
 
-## 6. THIẾT KẾ CẤU TRÚC 6 FILE CSV TELEMETRY XUẤT BẢN
+## 6. THIẾT KẾ CẤU TRÚC 7 FILE CSV TELEMETRY XUẤT BẢN (+ 1 FILE CHUẨN HÓA AI)
 
-Toàn bộ dữ liệu đo kiểm viễn trắc được lưu trữ tại thư mục [`results/`](file:///c:/Users/USER/Desktop/SDN%20KLTN/results/) (và được đóng gói tự động vào các snapshot theo mốc thời gian `results/<YYYY-MM-DD_HH-MM>/`) với cấu trúc 6 luồng dữ liệu chuẩn hóa:
+Toàn bộ dữ liệu đo kiểm viễn trắc được lưu trữ tại thư mục [`results/`](file:///c:/Users/USER/Desktop/SDN%20KLTN/results/) (và được đóng gói tự động vào các snapshot theo mốc thời gian `results/<YYYY-MM-DD_HH-MM>/` kèm `run_manifest.json`) với cấu trúc chuẩn hóa:
 
-1. **`traffic_flow_dataset_with_paths.csv` (Dataset Luồng & Lộ trình Hop-by-Hop):**
-   `timestamp, src_ip, dst_ip, src_port, dst_port, protocol, dur, sbytes, dbytes, Spkts, Dpkts, Sload, Dload, smeansz, dmeansz, Ratio, hop_count, path, label, src_host, dst_host, locality, pkt_rate, byte_rate`
-   _(Gồm 24 đặc trưng toàn diện, phục vụ phân tích hành vi luồng và huấn luyện AI)._
-2. **`device_resource_utilization.csv` (Giám sát Tài nguyên Switch OVS & 33 Host Containers):**
+1. **`traffic_flow_dataset_with_paths.csv` (29 cột — Dataset Toàn bộ Vòng đời Luồng & Lộ trình Hop-by-Hop):**
+   `timestamp, timestamp_epoch_ms, flow_instance_id, src_ip, dst_ip, src_port, dst_port, protocol, dur, sbytes, dbytes, Spkts, Dpkts, Sload, Dload, smeansz, dmeansz, Ratio, hop_count, path, label, src_host, dst_host, locality, pkt_rate, byte_rate, record_source, duration_source, is_completed`
+2. **`completed_flows_dataset.csv` (29 cột — Tập Luồng Hoàn tất Chuẩn SSoT `is_completed = 1`):**
+   Cùng cấu trúc 29 cột như trên, chỉ lưu duy nhất 1 bản ghi tổng kết cuối đời từ `hardware_flow_removed` cho mỗi luồng (`31,557` luồng ở đợt 60p; `15,670` luồng ở đợt 30p).
+3. **`early_flow_classification_dataset.csv` (32 cột — Xuất bởi `standardize_dataset_v2.py`):**
+   Ghép 1-đối-1 đặc trưng bắt sớm (`early_dur, early_sbytes, early_dbytes, early_Spkts, early_Dpkts, early_Sload, early_Dload, early_smeansz, early_dmeansz, early_Ratio, early_pkt_rate, early_byte_rate, early_record_source`) với kết quả cuối đời (`final_dur, final_sbytes, final_dbytes, final_Spkts, final_Dpkts, label`).
+4. **`device_resource_utilization.csv` (14 cột — Giám sát Tài nguyên Switch OVS & 33 Host Containers):**
    `timestamp, node_name, node_type, cpu_percent, memory_usage_mb, memory_limit_mb, memory_percent, network_rx_bytes, network_tx_bytes, network_rx_mbps, network_tx_mbps, packet_drop_count, tcam_entries, tcam_usage_pct`
-3. **`system_and_network_health.csv` (Sức khỏe Hạ tầng & Dung lượng Bảng Luật TCAM):**
+5. **`system_and_network_health.csv` (16 cột — Sức khỏe Hạ tầng & Dung lượng Bảng Luật TCAM):**
    `timestamp, node_name, node_type, cpu_usage_pct, ram_used_mb, ram_limit_mb, ram_usage_pct, tcam_entries, tcam_usage_pct, total_tx_bytes, total_rx_bytes, tx_mbps, rx_mbps, total_tx_dropped, total_rx_dropped, total_errors`
-4. **`link_utilization_telemetry.csv` (Viễn trắc Liên kết Đa tầng & Mức Tải %):**
+6. **`link_utilization_telemetry.csv` (12 cột — Viễn trắc Liên kết Đa tầng & Mức Tải %):**
    `timestamp, src_node, dst_node, src_port, dst_port, link_type, capacity_mbps, tx_bytes_delta, tx_rate_mbps, utilization_pct, tx_dropped_delta, tx_errors_delta`
-5. **`network_evaluation_kpis.csv` (Chỉ số Chất lượng Dịch vụ Toàn mạng):**
+7. **`network_evaluation_kpis.csv` (12 cột — Chỉ số Chất lượng Dịch vụ Toàn mạng):**
    `timestamp, active_flows_count, active_elephant_flows, active_mice_flows, total_network_throughput_mbps, bisection_utilization_pct, overall_packet_loss_rate_pct, total_network_drops, jains_fairness_index, link_util_std_dev, avg_hop_count, avg_mice_duration_sec`
-6. **`queue_occupancy_ecn.csv` (Viễn trắc Hàng đợi Linux TC & Nhãn ECN CE):**
+8. **`queue_occupancy_ecn.csv` (9 cột — Viễn trắc Hàng đợi Linux TC & Nhãn ECN CE):**
    `timestamp, interface, qdisc_kind, backlog_bytes, backlog_packets, qlen, drops, ecn_marked, overlimits`
-   _(Ghi nhận độ sâu hàng đợi, số byte đang nghẽn và số lần vượt ngưỡng kích hoạt cờ ECN)._
 
 ---
 
@@ -228,22 +233,19 @@ Toàn bộ dữ liệu đo kiểm viễn trắc được lưu trữ tại thư m
 
 ---
 
-### 6.2. Bản chất Khoa học: Mẫu Viễn trắc Chuỗi Thời gian (75,197 dòng) vs. Luồng Độc lập Duy nhất (30,426 luồng)
+### 6.2. Bản chất Khoa học: Mẫu Viễn trắc Vòng đời Luồng (79,979 dòng) vs. Luồng Hoàn tất Duy nhất (31,557 luồng)
 
-Một vấn đề cốt lõi cần giải trình rõ ràng trước Hội đồng Khoa học:
+Một vấn đề cốt lõi được giải trình tường minh qua hai đợt chạy chuẩn (`2026-10-20_15-10` 60 phút và `2026-10-20_17-56` 30 phút):
 
-- **Số luồng phát từ bộ sinh tải:** `traffic_generator.py` phát ra tổng cộng **30,284 luồng**.
-- **Số luồng 5-tuple duy nhất trích xuất từ OVS:** Đạt **30,426 luồng** (khớp $99.6\%$ với số luồng phát, sai lệch chỉ $\approx 140$ luồng do các gói tin ARP, ICMP và probe ngầm).
-- **Tổng số dòng trong `traffic_flow_dataset_with_paths.csv`:** Ghi nhận **75,197 dòng**.
-- **Nguyên lý hình thành:** `management_plane.py` hoạt động theo chu kỳ quét định kỳ ($0.5\text{s} - 1.0\text{s}$). Khi một luồng kéo dài qua $N$ chu kỳ quét (hoặc luật flow rule đang chờ `idle_timeout` để đóng kết nối), bộ giám sát sẽ ghi nhận $N$ lát cắt viễn trắc (Periodic Snapshots) phản ánh sự tích lũy số byte và tiến trình truyền tải theo thời gian:
-  - 4,625 luồng cực ngắn tồn tại 1 chu kỳ $\rightarrow$ 4,625 bản ghi.
-  - 7,395 luồng tồn tại 2 chu kỳ $\rightarrow$ 14,790 bản ghi.
-  - 17,858 luồng tồn tại 3 chu kỳ $\rightarrow$ 53,574 bản ghi.
-  - 538 luồng tồn tại 4 chu kỳ $\rightarrow$ 2,152 bản ghi.
-  - $\text{Tổng cộng} = 4,625 + 14,790 + 53,574 + 2,152 + \dots = \mathbf{75,197\text{ dòng}}$.
+- **Số luồng hoàn tất duy nhất (`completed_flows_dataset.csv`):** Đạt **31,557 luồng** (đợt 60p) và **15,670 luồng** (đợt 30p), $100\%$ được thu nhận từ sự kiện phần cứng `hardware_flow_removed` với tỷ lệ thất thoát IPC chỉ **$0.01\% \sim 0.06\%$**.
+- **Tổng số dòng trong `traffic_flow_dataset_with_paths.csv`:** Ghi nhận **79,979 dòng** (đợt 60p) và **38,897 dòng** (đợt 30p).
+- **Nguyên lý hình thành (3 giai đoạn vòng đời trên mỗi `flow_instance_id`):**
+  1. **Giai đoạn Bắt sớm (`early_probe_sub10ms`):** 1 bản ghi chụp nhanh sau $\sim 8\text{ms}$ từ khi luồng khởi tạo (trung bình $\sim 31,557$ dòng).
+  2. **Giai đoạn Đang truyền (`periodic_poll_500ms`):** Chỉ xuất bản ghi khi số byte của luồng thực sự tăng trưởng giữa 2 chu kỳ quét (`tot_bytes > tracker["bytes"]` — cơ chế **Single Commit State Machine** giúp loại bỏ $99.8\%$ các dòng Zombie chờ `idle_timeout`).
+  3. **Giai đoạn Kết thúc (`flow_removed_push`, `is_completed = 1`):** 1 bản ghi tổng kết cuối đời ($\sim 31,537$ dòng).
 - **Ứng dụng:**
-  1. _Bộ dữ liệu 75k dòng:_ Phục vụ phân tích động học mạng, trực quan hóa chuỗi thời gian (Time-series Network Dynamics).
-  2. _Bộ dữ liệu lọc trùng 30.4k luồng (Deduplicated Dataset):_ Phục vụ gán nhãn Ground-Truth tĩnh và huấn luyện mô hình phân loại luồng Machine Learning Offline.
+  1. *`traffic_flow_dataset_with_paths.csv` (79,979 dòng):* Phục vụ phân tích động học mạng và truy vết lộ trình thời gian thực.
+  2. *`completed_flows_dataset.csv` (31,557 luồng) & `early_flow_classification_dataset.csv` (31,557 cặp 1–1):* Phục vụ kiểm định thống kê KS-Test và huấn luyện mô hình AI Early Flow Classifier không rò rỉ nhãn.
 
 ---
 

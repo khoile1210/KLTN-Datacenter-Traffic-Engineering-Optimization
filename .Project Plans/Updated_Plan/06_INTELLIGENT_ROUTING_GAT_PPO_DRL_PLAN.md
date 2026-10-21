@@ -48,7 +48,7 @@ Mạng DCN được biểu diễn dưới dạng đồ thị có hướng $\math
 ---
 
 ### 3.2. Không gian Hành động (Action Space $\mathcal{A}$)
-Tại mỗi chu kỳ điều khiển $\Delta t = 2.0\text{s}$, Agent xuất ra vector tỷ lệ phân chia lưu lượng liên tục (Continuous Splitting Weights) trên $K$ đường dẫn khả thi (qua các Core/Spine switches):
+Tại mỗi chu kỳ điều khiển $\Delta t = 2.0\text{s}$, Agent xuất ra vector tỷ lệ phân chia lưu lượng liên tục (Continuous Splitting Weights) trên $K$ đường dẫn khả thi (trong topo 2-Cluster Clos: mỗi Access Switch có $K_{\text{ToR}} = 2$ cổng Uplink nối lên 2 Aggregation Switches của cụm, và mỗi Aggregation Switch có $K_{\text{Agg}} = 2$ cổng Uplink nối lên 2 Core Switches `c1, c2`, tạo thành $K = 2 \times 2 = 4$ lộ trình xuyên cụm hoặc $2$ bucket trực tiếp trên mỗi Group Table):
 $$\vec{a}_t = [w_1, w_2, \dots, w_K]^T \in \mathbb{R}^K, \quad \text{thỏa mãn } \sum_{k=1}^K w_k = 1 \ \text{và } w_k \ge 0$$
 Vector $\vec{a}_t$ được chuẩn hóa thông qua tầng kích hoạt **Softmax** tại lớp output của mạng Policy Actor:
 $$w_k = \frac{\exp(z_k)}{\sum_{j=1}^K \exp(z_j)}$$

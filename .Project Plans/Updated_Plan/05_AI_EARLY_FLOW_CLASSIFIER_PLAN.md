@@ -5,7 +5,7 @@
 > **Thuộc dự án:** Nghiên cứu Tối ưu hóa Kỹ thuật Lưu lượng trong Mạng DCN Dựa trên SDN và AI (SDN-AI DCN)  
 > **Cố vấn chuyên môn:** Senior SDN Architect (Gemini 4 Argon)  
 > **Trạng thái thực tế:** **SẴN SÀNG TRIỂN KHAI (PHASE 2 WORK PACKAGE)**  
-> **Thư mục mã nguồn:** [`ml_engine/classifier/`](file:///c:/Users/USER/Desktop/SDN%20KLTN/ml_engine/classifier/), [`results/traffic_flow_dataset_with_paths.csv`](file:///c:/Users/USER/Desktop/SDN%20KLTN/results/traffic_flow_dataset_with_paths.csv)  
+> **Thư mục mã nguồn:** [`ml_engine/classifier/`](file:///c:/Users/USER/Desktop/SDN%20KLTN/ml_engine/classifier/), [`controller/standardize_dataset_v2.py`](file:///c:/Users/USER/Desktop/SDN%20KLTN/controller/standardize_dataset_v2.py), [`results/2026-10-20_15-10/early_flow_classification_dataset.csv`](file:///c:/Users/USER/Desktop/SDN%20KLTN/results/2026-10-20_15-10/early_flow_classification_dataset.csv)  
 
 ---
 
@@ -60,7 +60,7 @@ Mô hình tiếp nhận bộ đặc trưng chia làm 3 nhóm rõ ràng:
 Theo hồ sơ phân phối thực nghiệm của bài báo Facebook SIGCOMM 2015 và kiến trúc Presto SIGCOMM 2015, ngưỡng phân tách luồng Voi/Chuột được xác lập tại $S_{\text{threshold}} = 65,536\text{ Bytes}$ ($64\text{ KB}$, ứng với phân vị $P_{83}$):
 $$y = \begin{cases} 1 \ (\text{Elephant Flow}), & \text{khi } sbytes \ge 65,536\text{ Bytes} \ (64\text{ KB}) \\ 0 \ (\text{Mice Flow}), & \text{khi } sbytes < 65,536\text{ Bytes} \end{cases}$$
 - **Xử lý Mất cân bằng Mẫu (Class Imbalance):**
-  Trong tập thực nghiệm `results/2026-10-19_23-38/completed_flows_dataset.csv` (`4,772` luồng), số lượng luồng Chuột chiếm $82.71\%$ (`3,947` luồng), trong khi luồng Voi chiếm $17.29\%$ (`825` luồng). Đề tài áp dụng kỹ thuật cân bằng trọng số lớp (Class Weighting):
+  Trong tập thực nghiệm chuẩn hóa 60 phút [`results/2026-10-20_15-10/early_flow_classification_dataset.csv`](file:///c:/Users/USER/Desktop/SDN%20KLTN/results/2026-10-20_15-10/early_flow_classification_dataset.csv) (`31,557` cặp luồng 1–1; hoặc tập 30 phút `2026-10-20_17-56` gồm `15,670` luồng), số lượng luồng Chuột chiếm $82.29\%$ (`25,968` luồng), trong khi luồng Voi chiếm $17.71\%$ (`5,589` luồng). Đề tài áp dụng kỹ thuật cân bằng trọng số lớp (Class Weighting):
   $$w_{\text{Elephant}} = \frac{N_{\text{total}}}{2 \cdot N_{\text{Elephant}}}, \quad w_{\text{Mice}} = \frac{N_{\text{total}}}{2 \cdot N_{\text{Mice}}}$$
   kết hợp hàm mất mát Focal Loss / Weighted Cross-Entropy để phạt nặng các trường hợp bỏ sót luồng Voi.
 

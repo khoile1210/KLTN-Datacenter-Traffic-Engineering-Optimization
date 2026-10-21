@@ -16,8 +16,9 @@
 2. **Khắc phục Triệt để Điểm nghẽn Mặt phẳng Điều khiển (Control Plane Bottleneck Elimination):**
    - Giải quyết triệt để rủi ro bão bản tin `Packet-In` bằng cơ chế **Proxy ARP** thông minh (triệt tiêu $100\%$ bão Broadcast ARP toàn mạng).
    - Tích hợp **Debounce Timer (2.0s)** trong khám phá tô-pô LLDP nhằm chống hiện tượng bão bản tin cập nhật FlowMod khi khởi động hoặc có biến động liên kết (Link Flapping).
-   - Cơ chế **Fast In-Memory Dedup với TTL 35s** ngăn chặn hiện tượng trùng lặp luồng điều khiển khi mạng chịu tải cao.
-3. **Cài đặt Tự động Cặp Flow Rules Đối xứng 5-tuple (Bi-Flow Pairing):** Đảm bảo OVS datapath đếm độc lập và chính xác từng gói tin, từng byte cho cả 2 chiều Forward ($s \to d$) và Reverse ($d \to s$), phục vụ việc trích xuất bộ 10 đặc trưng đầu vào cho mô hình AI.
+   - Cơ chế **Fast In-Memory Dedup (`self.installed_biflows`) với TTL 1.5s** ngăn chặn hiện tượng trùng lặp luồng điều khiển khi mạng chịu tải cao mà vẫn cho phép tái sử dụng cổng nhanh.
+   - Cơ chế **Coalesced Sub-10ms Early Flow Probe (`8ms`)** gom nhóm truy vấn phần cứng `OFPFlowStatsRequest(table_id=0)` để bắt đặc trưng sớm phục vụ AI mà không gây bão sự kiện.
+3. **Cài đặt Tự động Cặp Flow Rules Đối xứng 5-tuple (Bi-Flow Pairing, `idle_timeout=2s`):** Đảm bảo OVS datapath đếm độc lập và chính xác từng gói tin, từng byte cho cả 2 chiều Forward ($s \to d$) và Reverse ($d \to s$), đồng thời cộng bù gói đầu tiên (`packet_in_accounting`) và kích hoạt `EventOFPFlowRemoved` nhanh sau `2.0s` để đo chính xác True FCT.
 4. **Hỗ trợ Bẻ hướng Chủ động Luồng Voi (Elephant Flow Steering):** Sẵn sàng cài đặt luật độ ưu tiên tuyệt đối `Priority 1000` để lái luồng Voi vào cổng nội bộ `proxy-int` của NFV Proxy khi nhận tín hiệu từ tầng Machine Learning.
 
 ---
@@ -43,9 +44,10 @@ Hệ thống triển khai kiến trúc 2 bảng OpenFlow 1.3 tiêu chuẩn công
 | TABLE 0: FLOW CLASSIFICATION & TELEMETRY METERING (BẢNG PHÂN LOẠI & THỐNG KÊ)                     |
 +───────────────────────────────────────────────────────────────────────────────────────────────────+
 | • Priority 1000: Elephant Flow Steering Rule (Match 5-tuple) ────► Action: Output(proxy-int)      |
-| • Priority 150 : Active Bi-flow Rule (Match 5-tuple, idle=30s)───► Instruction: GotoTable(1)     |
+| • Priority 200 : ARP Proxy Rule (eth_type = 0x0806) ─────────────► Action: Output(CONTROLLER)     |
+| • Priority 150 : Active Bi-flow Rule (Match 5-tuple, idle=2s) ───► Instruction: GotoTable(1)     |
 | • Priority 60  : ECN Congestion Experienced Rule (ip_ecn = 3) ──► Instruction: GotoTable(1)     |
-| • Priority 50  : First-Packet Ingress Host Port Trigger ─────────► Action: Controller + GotoTab(1)|
+| • Priority 50  : First-Packet Ingress Host Port Trigger ─────────► Action: Output(CONTROLLER)     |
 | • Priority 0   : Default Table 0 Miss Rule ──────────────────────► Instruction: GotoTable(1)     |
 +──────────────────────────────────────────────────┬────────────────────────────────────────────────+
                                                    │
@@ -67,10 +69,11 @@ Hệ thống triển khai kiến trúc 2 bảng OpenFlow 1.3 tiêu chuẩn công
 | Thứ tự | Độ ưu tiên (Priority) | Điều kiện Khớp (Match Fields)                                                  | Hành động / Lệnh (Actions / Instructions)                                              | Mục đích Kỹ thuật                                                                                                                                                                   |
 | :----: | :-------------------: | :----------------------------------------------------------------------------- | :------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **1**  |       **1000**        | `eth_type=0x0800`, `ip_proto=6/17`, `ipv4_src`, `ipv4_dst`, `l4_src`, `l4_dst` | `[OFPActionOutput(proxy_port)]`                                                        | **Bẻ hướng luồng Voi:** Khi AI phát hiện luồng Voi, luật này được cài đặt để đẩy toàn bộ gói tin vào cổng `proxy-int` của NFV Proxy xử lý phân mảnh.                                |
-| **2**  |        **150**        | `eth_type=0x0800`, `ip_proto=6/17`, `ipv4_src`, `ipv4_dst`, `l4_src`, `l4_dst` | `[OFPInstructionGotoTable(1)]`, `idle_timeout=30s`                                     | **Đếm luồng Bi-flow 2 chiều:** OVS tự động tích lũy `packet_count` và `byte_count` độc lập cho từng luồng phục vụ Telemetry, chuyển gói ngay sang Table 1.                          |
-| **3**  |        **60**         | `eth_type=0x0800`, `ip_proto=6`, `ip_ecn=3` (Cờ CE `0x03`)                     | `[OFPInstructionGotoTable(1)]`                                                         | **Đếm gói tin tắc nghẽn ECN:** Tích lũy số lượng gói tin bị đánh dấu CE tại Data Plane để Management Plane tính toán mức độ tắc nghẽn.                                              |
-| **4**  |        **50**         | `in_port in host_ports`, `eth_type=0x0800`                                     | `[OFPActionOutput(OFPP_CONTROLLER, OFPCML_NO_BUFFER)]`, `[OFPInstructionGotoTable(1)]` | **Reactive Learning an toàn:** Gói tin đầu tiên gửi 1 bản sao lên Ryu để cài đặt luật Bi-flow (Priority 150), đồng thời **vẫn được chuyển tiếp ngay** sang Table 1 mà không bị trễ! |
-| **5**  |         **0**         | `*` (Wildcard)                                                                 | `[OFPInstructionGotoTable(1)]`                                                         | **Table 0 Default Miss:** Cho phép mọi gói tin bình thường đi tiếp sang bảng định tuyến Table 1.                                                                                    |
+| **2**  |        **200**        | `eth_type=0x0806` (ARP)                                                        | `[OFPActionOutput(OFPP_CONTROLLER, OFPCML_NO_BUFFER)]`                                 | **Proxy ARP:** Chặn toàn bộ gói tin ARP tại switch biên để Controller phản hồi trực tiếp từ `host_db`, triệt tiêu 100% bão Broadcast ARP.                                           |
+| **3**  |        **150**        | `eth_type=0x0800`, `ip_proto=6/17`, `ipv4_src`, `ipv4_dst`, `l4_src`, `l4_dst` | `[OFPInstructionGotoTable(1)]`, `idle_timeout=2s`, `OFPFF_SEND_FLOW_REM` (Ingress)     | **Đếm luồng Bi-flow 2 chiều & Đo True FCT:** OVS tự động tích lũy `packet_count` và `byte_count` độc lập cho từng luồng trên cả Ingress/Egress switch và báo `FlowRemoved` sau 2s.   |
+| **4**  |        **60**         | `eth_type=0x0800`, `ip_ecn=3` (Cờ CE `0x03`)                                   | `[OFPInstructionGotoTable(1)]`                                                         | **Đếm gói tin tắc nghẽn ECN:** Tích lũy số lượng gói tin IPv4 bị đánh dấu CE tại Data Plane để Management Plane tính toán mức độ tắc nghẽn.                                         |
+| **5**  |        **50**         | `in_port in host_ports`, `eth_type=0x0800`, `ip_proto=6/17`                    | `[OFPActionOutput(OFPP_CONTROLLER, OFPCML_NO_BUFFER)]`                                 | **Bắt gói đầu & Cài Bi-flow:** Gói đầu tiên (TCP SYN / UDP #1) gửi lên Ryu để ghi `packet_in_accounting`, cài luật `Priority 150`, hẹn giờ Early Probe `8ms`, rồi phát qua `OFPPacketOut`. |
+| **6**  |         **0**         | `*` (Wildcard)                                                                 | `[OFPInstructionGotoTable(1)]`                                                         | **Table 0 Default Miss:** Cho phép mọi gói tin bình thường đi tiếp sang bảng định tuyến Table 1.                                                                                    |
 
 ---
 
@@ -131,9 +134,10 @@ datapath.send_msg(req)
 - **Giải pháp của Đề tài:**
   Triển khai luồng `Debounce Timer`: Khi có sự kiện thay đổi liên kết, Controller thiết lập hẹn giờ chờ $2.0\text{ giây}$. Nếu trong khoảng thời gian này có thêm sự kiện mới, timer được reset. Chỉ khi toàn bộ tô-pô mạng hoàn toàn tĩnh và ổn định trong $2.0\text{s}$, Controller mới tiến hành tính toán ma trận đường đi và cài đặt hàng loạt một lần duy nhất.
 
-### 4.3. Fast In-Memory Dedup với TTL 35s
+### 4.3. Fast In-Memory Dedup (`installed_biflows` với TTL 1.5s) & Coalesced Sub-10ms Early Flow Probe (8ms)
 
-Bộ nhớ đệm trong RAM `self.recent_biflows = {}` ghi nhận mọi cặp luồng 5-tuple vừa được cài đặt. Nếu các gói tin tiếp theo của cùng một luồng tiếp tục bị đẩy lên Controller trong thời gian $TTL = 35\text{ giây}$, Controller lập tức bỏ qua (`pass`), triệt tiêu hoàn toàn rủi ro nghẽn CPU Ryu khi sinh tải hàng chục ngàn luồng đồng thời.
+- **Chống cài đặt trùng lặp (`self.installed_biflows`):** Bộ nhớ đệm trong RAM ghi nhận mọi cặp luồng 5-tuple vừa được cài đặt với thời gian giữ $TTL = 1.5\text{ giây}$ (`controller.py:340-346`). Nếu các gói tin tiếp theo của cùng một luồng tiếp tục chạm Controller trước khi OVS kịp đồng bộ bảng luật, Controller chỉ chuyển tiếp gói qua `OFPPacketOut` mà không gửi lại `FlowMod` hay ghi đè `packet_in_accounting`.
+- **Cơ chế Bắt sớm Gom lô Vi mô 8ms (`pending_early_probes`):** Ngay khi cài luật `Priority 150`, Controller đưa luồng vào danh sách chờ của switch và kích hoạt `hub.spawn_after(0.008, self._fire_early_probe, datapath, dpid)` (`controller.py:368-378`). Sau đúng $8\text{ ms}$, Controller chỉ phát **1 bản tin `OFPFlowStatsRequest(table_id=0)` duy nhất** cho toàn bộ các luồng mới xuất hiện trên switch đó, đón `EventOFPFlowStatsReply` và đẩy sự kiện `EARLY_FLOW_STATS` qua kênh TCP Loopback IPC (`127.0.0.1:6654`) sang `management_plane.py`.
 
 ---
 
@@ -141,17 +145,18 @@ Bộ nhớ đệm trong RAM `self.recent_biflows = {}` ghi nhận mọi cặp lu
 
 Toàn bộ logic trên được lập trình hoàn chỉnh trong tệp [`controller/controller.py`](file:///c:/Users/USER/Desktop/SDN%20KLTN/controller/controller.py):
 
-- `switch_features_handler()` (Dòng 145-175): Khởi tạo Table-Miss Table 0 và Table 1.
-- `packet_in_handler()` (Dòng 217-285): Xử lý Proxy ARP và bóc tách 5-tuple IPv4/TCP.
-- `install_symmetric_biflow()` (Dòng 295-340): Cài đặt cặp luật Bi-flow đối xứng Priority 150 tại Table 0.
-- `install_ecmp_for_single_host()` (Dòng 345-420): Khởi tạo Group Table `OFPGT_SELECT` và luật định tuyến Table 1.
-- `steer_elephant_flow()` (Dòng 424-446): Cài đặt luật Priority 1000 bẻ luồng Voi vào cổng `proxy-int`.
+- `switch_features_handler()` (Dòng 141-218): Khởi tạo Table-Miss Table 0 và Table 1, luật Proxy ARP (Priority 200), ECN CE (Priority 60) và Host Ingress Trap (Priority 50).
+- `packet_in_handler()` (Dòng 293-419): Xử lý Proxy ARP, bóc tách 5-tuple IPv4/TCP/UDP, ghi nhận `packet_in_accounting`, hẹn giờ Early Probe `8ms` và đẩy `OFPPacketOut`.
+- `install_symmetric_biflow()` (Dòng 421-456): Cài đặt cặp luật Bi-flow đối xứng Priority 150 (`idle_timeout=2s`) tại Table 0 trên cả Ingress và Egress Switch.
+- `flow_removed_handler()` & `flow_stats_reply_handler()` (Dòng 486-765): Thu nhận bản tin `EventOFPFlowRemoved` và `EventOFPFlowStatsReply`, cộng bù gói đầu tiên và đẩy qua TCP IPC (`127.0.0.1:6654`).
+- `install_ecmp_for_single_host()` (Dòng 770-823): Khởi tạo Group Table `OFPGT_SELECT` và luật định tuyến Table 1.
+- `steer_elephant_flow()` (Dòng 831-853): Cài đặt luật Priority 1000 bẻ luồng Voi vào cổng `proxy-int`.
 
 ---
 
 ## 6. TIÊU CHÍ KIỂM ĐỊNH & NGHIỆM THU HỌC THUẬT (ACCEPTANCE GATES)
 
-- [x] **Độc lập Pipeline:** Kiểm tra qua `ovs-ofctl -O OpenFlow13 dump-flows s1`, xác nhận Table 0 chứa đúng các luật Priority 150, 60, 50 và Table 1 chứa đúng luật ECMP Priority 100.
+- [x] **Độc lập Pipeline:** Kiểm tra qua `ovs-ofctl -O OpenFlow13 dump-flows a1`, xác nhận Table 0 chứa đúng các luật Priority 200, 150, 60, 50 và Table 1 chứa đúng luật ECMP Priority 100.
 - [x] **Zero ARP Flood:** Giám sát cổng switch bằng `tcpdump`, xác nhận không xuất hiện bất kỳ gói tin ARP Broadcast tràn mạng nào.
-- [x] **Đếm đúng Bi-Flow:** Sau khi phát lưu lượng, câu lệnh `dump-flows` hiển thị chính xác byte count và packet count của cả 2 chiều Forward và Backward.
-- [x] **Không rớt gói khi học luồng:** Tỷ lệ mất gói của gói tin đầu tiên trong luồng đạt $0\%$ nhờ cơ chế chuyển tiếp đồng thời `GotoTable(1)`.
+- [x] **Đếm đúng Bi-Flow & Bù gói đầu:** Sau khi phát lưu lượng, `packet_in_accounting` cộng bù chính xác gói tin đầu tiên giúp tổng byte/packet của cả 2 chiều Forward và Backward khớp 100% với payload truyền tải.
+- [x] **Không rớt gói khi học luồng:** Tỷ lệ mất gói của gói tin đầu tiên trong luồng đạt $0\%$ nhờ cơ chế cài đặt trước lên Egress Switch và phát lại qua `OFPPacketOut`.

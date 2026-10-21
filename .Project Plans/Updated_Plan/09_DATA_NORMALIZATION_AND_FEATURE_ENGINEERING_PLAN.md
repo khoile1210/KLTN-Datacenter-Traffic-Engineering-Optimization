@@ -4,8 +4,8 @@
 > **Mã chuyên đề:** `PLAN-WP09-DATA-NORMALIZATION`  
 > **Thuộc dự án:** Nghiên cứu Tối ưu hóa Kỹ thuật Lưu lượng trong Mạng DCN Dựa trên SDN và AI (SDN-AI DCN)  
 > **Cố vấn chuyên môn:** Primary Agent, Senior SDN Architect (**Gemini 4 Argon**) & Senior System/ML Critic (**Opus 5.5**)  
-> **Trạng thái thực tế:** **SẴN SÀNG TRIỂN KHAI (GIAI ĐOẠN TIỀN XỬ LÝ & KHẢO SÁT FEATURE IMPORTANCE)**  
-> **Nguồn dữ liệu thô đầu vào:** [`results/2026-10-19_23-38/completed_flows_dataset.csv`](file:///c:/Users/USER/Desktop/SDN%20KLTN/results/2026-10-19_23-38/completed_flows_dataset.csv) (`4,772` luồng hoàn tất SSoT) & [`results/2026-10-19_23-38/traffic_flow_dataset_with_paths.csv`](file:///c:/Users/USER/Desktop/SDN%20KLTN/results/2026-10-19_23-38/traffic_flow_dataset_with_paths.csv) (`12,443` bản ghi viễn trắc)  
+> **Trạng thái thực tế:** **ĐÃ TRIỂN KHAI SCRIPT CHUẨN HÓA (`controller/standardize_dataset_v2.py`) & SẴN SÀNG KHẢO SÁT FEATURE IMPORTANCE**  
+> **Nguồn dữ liệu thô đầu vào:** [`results/2026-10-20_15-10/completed_flows_dataset.csv`](file:///c:/Users/USER/Desktop/SDN%20KLTN/results/2026-10-20_15-10/completed_flows_dataset.csv) (`31,557` luồng hoàn tất SSoT), [`results/2026-10-20_15-10/traffic_flow_dataset_with_paths.csv`](file:///c:/Users/USER/Desktop/SDN%20KLTN/results/2026-10-20_15-10/traffic_flow_dataset_with_paths.csv) (`79,979` bản ghi viễn trắc) & [`results/2026-10-20_15-10/early_flow_classification_dataset.csv`](file:///c:/Users/USER/Desktop/SDN%20KLTN/results/2026-10-20_15-10/early_flow_classification_dataset.csv) (`31,557` cặp ghép 1–1)  
 
 ---
 
@@ -53,7 +53,7 @@ Sau khi tầng thu thập viễn trắc thô (Raw Telemetry Ingestion) đã đ�
 
 ## 3. QUY TRÌNH 5 BƯỚC CHUẨN HÓA DỮ LIỆU (5-STAGE NORMALIZATION PIPELINE)
 
-Quy trình chuẩn hóa sẽ được hiện thực hóa thành kịch bản độc lập `controller/prepare_dataset.py` (hoặc `ml_engine/classifier/feature_engineering.py`), giữ nguyên vẹn file CSV thô gốc và xuất ra file sạch phục vụ huấn luyện AI:
+Quy trình chuẩn hóa được hiện thực hóa qua kịch bản [`controller/standardize_dataset_v2.py`](file:///c:/Users/USER/Desktop/SDN%20KLTN/controller/standardize_dataset_v2.py) (xuất ra `early_flow_classification_dataset.csv` ghép 1-đối-1 theo `flow_instance_id`) kết hợp với `ml_engine/classifier/feature_engineering.py`, giữ nguyên vẹn file CSV thô gốc và xuất ra file sạch phục vụ huấn luyện AI:
 
 ```mermaid
 flowchart LR

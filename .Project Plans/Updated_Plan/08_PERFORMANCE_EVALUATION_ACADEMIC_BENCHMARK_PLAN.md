@@ -72,8 +72,8 @@
 Để so sánh công bằng giữa các luồng có kích thước khác nhau, FCT được chuẩn hóa theo thời gian lý tưởng không tải:
 $$\text{Ideal FCT}(s) = RTT_{\text{base}} + \frac{s}{C_{\text{host}}}$$
 $$\text{NormFCT} = \frac{\text{Actual FCT}(s)}{\text{Ideal FCT}(s)}$$
-- **Mice Flow FCT ($s < 100\text{ KB}$):** Đánh giá Mean FCT và **Tail Latency ($P_{95}, P_{99}$)**. Mục tiêu: Giảm thiểu độ trễ đuôi để bảo vệ SLA ứng dụng Web RPC.
-- **Elephant Flow FCT ($s \ge 100\text{ KB}$):** Đánh giá tốc độ truyền tải trung bình.
+- **Mice Flow FCT ($s < 64\text{ KB}$, chuẩn SSoT $65,536\text{ Bytes}$):** Đánh giá Mean FCT và **Tail Latency ($P_{95}, P_{99}$)**. Mục tiêu: Giảm thiểu độ trễ đuôi để bảo vệ SLA ứng dụng Web RPC.
+- **Elephant Flow FCT ($s \ge 64\text{ KB}$):** Đánh giá tốc độ truyền tải trung bình.
 
 ### 4.2. Hiệu suất Băng thông Mặt cắt Bisection (Bisection Bandwidth Efficiency $\eta$)
 Đo lường mức độ khai thác tài nguyên phần cứng của mạng đa tầng Clos:
@@ -105,12 +105,12 @@ $$D = \sup_x \left| F_{\text{exp}}(x) - F_{\text{fb}}(x) \right|$$
   * $D$ đại diện cho **khoảng cách cực đại (độ lệch lớn nhất)** theo phương thẳng đứng giữa 2 đường cong tích lũy ECDF trên đồ thị log-scale ($D \in [0, 1]$).
   * $D$ càng tiệm cận $0$, hai phân phối càng trùng khít hoàn hảo.
   * Trong nghiên cứu mạng DCN: $D \le 0.15 - 0.20$ được hội đồng khoa học quốc tế công nhận là mức tương đồng xuất sắc.
-  * *Kết quả thực nghiệm:* 
-    - **Flow Size KS $D = 0.1564$:** Hai đường cong bám sát nhau chặt chẽ, khẳng định mô hình sinh tải tái hiện trung thực phân phối luồng Voi/Chuột của Facebook.
-    - **Flow Duration KS $D = 0.4968$:** Phản ánh đặc trưng vật lý của môi trường ảo hóa Containernet (ngưỡng sàn $1\text{ms}$ do lượng tử hóa bộ lập lịch Linux Kernel và hệ số co giãn piecewise scaling $\alpha = 0.01$).
+  * *Kết quả thực nghiệm (`results/2026-10-20_15-10` & `17-56`):* 
+    - **Flow Size KS $D = 0.0858 \sim 0.0885$ (sau khi quy đổi L7 Payload):** Hai đường cong bám sát nhau chặt chẽ ($D \ll 0.15$), khẳng định mô hình sinh tải tái hiện trung thực phân phối luồng Voi/Chuột của Facebook.
+    - **Flow Duration KS $D = 0.5157 \sim 0.5162$:** Phản ánh đặc trưng vật lý của môi trường ảo hóa Containernet (ngưỡng sàn $1\text{ms}$ do lượng tử hóa bộ lập lịch Linux Kernel, hệ số co giãn piecewise scaling $\alpha = 0.01$ và truyền tải socket liền mạch không có think-time ứng dụng).
 - **Mức Ý nghĩa Thống kê ($p$-value):**
   * Là xác suất bác bỏ giả thuyết $H_0$ ("Hai tập mẫu đến từ cùng một phân phối").
-  * Do cỡ mẫu thực nghiệm cực lớn ($N = 75,197$ luồng), theo lý thuyết giới hạn trung tâm, bất kỳ sai số vi mô vật lý nào cũng đưa $p \to 0.000$. Vì vậy, độ tương đồng thực tế được quyết định bởi **độ nhỏ của giá trị $D$**.
+  * Do cỡ mẫu thực nghiệm cực lớn ($N = 15,670 \sim 31,557$ luồng hoàn tất, $79,979$ dòng trace), theo lý thuyết giới hạn trung tâm, bất kỳ sai số vi mô vật lý nào cũng đưa $p \to 0.000$. Vì vậy, độ tương đồng thực tế được quyết định bởi **độ nhỏ của giá trị $D$**.
 
 ---
 
@@ -164,9 +164,9 @@ Bộ biểu đồ trực quan hóa được lưu trữ tập trung tại snapsho
 
 ## 7. TIÊU CHÍ ĐÁNH GIÁ & NGHIỆM THU HỌC THUẬT (ACCEPTANCE GATES)
 
-- [x] **Kiểm định Thống kê Kolmogorov-Smirnov Đạt chuẩn:** Flow Size $D = 0.1564 \le 0.20$, khẳng định tính trung thực khoa học của bộ dữ liệu giả lập.
-- [x] **Tỷ lệ Phân bổ Không gian Khớp Facebook Table 3:** Sai lệch giữa thực nghiệm và bài báo Facebook đạt mức vi mô $\le 0.85\%$.
-- [x] **Thiết lập Baseline Đối chuẩn:** Jain's Fairness Index $\mathcal{J} = 0.806$ và Packet Loss $= 0.00\%$ được ghi nhận chuẩn xác làm mốc so sánh cho Phase AI.
+- [x] **Kiểm định Thống kê Kolmogorov-Smirnov Đạt chuẩn:** Flow Size $D = 0.0858 \sim 0.0885 \le 0.15$, khẳng định tính trung thực khoa học của bộ dữ liệu giả lập.
+- [x] **Tỷ lệ Phân bổ Không gian Khớp Facebook Table 3:** Sai lệch giữa thực nghiệm và bài báo Facebook đạt mức vi mô $\le 0.65\%$.
+- [x] **Thiết lập Baseline Đối chuẩn:** Jain's Fairness Index (toàn thời gian $\mathcal{J} = 0.8384$, khi có tải Core-Agg $\mathcal{J}_{\text{active}} = 0.1777$) và Packet Loss $= 0.00\%$ được ghi nhận chuẩn xác làm mốc so sánh cho Phase AI.
 - [ ] **Mức cải thiện FCT Luồng Chuột (Phase 3):** Giảm tối thiểu $25\%$ Mean FCT và giảm tối thiểu $50\%$ Tail Latency $P_{99}$ so với Baseline ECMP.
 - [ ] **Mức cải thiện Goodput Luồng Voi (Phase 3):** Tăng tối thiểu $35\%$ thông lượng hữu ích Goodput cho các luồng Voi lớn.
 - [ ] **Tính Ổn định của Cơ chế Fail-Open:** Khi cố tình ngắt Controller hoặc AI engine, mạng tự động quay về chế độ ECMP Data Plane cơ bản với thời gian gián đoạn $\Delta t = 0\text{ ms}$.
