@@ -135,7 +135,7 @@ class UnifiedCdfSampler:
         # 7. Cấu hình mạng
         net_cfg = cfg.get("network_runtime", {})
         self.iperf_ports = net_cfg.get("iperf_ports", [5201, 5202, 5203, 5204])
-        self.min_sleep_sec = float(net_cfg.get("min_sleep_sec", 0.01))
+        self.min_sleep_sec = float(net_cfg.get("min_sleep_sec", 0.0001))
 
     def _load_cdf_profiles(self):
         """Nạp 3 file CSV hồ sơ phân phối thống nhất và chuẩn bị mảng nội suy nhanh."""
@@ -187,8 +187,9 @@ class UnifiedCdfSampler:
     def sample_inter_arrival(self):
         """
         Lấy mẫu khoảng thời gian chờ giữa 2 luồng liên tiếp (Giây):
-        1. u ~ Uniform(0, 1) -> dt_paper
-        2. Dãn nhịp phát: dt_scaled = dt_paper * D_arrival
+        1. u ~ Uniform(0.001, 0.999) -> dt_paper từ ECDF
+        2. Dãn nhịp phát: dt_scaled = dt_paper * D_arrival (16.0x)
+        3. Kẹp sàn tối thiểu theo min_sleep_sec (100 µs, bảo toàn trọn vẹn dải 176 µs -> 2.72 s)
         """
         u = random.uniform(0.001, 0.999)
         log_dt = np.interp(u, self.u_ia, self.log_v_ia)

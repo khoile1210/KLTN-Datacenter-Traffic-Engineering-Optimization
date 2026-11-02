@@ -19,7 +19,7 @@ import sys
 import signal
 import os
 import argparse
-from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures, FIRST_COMPLETED
 
 # Đảm bảo UTF-8
 if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
@@ -50,6 +50,23 @@ def handle_stop_signal(sig, frame):
 signal.signal(signal.SIGINT, handle_stop_signal)
 if hasattr(signal, "SIGTERM"):
     signal.signal(signal.SIGTERM, handle_stop_signal)
+
+
+def precise_sleep(duration_sec):
+    """
+    Bộ đếm thời gian chính xác cao lai ghép 2 pha (Coarse OS Sleep + Fine Spin-Wait):
+    - Pha 1: Nếu thời gian chờ > 2.0 ms, gọi time.sleep(duration - 1.5 ms) để nhường CPU
+             cho Docker daemon, OVS switch và Ryu controller.
+    - Pha 2: Trong 1.5 ms cuối cùng (hoặc nếu duration <= 2.0 ms), dùng vòng lặp tích cực
+             với time.perf_counter() để chạm đích với sai số cực nhỏ (< 1.0 microsecond).
+    """
+    if duration_sec <= 0:
+        return
+    t_target = time.perf_counter() + duration_sec
+    if duration_sec > 0.002:
+        time.sleep(duration_sec - 0.0015)
+    while time.perf_counter() < t_target:
+        pass
 
 
 def discover_docker_hosts():
@@ -240,19 +257,15 @@ def main():
     print("[*] BẮT ĐẦU SINH TẢI DATACENTER THỐNG NHẤT (UNIFIED DCN WORKLOAD - v4)")
     print(f"    - Băng thông cấu hình : {sampler.c_host} Mbps (Hệ số scale alpha = {sampler.alpha:.5f})")
     print(f"    - Giãn nhịp phát      : {sampler.d_arrival:.1f}x (Bảo toàn độ tải CPU máy chủ ảo)")
-    # Tính toán động min_burst và max_burst dựa trên tổng số host nội bộ thực tế
-    num_internal = len(internal_hosts)
-    min_burst = max(1, int(round(num_internal * sampler.min_burst_ratio)))
-    max_burst = max(min_burst, int(round(num_internal * sampler.max_burst_ratio)))
-    # Hệ số đệm an toàn 2x (Headroom Factor) hấp thụ hoàn toàn các luồng voi gối đầu giữa các đợt phát
+    # Hệ số đệm an toàn 2x (Headroom Factor) hấp thụ hoàn toàn các luồng voi gối đầu
     worker_count = max(sampler.max_workers, num_internal) * 2
 
     if sampler.is_clustered:
         print(f"    - Phân bổ 4 cấp Cụm   : Intra-Rack={sampler.r_intra_rack*100:.1f}%, Intra-Cluster={sampler.r_intra_cluster*100:.1f}%, Intra-DC={sampler.r_intra_dc*100:.1f}%, Internet={sampler.r_extra_dc*100:.1f}%")
     else:
         print(f"    - Phân bổ 3 vùng phẳng: Intra={sampler.r_intra_rack*100:.1f}%, Extra={sampler.r_extra_rack*100:.1f}%, Internet={sampler.r_extra_dc*100:.1f}%")
-    print(f"    - Bơm tải đa luồng   : ThreadPoolExecutor (max_workers={worker_count} [Hệ số gối đầu 2x cho {num_internal} hosts])")
-    print(f"    - Bùng nổ Incast/Coflow: {min_burst} - {max_burst} hosts/đợt ({sampler.min_burst_ratio*100:.1f}% - {sampler.max_burst_ratio*100:.1f}% tổng số {num_internal} hosts)")
+    print(f"    - Cơ chế điều phối   : Continuous Point-Process Dispatch (ECDF Drift-Compensated Hybrid Timer)")
+    print(f"    - Bơm tải đa luồng   : ThreadPoolExecutor (max_workers={worker_count}, max_active_flows=48)")
     print(f"    - Giao thức phân vùng : {sampler.udp_ratio*100:.1f}% UDP Cache (Memcached), {(1.0-sampler.udp_ratio)*100:.1f}% TCP")
     print(f"    - Cổng đa kênh        : {sampler.iperf_ports} (Chống nghẽn server busy)")
     print(f"    - Chế độ hoạt động    : {mode_desc}")
@@ -260,9 +273,13 @@ def main():
 
     start_time = time.time()
     flow_count = 0
-    burst_count = 0
     zone_stats = {}
     executor = ThreadPoolExecutor(max_workers=worker_count)
+    active_futures = set()
+    max_active_flows = 48  # Giới hạn an toàn chống nghẽn socket dockerd và cạn PID
+    target_dispatch_time = time.perf_counter()
+    last_log_time = time.time()
+    last_log_flows = 0
 
     def send_single_flow(src_cname, src_ip, dst_ip, port, s_bytes, protocol):
         flow_cmd = f"python3 /tmp/dcn_flow_engine.py --client -d {dst_ip} -p {port} -b {s_bytes} -B {src_ip} --proto {protocol}"
@@ -277,60 +294,51 @@ def main():
                 print(f"\n[*] Đã phát đủ {args.flows:,} luồng. Tự động dừng sinh tải.")
                 break
 
-            # 1. Tính toán ngẫu nhiên kích thước đợt bùng nổ (Incast burst size)
-            burst_size = random.randint(min_burst, max_burst)
-            if args.flows and (flow_count + burst_size) > args.flows:
-                burst_size = max(1, args.flows - flow_count)
-
-            # 2. Chọn ngẫu nhiên burst_size host nguồn phân biệt trong internal_hosts
-            sampled_srcs = random.sample(internal_hosts, burst_size)
-
-            # 3. Lấy mẫu khoảng thời gian chờ (Giây) từ ECDF Inter-Arrival cho cả đợt
+            # 1. Lấy mẫu IAT cho luồng kế tiếp từ ECDF Facebook sau dãn nhịp D_arrival (16.0x)
             dt_raw, dt_scaled = sampler.sample_inter_arrival()
-            burst_count += 1
-            elapsed_min = (time.time() - start_time) / 60
+            target_dispatch_time += dt_scaled
 
-            # 4. Phát đồng loạt toàn bộ luồng trong đợt qua ThreadPoolExecutor (Có đồng bộ Backpressure)
-            burst_details = []
-            burst_futures = []
-            for src_name in sampled_srcs:
-                src_info = hosts[src_name]
+            # 2. Điều hòa nhịp phát chính xác cao (Drift Compensation & Hybrid Sleep)
+            now = time.perf_counter()
+            if target_dispatch_time > now:
+                precise_sleep(target_dispatch_time - now)
+            else:
+                # Nếu hệ thống bị nghẽn nhẹ, tái đồng bộ mốc để không dồn dập tích tụ
+                target_dispatch_time = now
 
-                # Lấy mẫu đích theo phân phối Locality (tự thích ứng 4 cấp hoặc 3 cấp)
-                dst_name, zone = sampler.sample_destination(src_name, hosts)
-                dst_info = hosts[dst_name]
-                zone_stats[zone] = zone_stats.get(zone, 0) + 1
+            # 3. Lấy mẫu thuộc tính luồng (Locality, Flow Size, Protocol, Port)
+            src_name = random.choice(internal_hosts)
+            src_info = hosts[src_name]
+            dst_name, zone = sampler.sample_destination(src_name, hosts)
+            dst_info = hosts[dst_name]
+            zone_stats[zone] = zone_stats.get(zone, 0) + 1
 
-                # Lấy mẫu kích thước luồng (Bytes) từ ECDF Facebook
-                s_raw, s_scaled = sampler.sample_flow_size()
+            s_raw, s_scaled = sampler.sample_flow_size()
+            proto = sampler.sample_protocol()
+            port = random.choice(sampler.iperf_ports)
 
-                # Lấy mẫu giao thức (UDP cho Cache 18.4%, TCP cho các luồng còn lại)
-                proto = sampler.sample_protocol()
+            # 4. Kiểm soát Backpressure trượt: Dọn dẹp futures đã hoàn tất
+            active_futures = {f for f in active_futures if not f.done()}
+            while len(active_futures) >= max_active_flows and RUNNING:
+                done, _ = wait_futures(active_futures, timeout=0.05, return_when=FIRST_COMPLETED)
+                active_futures.difference_update(done)
 
-                # Chọn cổng ngẫu nhiên trong danh sách đa cổng
-                port = random.choice(sampler.iperf_ports)
+            # 5. Đẩy luồng bất đồng bộ vào ThreadPoolExecutor (non-blocking)
+            fut = executor.submit(send_single_flow, src_info["container_name"], src_info["ip"], dst_info["ip"], port, s_scaled, proto)
+            active_futures.add(fut)
+            flow_count += 1
 
-                flow_count += 1
-                fut = executor.submit(send_single_flow, src_info["container_name"], src_info["ip"], dst_info["ip"], port, s_scaled, proto)
-                burst_futures.append(fut)
-                burst_details.append((src_name, dst_name, proto, s_scaled, zone))
-
-            # Chờ đợt bùng nổ hoàn tất (hoặc tối đa 5s) để chống nghẽn hàng đợi dockerd
-            if burst_futures:
-                wait_futures(burst_futures, timeout=5.0)
-
-            # Giãn nhịp giữa các đợt theo kích thước burst_size để bảo toàn tốc độ đến trung bình ECDF
-            burst_sleep = max(dt_scaled * burst_size, 0.5)
-
-            # Hiển thị thông tin đợt bùng nổ định kỳ hoặc khi có luồng voi lớn (Chuẩn SSoT S_threshold_bytes)
+            # 6. Ghi nhật ký tiến độ định kỳ (mỗi 5 giây hoặc mỗi 200 luồng hoặc khi có luồng voi)
+            cur_time = time.time()
             eleph_thresh = sampler.s_threshold if (sampler.s_threshold and sampler.s_threshold > 0) else 65536
-            has_elephant = any(s >= eleph_thresh for _, _, _, s, _ in burst_details)
-            if burst_count % 5 == 0 or has_elephant or burst_size == max_burst:
-                eleph_str = " [CÓ LUỒNG VOI]" if has_elephant else ""
-                print(f"[{time.strftime('%H:%M:%S')}] [Burst #{burst_count:,} | {elapsed_min:.1f}m] Bắn đồng thời {burst_size}/{num_internal} hosts ({burst_size/num_internal*100:.1f}%) | Tổng: {flow_count:,} luồng | Sleep: {burst_sleep*1000:.0f}ms{eleph_str}")
-
-            # 5. Nghỉ đúng khoảng thời gian giãn nhịp ECDF của cả đợt
-            time.sleep(burst_sleep)
+            is_elephant = (s_scaled >= eleph_thresh)
+            if (cur_time - last_log_time >= 5.0) or (flow_count - last_log_flows >= 200) or is_elephant:
+                elapsed_min = (cur_time - start_time) / 60
+                active_cnt = len([f for f in active_futures if not f.done()])
+                eleph_str = " [CÓ LUỒNG VOI]" if is_elephant else ""
+                print(f"[{time.strftime('%H:%M:%S')}] [{elapsed_min:.1f}m] Phát luồng #{flow_count:,} | IAT: {dt_scaled*1000:.2f}ms | Đang chạy: {active_cnt}/{max_active_flows} | {src_name}->{dst_name} ({s_scaled:,.0f}B, {proto.upper()}){eleph_str}")
+                last_log_time = cur_time
+                last_log_flows = flow_count
 
     except KeyboardInterrupt:
         print("\n[!] Đã nhận tín hiệu ngắt chủ động từ người dùng (Ctrl + C). Đang tiến hành dừng...")
@@ -345,8 +353,9 @@ def main():
         print("\n" + "=" * 80)
         print("[*] TỔNG KẾT TIẾN TRÌNH SINH TẢI:")
         print(f"    - Thời gian chạy thực tế : {total_time_sec / 60:.2f} phút ({total_time_sec:.1f} giây)")
-        print(f"    - Tổng số đợt bùng nổ    : {burst_count:,} đợt")
         print(f"    - Tổng số luồng đã phát  : {flow_count:,} luồng")
+        if total_time_sec > 0:
+            print(f"    - Tốc độ trung bình      : {flow_count / total_time_sec:.2f} luồng/giây (Trung bình IAT: {total_time_sec*1000 / max(flow_count, 1):.2f} ms)")
         if flow_count > 0:
             print("    - Tỷ lệ các vùng phân bổ :")
             for z, cnt in sorted(zone_stats.items()):
