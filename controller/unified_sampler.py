@@ -1,35 +1,85 @@
 #!/usr/bin/env python3
 """
 Tên file: unified_sampler.py
-Mô tả   : Module toán học lấy mẫu ngẫu nhiên từ Hồ sơ phân phối thống nhất (Unified ECDF)
-          - Đọc tham số từ controller/traffic_config.json.
-          - Nghịch đảo phân phối tích lũy F^{-1}(u) trên miền Logarit.
+Mô tả   : Module toán học lấy mẫu ngẫu nhiên từ Hồ sơ phân phối thống nhất (ECDF):
+          - Đọc tham số cấu hình từ controller/traffic_config.json.
+          - Nghịch đảo phân phối tích lũy F^{-1}(u) trên thang Logarit.
           - Co giãn kích thước luồng liên tục (Piecewise Continuous Scaling).
           - Giãn nhịp phát (Time Dilation) dựa trên tỷ số năng lực CPU.
-          - Điều hướng máy đích theo thuật toán phân phối 3 vùng Locality (Facebook Table 3).
+          - Điều hướng máy đích theo phân phối 3/4 vùng Locality (Facebook Bảng 3).
+Chạy    : python controller/unified_sampler.py
 """
 
-import os
-import sys
+# ==============================================================================
+# 1. Standard library
+# ==============================================================================
 import json
+import os
 import random
 import re
+import sys
 
+# Đảm bảo UTF-8 cho luồng xuất chuẩn
 if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8')
 
+# ==============================================================================
+# 2. Third-party
+# ==============================================================================
 import numpy as np
 import pandas as pd
 
-DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "traffic_config.json")
-DEFAULT_TOPO_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "topology_config.json")
-DEFAULT_PROFILES_DIR = os.path.join(os.path.dirname(__file__), "cdf_profiles")
+# ==============================================================================
+# 3. Project-local
+# ==============================================================================
+# (Không sử dụng module nội bộ)
+
+# ==============================================================================
+# CẤU HÌNH
+# ==============================================================================
+# [CHANGED] Chuẩn hóa biến cấu hình và hằng số mặc định ở đầu file
+DEFAULT_CONFIG_PATH = os.path.join(
+    os.path.dirname(__file__), "traffic_config.json"
+)
+DEFAULT_TOPO_CONFIG_PATH = os.path.join(
+    os.path.dirname(__file__), "topology_config.json"
+)
+DEFAULT_PROFILES_DIR = os.path.join(
+    os.path.dirname(__file__), "cdf_profiles"
+)
+
+# Hằng số mặc định cho mô hình co giãn và lấy mẫu
+DEFAULT_C_PAPER_MBPS = 10000.0
+DEFAULT_C_HOST_MBPS = 20.0
+DEFAULT_CPU_HOST_CORES = 1.0
+DEFAULT_CPU_PAPER_CORES = 16.0
+DEFAULT_UDP_RATIO = 0.184
+DEFAULT_MIN_SLEEP_SEC = 0.0001
+DEFAULT_MAX_WORKERS = 32
+DEFAULT_MIN_BURST_RATIO = 0.25
+DEFAULT_MAX_BURST_RATIO = 1.0
+DEFAULT_IPERF_PORTS = [5201, 5202, 5203, 5204]
+MIN_FLOW_SIZE_BYTES = 64
 
 
 class UnifiedCdfSampler:
+    """
+    Bộ lấy mẫu phân phối thống nhất ECDF phục vụ mô phỏng lưu lượng Datacenter.
+    """
+
     def __init__(self, config_path=None, profiles_dir=None, topo_config_path=None):
+        """
+        Tác dụng  : Khởi tạo đối tượng lấy mẫu UnifiedCdfSampler.
+        Mô tả     : Gán đường dẫn cấu hình, nạp tham số mô phỏng từ JSON và
+                    nạp 3 file hồ sơ ECDF để sẵn sàng lấy mẫu phân phối.
+        Gọi bởi   : Khởi tạo từ traffic_generator.py hoặc hàm main() kiểm thử.
+        Đầu vào   : config_path (str/None) — Đường dẫn file traffic_config.json.
+                    profiles_dir (str/None) — Thư mục chứa các file ECDF CSV.
+                    topo_config_path (str/None) — Đường dẫn topology_config.json.
+        Đầu ra    : None (Phương thức khởi tạo đối tượng).
+        """
         self.config_path = config_path or DEFAULT_CONFIG_PATH
         self.topo_config_path = topo_config_path or DEFAULT_TOPO_CONFIG_PATH
         self.profiles_dir = profiles_dir or DEFAULT_PROFILES_DIR
@@ -38,7 +88,15 @@ class UnifiedCdfSampler:
         self._load_cdf_profiles()
 
     def _resolve_val(self, val, default_val=None):
-        """Giải mã giá trị tham chiếu ref:<file>#/<path> hoặc chuyển đổi sang float."""
+        """
+        Tác dụng  : Giải mã giá trị tham chiếu hoặc ép kiểu số float.
+        Mô tả     : Hỗ trợ cú pháp tham chiếu 'ref:<file>#/<json_path>' để liên kết
+                    giá trị giữa các file cấu hình hoặc trả về float tương ứng.
+        Gọi bởi   : _load_config() khi đọc các tham số cấu hình.
+        Đầu vào   : val (Any) — Giá trị hoặc chuỗi tham chiếu cần giải mã.
+                    default_val (float/None) — Giá trị mặc định khi lỗi.
+        Đầu ra    : float/None — Giá trị số đã được giải mã hoặc mặc định.
+        """
         if val is None:
             return default_val
         if isinstance(val, (int, float)):
@@ -64,7 +122,14 @@ class UnifiedCdfSampler:
             return default_val
 
     def _load_config(self):
-        """Nạp các tham số cấu hình mở từ traffic_config.json và giải mã tham chiếu sang topology_config.json."""
+        """
+        Tác dụng  : Nạp tham số cấu hình từ traffic_config.json.
+        Mô tả     : Tính toán tỷ số co giãn alpha, hệ số dãn nhịp D_arrival,
+                    tỷ lệ phân bổ Locality, ngưỡng luồng voi và cấu hình cụm.
+        Gọi bởi   : __init__().
+        Đầu vào   : Không có (sử dụng self.config_path).
+        Đầu ra    : None.
+        """
         if not os.path.exists(self.config_path):
             raise FileNotFoundError(f"[!] Không tìm thấy file cấu hình tại: {self.config_path}")
 
@@ -73,14 +138,14 @@ class UnifiedCdfSampler:
 
         # 1. Băng thông & Tỷ số scale alpha
         bw_cfg = cfg.get("bandwidth_scaling", {})
-        self.c_paper = self._resolve_val(bw_cfg.get("C_paper_mbps"), default_val=10000.0)
-        self.c_host = self._resolve_val(bw_cfg.get("C_host_mbps"), default_val=20.0)
+        self.c_paper = self._resolve_val(bw_cfg.get("C_paper_mbps"), default_val=DEFAULT_C_PAPER_MBPS)
+        self.c_host = self._resolve_val(bw_cfg.get("C_host_mbps"), default_val=DEFAULT_C_HOST_MBPS)
         self.alpha = self.c_host / self.c_paper
 
         # 2. CPU & Hệ số giãn thời gian D_arrival
         cpu_cfg = cfg.get("cpu_time_dilation", {})
-        self.cpu_host = self._resolve_val(cpu_cfg.get("CPU_host_cores"), default_val=1.0)
-        self.cpu_paper = self._resolve_val(cpu_cfg.get("CPU_paper_cores"), default_val=16.0)
+        self.cpu_host = self._resolve_val(cpu_cfg.get("CPU_host_cores"), default_val=DEFAULT_CPU_HOST_CORES)
+        self.cpu_paper = self._resolve_val(cpu_cfg.get("CPU_paper_cores"), default_val=DEFAULT_CPU_PAPER_CORES)
         self.d_arrival = self.cpu_paper / self.cpu_host
 
         # 3. Ngưỡng phân tách luồng
@@ -100,6 +165,7 @@ class UnifiedCdfSampler:
                     self.clusters_cfg = tdata.get("clusters", {})
                     self.is_clustered = self.clusters_cfg.get("enabled", False)
             except Exception:
+                # [CHANGED] Bỏ qua lỗi đọc cấu hình cụm nếu topology_config thiếu trường
                 pass
 
         # 5. Tỷ lệ phân bổ vùng Locality (Facebook SIGCOMM 2015 Bảng 3)
@@ -127,25 +193,34 @@ class UnifiedCdfSampler:
 
         # 6. Quản trị đa luồng đồng thời & Giao thức Cache UDP
         conc_cfg = cfg.get("concurrency", {})
-        self.max_workers = int(self._resolve_val(conc_cfg.get("max_workers"), default_val=32))
-        self.min_burst_ratio = float(conc_cfg.get("min_burst_ratio", 0.25))
-        self.max_burst_ratio = float(conc_cfg.get("max_burst_ratio", 1.0))
-        self.udp_ratio = float(cfg.get("cache_protocol", {}).get("udp_ratio", 0.184))
+        self.max_workers = int(self._resolve_val(conc_cfg.get("max_workers"), default_val=DEFAULT_MAX_WORKERS))
+        self.min_burst_ratio = float(conc_cfg.get("min_burst_ratio", DEFAULT_MIN_BURST_RATIO))
+        self.max_burst_ratio = float(conc_cfg.get("max_burst_ratio", DEFAULT_MAX_BURST_RATIO))
+        self.udp_ratio = float(cfg.get("cache_protocol", {}).get("udp_ratio", DEFAULT_UDP_RATIO))
 
         # 7. Cấu hình mạng
         net_cfg = cfg.get("network_runtime", {})
-        self.iperf_ports = net_cfg.get("iperf_ports", [5201, 5202, 5203, 5204])
-        self.min_sleep_sec = float(net_cfg.get("min_sleep_sec", 0.0001))
+        self.iperf_ports = net_cfg.get("iperf_ports", DEFAULT_IPERF_PORTS)
+        self.min_sleep_sec = float(net_cfg.get("min_sleep_sec", DEFAULT_MIN_SLEEP_SEC))
 
     def _load_cdf_profiles(self):
-        """Nạp 3 file CSV hồ sơ phân phối thống nhất và chuẩn bị mảng nội suy nhanh."""
+        """
+        Tác dụng  : Nạp 3 file CSV hồ sơ phân phối ECDF vào bộ nhớ.
+        Mô tả     : Đọc 3 file ECDF (flow size, inter-arrival, flow duration)
+                    và chuẩn bị mảng nội suy nhanh trên miền log10.
+        Gọi bởi   : __init__().
+        Đầu vào   : Không có (sử dụng self.profiles_dir).
+        Đầu ra    : None.
+        """
         fs_path = os.path.join(self.profiles_dir, "cdf_flow_size_unified.csv")
         ia_path = os.path.join(self.profiles_dir, "cdf_inter_arrival_unified.csv")
         fd_path = os.path.join(self.profiles_dir, "cdf_flow_duration_unified.csv")
 
         for p in [fs_path, ia_path, fd_path]:
             if not os.path.exists(p):
-                raise FileNotFoundError(f"[!] Thiếu file hồ sơ phân phối ECDF: {p}. Hãy chạy controller/supply/blend_cdfs.py trước!")
+                raise FileNotFoundError(
+                    f"[!] Thiếu file hồ sơ phân phối ECDF: {p}. Hãy chạy controller/supply/blend_cdfs.py trước!"
+                )
 
         self.df_flow_size = pd.read_csv(fs_path)
         self.df_inter_arrival = pd.read_csv(ia_path)
@@ -162,7 +237,14 @@ class UnifiedCdfSampler:
         self.log_v_fd = np.log10(np.maximum(self.df_duration["value"].values, 1e-6))
 
     def scale_flow_size(self, s_paper):
-        """Co giãn phi tuyến kích thước luồng theo mô hình Piecewise Continuous Scaling."""
+        """
+        Tác dụng  : Co giãn kích thước luồng theo mô hình Piecewise Continuous.
+        Mô tả     : Giữ nguyên luồng chuột dưới ngưỡng S_threshold, co giãn luồng
+                    voi lớn hơn ngưỡng theo tỷ số alpha = C_host / C_paper.
+        Gọi bởi   : sample_flow_size().
+        Đầu vào   : s_paper (float/int) — Dung lượng luồng gốc trong bài báo (Bytes).
+        Đầu ra    : int — Dung lượng luồng đã co giãn phù hợp topo thí nghiệm.
+        """
         if self.s_threshold is not None and self.s_threshold > 0:
             if s_paper <= self.s_threshold:
                 s_scaled = s_paper
@@ -170,13 +252,15 @@ class UnifiedCdfSampler:
                 s_scaled = self.s_threshold + (s_paper - self.s_threshold) * self.alpha
         else:
             s_scaled = s_paper
-        return max(int(round(s_scaled)), 64)
+        return max(int(round(s_scaled)), MIN_FLOW_SIZE_BYTES)
 
     def sample_flow_size(self):
         """
-        Lấy mẫu kích thước luồng (Bytes):
-        1. Nghịch đảo lấy mẫu trên log-scale: u ~ Uniform(0, 1) -> s_paper (Bytes)
-        2. Co giãn phi tuyến chống nghịch đảo qua scale_flow_size()
+        Tác dụng  : Lấy mẫu kích thước luồng dữ liệu (Bytes).
+        Mô tả     : Nghịch đảo ECDF trên thang log10 và áp dụng scale_flow_size.
+        Gọi bởi   : traffic_generator.py trong vòng lặp sinh tải.
+        Đầu vào   : Không có.
+        Đầu ra    : tuple[int, int] — (s_paper, s_scaled) dung lượng gốc và co giãn.
         """
         u = random.uniform(0.001, 0.999)
         log_s = np.interp(u, self.u_fs, self.log_v_fs)
@@ -186,10 +270,12 @@ class UnifiedCdfSampler:
 
     def sample_inter_arrival(self):
         """
-        Lấy mẫu khoảng thời gian chờ giữa 2 luồng liên tiếp (Giây):
-        1. u ~ Uniform(0.001, 0.999) -> dt_paper từ ECDF
-        2. Dãn nhịp phát: dt_scaled = dt_paper * D_arrival (16.0x)
-        3. Kẹp sàn tối thiểu theo min_sleep_sec (100 µs, bảo toàn trọn vẹn dải 176 µs -> 2.72 s)
+        Tác dụng  : Lấy mẫu khoảng thời gian chờ giữa 2 luồng liên tiếp (giây).
+        Mô tả     : Nghịch đảo ECDF thời gian liên đến và nhân hệ số dãn nhịp
+                    D_arrival theo năng lực CPU máy ảo.
+        Gọi bởi   : traffic_generator.py để tính thời điểm dispatch luồng kế tiếp.
+        Đầu vào   : Không có.
+        Đầu ra    : tuple[float, float] — (dt_paper, dt_scaled) tính bằng giây.
         """
         u = random.uniform(0.001, 0.999)
         log_dt = np.interp(u, self.u_ia, self.log_v_ia)
@@ -200,7 +286,13 @@ class UnifiedCdfSampler:
         return dt_paper, dt_scaled
 
     def sample_flow_duration(self):
-        """Lấy mẫu thời lượng lý thuyết (Giây) phục vụ đối soát và kiểm chứng."""
+        """
+        Tác dụng  : Lấy mẫu thời lượng lý thuyết của luồng (giây).
+        Mô tả     : Nghịch đảo ECDF thời lượng luồng phục vụ đối soát và kiểm chứng.
+        Gọi bởi   : Các module phân tích hoặc đối soát độc lập.
+        Đầu vào   : Không có.
+        Đầu ra    : float — Thời lượng luồng lý thuyết (giây).
+        """
         u = random.uniform(0.001, 0.999)
         log_dur = np.interp(u, self.u_fd, self.log_v_fd)
         dur_paper = 10.0 ** log_dur
@@ -208,41 +300,56 @@ class UnifiedCdfSampler:
 
     def sample_protocol(self):
         """
-        Lấy mẫu giao thức truyền dẫn:
-        - 18.4% luồng thuộc phân vùng Cache (Memcached) sử dụng UDP Datagram (Bảng 3 Facebook).
-        - 81.6% luồng còn lại sử dụng chuẩn kết nối TCP.
+        Tác dụng  : Lấy mẫu giao thức truyền dẫn (TCP hoặc UDP).
+        Mô tả     : Phân bổ theo tỷ lệ cấu hình (mặc định 18.4% UDP Memcached).
+        Gọi bởi   : traffic_generator.py khi khởi tạo thuộc tính luồng.
+        Đầu vào   : Không có.
+        Đầu ra    : str — "tcp" hoặc "udp".
         """
         return "udp" if random.random() < self.udp_ratio else "tcp"
 
     def sample_destination(self, src_host_name, all_hosts_dict):
         """
-        Lựa chọn máy đích theo phân phối Locality:
-        - Nếu có Cụm (Cluster-Aware): Phân bổ 4 cấp theo Bảng 3 bài báo Facebook:
-          + 12.9% Intra-Rack (cùng rack ToR)
-          + 57.5% Intra-Cluster (khác rack, cùng Cụm CSW)
-          + 11.9% Intra-DC (khác Cụm, xuyên Fat Cat Core)
-          + 17.7% Extra-DC (Internet inet host)
-        - Nếu không có Cụm (Flat Mesh fallback):
-          + 7.2% Intra-Rack
-          + 85.0% Extra-Rack
-          + 7.8% Extra-DC
+        Tác dụng  : Lấy mẫu máy đích và phân vùng mạng theo mô hình Locality.
+        Mô tả     : Phân bổ theo 4 cấp (Intra-Rack, Intra-Cluster, Intra-DC,
+                    Extra-DC) hoặc 3 cấp phẳng tùy thuộc cấu hình cụm topology.
+        Gọi bởi   : traffic_generator.py khi chọn cặp host gửi nhận.
+        Đầu vào   : src_host_name (str) — Tên host nguồn.
+                    all_hosts_dict (dict) — Danh sách toàn bộ host trong mạng.
+        Đầu ra    : tuple[str, str] — (dst_host_name, zone_label).
         """
         internal_hosts = [h for h in all_hosts_dict.keys() if h != "inet"]
         inet_host = "inet" if "inet" in all_hosts_dict else None
 
         def get_rack_num(h_name):
+            """
+            Tác dụng  : Trích xuất chỉ số Rack từ tên của host.
+            Mô tả     : Tách chuỗi h{rack}_{host} hoặc tính toán theo số thứ tự.
+            Gọi bởi   : sample_destination().
+            Đầu vào   : h_name (str) — Tên host (ví dụ: 'h1_1', 'h5_3').
+            Đầu ra    : int — Số hiệu rack (1..8).
+            """
             if "_" in h_name:
                 try:
                     return int(h_name.split("_")[0].replace("h", ""))
                 except Exception:
+                    # [CHANGED] Fallback về rack 1 nếu tên host dạng có gạch dưới bị lỗi parse
                     return 1
             try:
                 n = int(re.sub(r"\D", "", h_name))
                 return (n - 1) // 4 + 1
             except Exception:
+                # [CHANGED] Fallback về rack 1 nếu không parse được số thứ tự host
                 return 1
 
         def get_cluster_name(r_num):
+            """
+            Tác dụng  : Xác định tên Cụm (Cluster) tương ứng với chỉ số Rack.
+            Mô tả     : Tra cứu cấu hình topology_config.json hoặc chia đều 2 nửa.
+            Gọi bởi   : sample_destination().
+            Đầu vào   : r_num (int) — Số hiệu rack.
+            Đầu ra    : str — Tên cụm ('cluster_1', 'cluster_2' hoặc 'default').
+            """
             if not self.is_clustered:
                 return "default"
             for cl_key in ["cluster_1", "cluster_2"]:
@@ -312,7 +419,15 @@ class UnifiedCdfSampler:
         return dst, zone
 
 
-if __name__ == "__main__":
+def main():
+    """
+    Tác dụng  : Kiểm thử độc lập module UnifiedCdfSampler từ dòng lệnh.
+    Mô tả     : Khởi tạo sampler, in cấu hình co giãn và lấy mẫu ngẫu nhiên
+                10 luồng trên mô hình giả lập 32 hosts DCN Spine-Leaf.
+    Gọi bởi   : Entrypoint `if __name__ == "__main__":`.
+    Đầu vào   : Không có.
+    Đầu ra    : None.
+    """
     print("[*] Kiểm thử độc lập module UnifiedCdfSampler (Kiến trúc 4 Hosts/Rack)...")
     sampler = UnifiedCdfSampler()
 
@@ -343,3 +458,7 @@ if __name__ == "__main__":
         print(f"  #{i:02d}: [{zone:<10}] {src} -> {dst} | Size: {s_raw:,.0f} B (scaled: {s_scaled:,.0f} B) | Wait: {dt_scaled*1000:.2f} ms | Port: {port}")
 
     print("\n[V] Kiểm thử thành công! Module đã sẵn sàng tích hợp vào traffic_generator.py.")
+
+
+if __name__ == "__main__":
+    main()

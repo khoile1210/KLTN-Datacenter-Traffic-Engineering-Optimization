@@ -2,7 +2,7 @@
 """
 Tên file: digitize_paper_plots.py
 Mô tả   : Số hóa tự động chính xác tuyệt đối 9 đường cong ECDF thực nghiệm
-          từ các ảnh biểu đồ 400 DPI của bài báo Facebook (ACM SIGCOMM 2015).
+          từ các ảnh biểu đồ 400 DPI của bài báo Facebook (ACM SIGCOMM 2015):
           - Áp dụng thuật toán Backward Continuous Curve Tracking cải tiến:
             + Bám sát đường cong tiệm cận mép trên (y_top + 1), bắt trọn vẹn dải đuôi
               dài (Heavy-Tail) đến sát CDF = 1.0 (không bỏ sót đuôi ngang).
@@ -10,8 +10,10 @@ Mô tả   : Số hóa tự động chính xác tuyệt đối 9 đường cong 
             + Bóc tách sạch màu đen (Fig 6, 7) và các kênh màu riêng biệt (Fig 14).
           - Xuất ra 9 tệp CSV thô tại controller/raw_digitized/.
           - Tự động vẽ biểu đồ đối soát kiểm chứng Overlay Plot tại results/digitization_verification/.
+Chạy    : python controller/supply/digitize_paper_plots.py
 """
 
+# 1. Standard library
 import os
 import sys
 import tempfile
@@ -25,13 +27,18 @@ mpl_temp = os.path.join(tempfile.gettempdir(), "mpl_cache")
 os.makedirs(mpl_temp, exist_ok=True)
 os.environ["MPLCONFIGDIR"] = mpl_temp
 
-from PIL import Image
-import numpy as np
-import pandas as pd
+# 2. Third-party
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from PIL import Image
 
+# ==============================================================================
+# CẤU HÌNH
+# ==============================================================================
+# [CHANGED] Khai báo tập trung đường dẫn thư mục lưu trữ số hóa và kiểm chứng
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_BASE = os.path.join(SCRIPT_DIR, "raw_digitized")
 FLOW_SIZE_DIR = os.path.join(OUTPUT_BASE, "flow_size")
@@ -45,9 +52,14 @@ for d in [FLOW_SIZE_DIR, INTER_ARR_DIR, FLOW_DUR_DIR, OVERLAY_DIR]:
 
 def find_curve_top_end(mask, min_run=5, check_rows=8):
     """
-    Tìm điểm mút xa nhất bên phải của đường cong khi nó chạm hoặc chạy song song
-    sát mép trên của biểu đồ (CDF ~ 1.0).
-    Lọc bỏ các tick marks (vốn chỉ có bề ngang 1-2 pixel).
+    Tác dụng  : Tìm tọa độ x xa nhất bên phải của đường cong khi tiệm cận mép trên (CDF ~ 1.0).
+    Mô tả     : Quét các hàng pixel đầu tiên dưới mép viền, nhận diện các chuỗi pixel liên tục
+                (run length >= min_run) để loại bỏ các tick marks đơn lẻ có bề ngang 1-2 pixel.
+    Gọi bởi   : track_curve_backward() để xác định điểm xuất phát dò ngược.
+    Đầu vào   : mask (numpy.ndarray) — Mặt nạ nhị phân boolean của kênh màu quan tâm.
+                min_run (int) — Độ dài chuỗi pixel tối thiểu để coi là đoạn đường cong (mặc định: 5).
+                check_rows (int) — Số hàng pixel kiểm tra từ đỉnh trên xuống (mặc định: 8).
+    Đầu ra    : int | None — Tọa độ cột x kết thúc của đường cong, hoặc None nếu không tìm thấy.
     """
     all_runs = []
     for y_idx in range(min(check_rows, mask.shape[0])):
@@ -75,9 +87,17 @@ def find_curve_top_end(mask, min_run=5, check_rows=8):
 
 def track_curve_backward(img_path, x_left, x_right, y_top, y_bottom, color_mask_fn, legend_rect=None, max_gap_x=20):
     """
-    Thuật toán dò ngược (Backward Continuous Curve Tracking) hoàn thiện:
-    Bắt đầu từ điểm tận cùng bên phải (CDF ~ 1.0, y ~ y_top + 1) và đi ngược về bên trái,
-    bám sát liên tục đường cong của màu mục tiêu.
+    Tác dụng  : Bám vết đường cong liên tục từ phải sang trái (Backward Curve Tracking).
+    Mô tả     : Bắt đầu từ điểm mút bên phải tiệm cận y_top, dò ngược về bên trái theo
+                khoảng cách pixel nhỏ nhất và bước nhảy dốc cho phép, che phần chú giải.
+    Gọi bởi   : digitize_all() cho từng đường cong trong 9 biểu đồ thực nghiệm.
+    Đầu vào   : img_path (str) — Đường dẫn ảnh biểu đồ cần trích xuất.
+                x_left, x_right (int) — Tọa độ pixel trục X bên trái và bên phải của khung đồ thị.
+                y_top, y_bottom (int) — Tọa độ pixel trục Y phía trên (CDF=1.0) và phía dưới (CDF=0.0).
+                color_mask_fn (callable) — Hàm lọc màu nhận diện pixel đường cong theo RGB.
+                legend_rect (tuple | None) — Tọa độ hộp chú giải cần che (x0, y0, x1, y1).
+                max_gap_x (int) — Bước nhảy pixel tối đa theo trục hoành (mặc định: 20).
+    Đầu ra    : tuple[numpy.ndarray, numpy.ndarray] — (track_x, track_y) tọa độ pixel của đường cong.
     """
     img = Image.open(img_path).convert("RGB")
     arr = np.array(img)
@@ -169,9 +189,16 @@ def track_curve_backward(img_path, x_left, x_right, y_top, y_bottom, color_mask_
 
 def convert_and_resample(track_x, track_y, x_left, x_right, y_top, y_bottom, log_min, log_max, unit_scale=1.0, num_samples=150):
     """
-    Ánh xạ sang giá trị vật lý và chuẩn hóa lưới phân vị đều u in [0.001, 1.0].
-    Xử lý đặc biệt đoạn plateau nằm ngang ở mép trên: phân bố đều từ CDF bắt đầu plateau tới 1.0,
-    bảo toàn trọn vẹn các giá trị đuôi cực lớn (Heavy-Tail) kéo dài đến hết đồ thị.
+    Tác dụng  : Chuyển đổi tọa độ pixel thành giá trị vật lý và tái lấy mẫu lưới CDF đều.
+    Mô tả     : Ánh xạ track_x sang miền log10 vật lý, track_y sang CDF tích lũy [0, 1],
+                bảo toàn đoạn nằm ngang ở mép trên (Heavy-Tail plateau) và nội suy 150 mẫu.
+    Gọi bởi   : digitize_all() sau khi hoàn tất tracking tọa độ pixel của từng đường cong.
+    Đầu vào   : track_x, track_y (numpy.ndarray) — Tọa độ pixel đã dò.
+                x_left, x_right, y_top, y_bottom (int) — Tọa độ biên của khung đồ thị.
+                log_min, log_max (float) — Giá trị lũy thừa log10 tại trục x_left và x_right.
+                unit_scale (float) — Hệ số chuyển đổi thang đo vật lý (mặc định: 1.0).
+                num_samples (int) — Số điểm mẫu tái phân bố theo trục CDF (mặc định: 150).
+    Đầu ra    : tuple[numpy.ndarray, numpy.ndarray] — (final_val, final_cdf) mảng giá trị và CDF chuẩn.
     """
     val_norm = (track_x - x_left) / (x_right - x_left)
     val_log = log_min + val_norm * (log_max - log_min)
@@ -206,6 +233,14 @@ def convert_and_resample(track_x, track_y, x_left, x_right, y_top, y_bottom, log
 
 
 def digitize_all():
+    """
+    Tác dụng  : Điều phối số hóa toàn bộ 9 đường cong ECDF và xuất biểu đồ đối soát.
+    Mô tả     : Xử lý 3 đường Flow Size (Fig 6), 3 đường Flow Duration (Fig 7),
+                3 đường Inter-Arrival Time (Fig 14) và vẽ lưới 3x3 đối soát kiểm chứng.
+    Gọi bởi   : main() khi thực thi script từ dòng lệnh.
+    Đầu vào   : None.
+    Đầu ra    : None.
+    """
     print("=" * 80)
     print("[*] SỐ HÓA TỰ ĐỘNG CHUẨN XÁC 9 ĐƯỜNG CONG ECDF (BẮT ĐẦY ĐỦ ĐUÔI HEAVY-TAIL)")
     print("=" * 80 + "\n")
@@ -316,5 +351,16 @@ def digitize_all():
     print("\n[V] Hoàn tất số hóa chính xác 9 đường cong với đơn vị chuẩn của bài báo!")
 
 
-if __name__ == "__main__":
+def main():
+    """
+    Tác dụng  : Khởi chạy quy trình số hóa biểu đồ bài báo Facebook SIGCOMM 2015.
+    Mô tả     : Điểm khởi nhập điều phối gọi digitize_all().
+    Gọi bởi   : Khối __main__.
+    Đầu vào   : None.
+    Đầu ra    : None.
+    """
     digitize_all()
+
+
+if __name__ == "__main__":
+    main()

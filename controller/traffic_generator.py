@@ -3,43 +3,77 @@
 Tên file: traffic_generator.py
 Mô tả   : Bộ sinh lưu lượng nền thống nhất cho mạng Datacenter SDN Spine-Leaf:
           - Tích hợp module toán học UnifiedCdfSampler (ACM SIGCOMM 2015).
-          - Đồng nhất 100% công cụ iperf3 qua cơ chế gửi đúng S_scaled Bytes (-n).
-          - Điều hướng máy đích theo phân phối 3 vùng Locality (Intra, Extra, Extra-DC).
-          - Điều phối nhịp phát mở rộng (Time Dilation) dựa trên năng lực CPU máy ảo.
-          - Hỗ trợ đa cổng iperf3 (5201-5204) để chống nghẽn 'server busy'.
-          - Chế độ mặc định: Chạy liên tục vô hạn cho đến khi người dùng chủ động ngắt (Ctrl + C hoặc SIGTERM).
-          - Hỗ trợ ngắt tức thì (Instant Interrupt) và dọn dẹp sạch sẽ 100% tiến trình iperf3 trên toàn bộ container.
+          - Đồng nhất công cụ phát lưu lượng qua DCN Flow Engine client.
+          - Điều hướng máy đích theo phân phối 3/4 vùng Locality.
+          - Điều phối nhịp phát mở rộng (Time Dilation) theo CPU.
+          - Hỗ trợ đa cổng Flow Engine để chống nghẽn server.
+          - Chế độ mặc định: Chạy liên tục vô hạn cho tới khi ngắt Ctrl+C.
+          - Hỗ trợ ngắt tức thì và dọn dẹp sạch tiến trình trên container.
+Chạy    : python controller/traffic_generator.py [--duration 1h] [--flows 1000]
 """
 
-import subprocess
-import time
+# ==============================================================================
+# 1. Standard library
+# ==============================================================================
+import argparse
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    ThreadPoolExecutor,
+    wait as wait_futures,
+)
+import os
 import random
 import re
-import sys
 import signal
-import os
-import argparse
-from concurrent.futures import ThreadPoolExecutor, wait as wait_futures, FIRST_COMPLETED
+import subprocess
+import sys
+import time
 
-# Đảm bảo UTF-8
+# Đảm bảo UTF-8 cho luồng xuất chuẩn
 if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8')
 
-# Nạp module UnifiedCdfSampler
+# ==============================================================================
+# 2. Third-party
+# ==============================================================================
+# (Không sử dụng thư viện bên ngoài)
+
+# ==============================================================================
+# 3. Project-local
+# ==============================================================================
+# [CHANGED] Nạp module UnifiedCdfSampler theo cấu trúc phân nhóm import
 try:
     from unified_sampler import UnifiedCdfSampler
 except ImportError:
+    # [CHANGED] Fallback import từ package controller nếu chạy từ root thư mục
     from controller.unified_sampler import UnifiedCdfSampler
+
+# ==============================================================================
+# CẤU HÌNH
+# ==============================================================================
+# [CHANGED] Chuẩn hóa khối biến cấu hình và hằng số tập trung ở đầu file
+DEFAULT_MAX_ACTIVE_FLOWS = 48  # Giới hạn an toàn chống cạn socket và PID
+DEFAULT_CLIENT_TIMEOUT_SEC = 20  # Timeout tối đa cho 1 luồng client đơn lẻ
+DEFAULT_SERVER_CLEAN_TIMEOUT_SEC = 2  # Timeout dọn dẹp tiến trình server cũ
+DEFAULT_CLEANUP_TIMEOUT_SEC = 3  # Timeout dọn dẹp tiến trình khi thoát
+DEFAULT_FALLBACK_ELEPHANT_THRESHOLD = 65536  # Ngưỡng luồng voi mặc định (B)
+DEFAULT_ENGINE_SCRIPT = "dcn_flow_engine.py"
+ENGINE_PATH = os.path.join(os.path.dirname(__file__), DEFAULT_ENGINE_SCRIPT)
 
 RUNNING = True
 
 
 def handle_stop_signal(sig, frame):
     """
-    Bắt sự kiện Ctrl + C (SIGINT) hoặc SIGTERM để ngắt vòng lặp an toàn và tức thì.
-    Kích hoạt KeyboardInterrupt ngay lập tức để ngắt các lệnh time.sleep() không bị delay.
+    Tác dụng  : Xử lý tín hiệu dừng chương trình (SIGINT, SIGTERM).
+    Mô tả     : Đặt cờ RUNNING về False và kích hoạt ngoại lệ
+                KeyboardInterrupt để ngắt tức thì chu kỳ ngủ mà không trễ.
+    Gọi bởi   : Hệ điều hành khi nhận tín hiệu SIGINT hoặc SIGTERM.
+    Đầu vào   : sig (int) — Mã tín hiệu nhận được.
+                frame (frame object) — Khung thực thi hiện thời.
+    Đầu ra    : None. Ngoại lệ KeyboardInterrupt được kích hoạt.
     """
     global RUNNING
     RUNNING = False
@@ -54,11 +88,12 @@ if hasattr(signal, "SIGTERM"):
 
 def precise_sleep(duration_sec):
     """
-    Bộ đếm thời gian chính xác cao lai ghép 2 pha (Coarse OS Sleep + Fine Spin-Wait):
-    - Pha 1: Nếu thời gian chờ > 2.0 ms, gọi time.sleep(duration - 1.5 ms) để nhường CPU
-             cho Docker daemon, OVS switch và Ryu controller.
-    - Pha 2: Trong 1.5 ms cuối cùng (hoặc nếu duration <= 2.0 ms), dùng vòng lặp tích cực
-             với time.perf_counter() để chạm đích với sai số cực nhỏ (< 1.0 microsecond).
+    Tác dụng  : Bộ đếm thời gian ngủ chính xác cao lai ghép 2 pha.
+    Mô tả     : Pha 1 dùng time.sleep nhường CPU cho Docker/OVS/Ryu;
+                pha 2 spin-wait với perf_counter để sai số < 1 microsecond.
+    Gọi bởi   : Vòng lặp phát luồng trong main() để đồng bộ nhịp phát.
+    Đầu vào   : duration_sec (float) — Thời gian cần ngủ tính theo giây.
+    Đầu ra    : None.
     """
     if duration_sec <= 0:
         return
@@ -70,7 +105,14 @@ def precise_sleep(duration_sec):
 
 
 def discover_docker_hosts():
-    """Quét và lấy địa chỉ IP của các container Containernet (mn.h1 -> mn.h8, mn.inet)."""
+    """
+    Tác dụng  : Quét và lấy địa chỉ IP của các container Containernet.
+    Mô tả     : Gọi docker ps, lọc bỏ switch OVS, trích xuất IP dải 10.0.0.x
+                của từng host nội bộ (h1_1..h8_4) và node Internet (inet).
+    Gọi bởi   : main() khi bắt đầu tiến trình sinh tải.
+    Đầu vào   : Không có.
+    Đầu ra    : dict — Từ điển ánh xạ short_name sang container_name và IP.
+    """
     print("[*] Đang quét các Docker container của mạng DCN Spine-Leaf...")
     try:
         docker_ps = subprocess.check_output(
@@ -104,6 +146,7 @@ def discover_docker_hosts():
                         "ip": ip_addr
                     }
             except Exception:
+                # [CHANGED] Bỏ qua lỗi truy vấn container không phản hồi để tiếp tục
                 pass
 
     print(f"[+] Nhận diện thành công {len(discovered_hosts)} Docker Hosts trong mạng DCN:")
@@ -115,30 +158,48 @@ def discover_docker_hosts():
 
 def exec_in_container(container_name, command, is_background=True, wait_timeout=None):
     """
-    Thực thi lệnh bên trong container qua docker exec.
-    - Nếu is_background=True: Chạy ngầm trong container (-d) không chặn luồng chính.
-    - Nếu is_background=False: Đợi lệnh thực thi xong để đảm bảo tính tuần tự.
+    Tác dụng  : Thực thi câu lệnh bên trong container qua docker exec.
+    Mô tả     : Hỗ trợ thực thi ngầm (-d) không chặn luồng chính hoặc
+                chờ hoàn thành tuần tự với thời gian timeout chỉ định.
+    Gọi bởi   : start_flow_servers, send_single_flow.
+    Đầu vào   : container_name (str) — Tên Docker container.
+                command (str) — Chuỗi câu lệnh cần thực thi.
+                is_background (bool) — Cờ chạy ngầm (-d) trong container.
+                wait_timeout (float/None) — Giới hạn thời gian chờ lệnh.
+    Đầu ra    : subprocess.Popen, subprocess.CompletedProcess hoặc None.
     """
     bg_flag = "-d" if is_background else ""
     full_cmd = f"docker exec {bg_flag} {container_name} {command}"
     if is_background:
-        return subprocess.Popen(full_cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return subprocess.Popen(
+            full_cmd,
+            shell=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
     else:
         try:
-            return subprocess.run(full_cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=wait_timeout)
+            return subprocess.run(
+                full_cmd,
+                shell=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=wait_timeout
+            )
         except Exception:
+            # [CHANGED] Trả về None khi docker exec bị timeout hoặc lỗi tiến trình
             return None
-
-
-ENGINE_PATH = os.path.join(os.path.dirname(__file__), "dcn_flow_engine.py")
 
 
 def start_flow_servers(host_dict, iperf_ports):
     """
-    Khởi động DCN Flow Engine Server đa luồng trên toàn bộ các container:
-    1. Dọn dẹp sạch tiến trình cũ (cả dcn_flow_engine.py và iperf3) trên toàn bộ host đồng thời.
-    2. Sao chép dcn_flow_engine.py vào /tmp/ của từng container.
-    3. Bật độc quyền daemon Flow Server siêu nhẹ (tránh xung đột cướp cổng TCP/UDP với iperf3 -s).
+    Tác dụng  : Khởi động DCN Flow Engine Server đa luồng trên các container.
+    Mô tả     : Dọn sạch tiến trình cũ, sao chép dcn_flow_engine.py vào /tmp,
+                bật Flow Server daemon đa cổng (5201-5204) trên toàn bộ host.
+    Gọi bởi   : main() trước khi bắt đầu bơm luồng tải.
+    Đầu vào   : host_dict (dict) — Danh sách host đã quét được trong mạng.
+                iperf_ports (list[int]) — Danh sách cổng lắng nghe dịch vụ.
+    Đầu ra    : None.
     """
     ports_str = ",".join(map(str, iperf_ports))
     print(f"[*] Phổ biến DCN Flow Engine và khởi động server đa cổng [{ports_str}] trên {len(host_dict)} containers...")
@@ -155,8 +216,9 @@ def start_flow_servers(host_dict, iperf_ports):
 
     for p in procs:
         try:
-            p.wait(timeout=2)
+            p.wait(timeout=DEFAULT_SERVER_CLEAN_TIMEOUT_SEC)
         except Exception:
+            # [CHANGED] Bỏ qua timeout khi chờ dọn tiến trình cũ để tiếp tục khởi tạo
             pass
 
     for h_name, h_info in host_dict.items():
@@ -170,9 +232,12 @@ def start_flow_servers(host_dict, iperf_ports):
 
 def cleanup_traffic_processes(host_dict):
     """
-    Dọn dẹp triệt để 100% các tiến trình sinh tải (Flow Engine và iperf3) bên trong container:
-    Thực thi song song trên toàn bộ 33 container và chờ hoàn tất (.wait())
-    trước khi thoát, đảm bảo không còn tiến trình rác chạy ngầm bắn trộm traffic.
+    Tác dụng  : Dọn dẹp sạch toàn bộ tiến trình sinh tải trên các container.
+    Mô tả     : Gửi lệnh pkill và killall song song tới toàn bộ container
+                để giải phóng tài nguyên CPU và tránh bắn trộm traffic rác.
+    Gọi bởi   : main() trong khối finally khi kết thúc chương trình.
+    Đầu vào   : host_dict (dict) — Từ điển các host trong topo.
+    Đầu ra    : None.
     """
     print("\n[*] Đang dọn dẹp triệt để các tiến trình sinh tải trên toàn bộ container...")
     procs = []
@@ -184,14 +249,22 @@ def cleanup_traffic_processes(host_dict):
 
     for p in procs:
         try:
-            p.wait(timeout=3)
+            p.wait(timeout=DEFAULT_CLEANUP_TIMEOUT_SEC)
         except Exception:
+            # [CHANGED] Bỏ qua timeout dọn dẹp khi thoát để tránh treo tiến trình
             pass
     print("[+] Hoàn tất dọn dẹp. Mọi tiến trình sinh tải đã được giải phóng an toàn.")
 
 
 def parse_duration_arg(val):
-    """Hỗ trợ linh hoạt cả số giây (3600, 3600s), số phút (60m) lẫn số giờ (1h, 1.5h)."""
+    """
+    Tác dụng  : Phân tích cú pháp chuỗi thời lượng thành số giây float.
+    Mô tả     : Hỗ trợ linh hoạt cả số giây (3600, 3600s), số phút (60m)
+                lẫn số giờ (1h, 1.5h) hoặc trả về None nếu không truyền.
+    Gọi bởi   : parse_arguments() khi phân tích tham số dòng lệnh --duration.
+    Đầu vào   : val (str/float/int/None) — Giá trị thời lượng đầu vào.
+    Đầu ra    : float hoặc None — Tổng số giây tương ứng.
+    """
     if val is None:
         return None
     val_str = str(val).strip().lower()
@@ -204,11 +277,20 @@ def parse_duration_arg(val):
             return float(val_str[:-1])
         return float(val_str)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"Định dạng thời gian không hợp lệ: '{val}'. Ví dụ hợp lệ: 3600, 1h, 60m, 1800s.")
+        raise argparse.ArgumentTypeError(
+            f"Định dạng thời gian không hợp lệ: '{val}'. Ví dụ hợp lệ: 3600, 1h, 60m, 1800s."
+        )
 
 
 def parse_arguments():
-    """Hỗ trợ tùy chọn dòng lệnh linh hoạt nếu muốn giới hạn thời gian/số luồng."""
+    """
+    Tác dụng  : Phân tích các đối số dòng lệnh của chương trình.
+    Mô tả     : Thiết lập ArgumentParser để cấu hình --duration, --flows
+                và đường dẫn file cấu hình traffic_config.json.
+    Gọi bởi   : main() tại điểm bắt đầu thực thi.
+    Đầu vào   : Không có (đọc trực tiếp từ sys.argv).
+    Đầu ra    : argparse.Namespace — Đối tượng chứa các tùy chọn dòng lệnh.
+    """
     parser = argparse.ArgumentParser(
         description="Unified DCN Traffic Generator (Facebook SIGCOMM 2015 Workload)"
     )
@@ -228,6 +310,14 @@ def parse_arguments():
 
 
 def main():
+    """
+    Tác dụng  : Điều phối toàn bộ tiến trình sinh lưu lượng mạng DCN.
+    Mô tả     : Quét host topo, khởi chạy flow server, lấy mẫu IAT/size từ
+                hồ sơ Facebook ECDF, dispatch luồng đa luồng bất đồng bộ.
+    Gọi bởi   : Entrypoint `if __name__ == "__main__":`.
+    Đầu vào   : Không có.
+    Đầu ra    : None.
+    """
     args = parse_arguments()
 
     hosts = discover_docker_hosts()
@@ -257,6 +347,9 @@ def main():
     print("[*] BẮT ĐẦU SINH TẢI DATACENTER THỐNG NHẤT (UNIFIED DCN WORKLOAD - v4)")
     print(f"    - Băng thông cấu hình : {sampler.c_host} Mbps (Hệ số scale alpha = {sampler.alpha:.5f})")
     print(f"    - Giãn nhịp phát      : {sampler.d_arrival:.1f}x (Bảo toàn độ tải CPU máy chủ ảo)")
+
+    # [CHANGED] Khai báo num_internal để tính toán worker_count an toàn
+    num_internal = len(internal_hosts)
     # Hệ số đệm an toàn 2x (Headroom Factor) hấp thụ hoàn toàn các luồng voi gối đầu
     worker_count = max(sampler.max_workers, num_internal) * 2
 
@@ -265,7 +358,7 @@ def main():
     else:
         print(f"    - Phân bổ 3 vùng phẳng: Intra={sampler.r_intra_rack*100:.1f}%, Extra={sampler.r_extra_rack*100:.1f}%, Internet={sampler.r_extra_dc*100:.1f}%")
     print(f"    - Cơ chế điều phối   : Continuous Point-Process Dispatch (ECDF Drift-Compensated Hybrid Timer)")
-    print(f"    - Bơm tải đa luồng   : ThreadPoolExecutor (max_workers={worker_count}, max_active_flows=48)")
+    print(f"    - Bơm tải đa luồng   : ThreadPoolExecutor (max_workers={worker_count}, max_active_flows={DEFAULT_MAX_ACTIVE_FLOWS})")
     print(f"    - Giao thức phân vùng : {sampler.udp_ratio*100:.1f}% UDP Cache (Memcached), {(1.0-sampler.udp_ratio)*100:.1f}% TCP")
     print(f"    - Cổng đa kênh        : {sampler.iperf_ports} (Chống nghẽn server busy)")
     print(f"    - Chế độ hoạt động    : {mode_desc}")
@@ -276,14 +369,32 @@ def main():
     zone_stats = {}
     executor = ThreadPoolExecutor(max_workers=worker_count)
     active_futures = set()
-    max_active_flows = 48  # Giới hạn an toàn chống nghẽn socket dockerd và cạn PID
+    max_active_flows = DEFAULT_MAX_ACTIVE_FLOWS
     target_dispatch_time = time.perf_counter()
     last_log_time = time.time()
     last_log_flows = 0
 
     def send_single_flow(src_cname, src_ip, dst_ip, port, s_bytes, protocol):
+        """
+        Tác dụng  : Gửi 1 luồng lưu lượng đơn lẻ từ container nguồn tới đích.
+        Mô tả     : Kích hoạt client dcn_flow_engine.py bên trong container
+                    nguồn với timeout xác định để tránh treo worker.
+        Gọi bởi   : executor.submit() trong vòng lặp phát luồng chính.
+        Đầu vào   : src_cname (str) — Tên container nguồn.
+                    src_ip (str) — IP nguồn bind.
+                    dst_ip (str) — IP đích.
+                    port (int) — Cổng dịch vụ đích.
+                    s_bytes (int) — Kích thước dữ liệu cần truyền (Bytes).
+                    protocol (str) — Giao thức ("tcp" hoặc "udp").
+        Đầu ra    : None.
+        """
         flow_cmd = f"python3 /tmp/dcn_flow_engine.py --client -d {dst_ip} -p {port} -b {s_bytes} -B {src_ip} --proto {protocol}"
-        exec_in_container(src_cname, flow_cmd, is_background=False, wait_timeout=20)
+        exec_in_container(
+            src_cname,
+            flow_cmd,
+            is_background=False,
+            wait_timeout=DEFAULT_CLIENT_TIMEOUT_SEC
+        )
 
     try:
         while RUNNING:
@@ -324,13 +435,21 @@ def main():
                 active_futures.difference_update(done)
 
             # 5. Đẩy luồng bất đồng bộ vào ThreadPoolExecutor (non-blocking)
-            fut = executor.submit(send_single_flow, src_info["container_name"], src_info["ip"], dst_info["ip"], port, s_scaled, proto)
+            fut = executor.submit(
+                send_single_flow,
+                src_info["container_name"],
+                src_info["ip"],
+                dst_info["ip"],
+                port,
+                s_scaled,
+                proto
+            )
             active_futures.add(fut)
             flow_count += 1
 
             # 6. Ghi nhật ký tiến độ định kỳ (mỗi 5 giây hoặc mỗi 200 luồng hoặc khi có luồng voi)
             cur_time = time.time()
-            eleph_thresh = sampler.s_threshold if (sampler.s_threshold and sampler.s_threshold > 0) else 65536
+            eleph_thresh = sampler.s_threshold if (sampler.s_threshold and sampler.s_threshold > 0) else DEFAULT_FALLBACK_ELEPHANT_THRESHOLD
             is_elephant = (s_scaled >= eleph_thresh)
             if (cur_time - last_log_time >= 5.0) or (flow_count - last_log_flows >= 200) or is_elephant:
                 elapsed_min = (cur_time - start_time) / 60
@@ -348,6 +467,7 @@ def main():
         try:
             executor.shutdown(wait=False)
         except Exception:
+            # [CHANGED] Bỏ qua ngoại lệ khi tắt executor để đảm bảo in tổng kết
             pass
         total_time_sec = time.time() - start_time
         print("\n" + "=" * 80)

@@ -4,33 +4,60 @@ Tên file: draw_topology.py
 Mô tả   : Vẽ sơ đồ kiến trúc Topology Multi-tier Spine-Leaf Docker DCN (Containernet)
           dựa trên controller/spine_leaf_topo.py và controller/topology_config.json.
           Tạo ảnh chất lượng cao 300 DPI (PNG), vector (SVG), và cập nhật .Assets.
+Chạy    : python controller/draw_topology.py
 """
 
+# 1. Standard library
+import json
 import os
 import sys
-import json
+
+# 2. Third-party
 import matplotlib
 os.environ['MPLCONFIGDIR'] = os.environ.get('TEMP', 'C:/Users/USER/AppData/Local/Temp')
-import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 from matplotlib.patches import FancyBboxPatch
+import matplotlib.pyplot as plt
 
+# ==============================================================================
+# CẤU HÌNH
+# ==============================================================================
+# [CHANGED] Khai báo tập trung đường dẫn tệp cấu hình và đích xuất sơ đồ topology
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "topology_config.json")
 OUTPUT_PNG = os.path.join(BASE_DIR, "topology.png")
 OUTPUT_SVG = os.path.join(BASE_DIR, "topology.svg")
 ASSETS_PNG = os.path.abspath(os.path.join(BASE_DIR, "..", ".Assets", "spine_leaf_topology.png"))
 
+
 def load_config():
+    """
+    Tác dụng  : Nạp thông số kiến trúc mạng từ topology_config.json.
+    Mô tả     : Kiểm tra tệp cấu hình tồn tại, đọc và parse định dạng JSON;
+                trả về dictionary rỗng nếu tệp bị thiếu hoặc có lỗi cú pháp.
+    Gọi bởi   : draw_topology() trước khi khởi tạo kích thước và thông số đồ họa.
+    Đầu vào   : None.
+    Đầu ra    : dict — Dữ liệu cấu hình topology.
+    """
     if os.path.exists(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception as e:
+            # [CHANGED] Ghi log cảnh báo khi gặp sự cố đọc file cấu hình JSON
             print(f"[!] Warning reading config: {e}")
     return {}
 
+
 def draw_topology():
+    """
+    Tác dụng  : Khởi tạo và kết xuất toàn bộ sơ đồ kiến trúc Spine-Leaf DCN.
+    Mô tả     : Vẽ các tầng Core, Aggregation, Access, 32 Host containers, Gateway
+                và kênh điều khiển OpenFlow; xuất file PNG 300 DPI và vector SVG.
+    Gọi bởi   : Khối __main__ khi thực thi script trực tiếp.
+    Đầu vào   : None.
+    Đầu ra    : None.
+    """
     cfg = load_config()
 
     # Kích thước khung hình tỷ lệ 16:9 cực rộng để hiển thị rõ 32 Hosts
@@ -247,8 +274,21 @@ def draw_topology():
     # 4. VẼ CÁC KHỐI NODE THIẾT BỊ (DEVICE NODES)
     # -------------------------------------------------------------
 
-    # Hàm vẽ Node Switch
     def draw_switch_node(x, y, label, subtext, dpid, role_col, bg_col, width=9.6, height=4.3):
+        """
+        Tác dụng  : Vẽ một khối hộp đại diện cho node switch OpenFlow.
+        Mô tả     : Tạo FancyBboxPatch với màu sắc theo tầng (Core, Agg, Access),
+                    hiển thị tên switch, mô tả vai trò và DPID hex 16 ký tự.
+        Gọi bởi   : draw_topology() cho từng switch trong mạng.
+        Đầu vào   : x, y (float) — Tọa độ tâm của switch node trên canvas.
+                    label (str) — Tên switch (vd: Core Switch c1).
+                    subtext (str) — Chú thích vai trò phần cứng (vd: Facebook 6-pack).
+                    dpid (str) — Mã định danh DPID OpenFlow.
+                    role_col (str) — Màu viền và chữ đại diện cho tầng switch.
+                    bg_col (str) — Màu nền khối hộp.
+                    width, height (float) — Kích thước hình học khối hộp.
+        Đầu ra    : None. Vẽ trực tiếp lên ax.
+        """
         box = FancyBboxPatch(
             (x - width/2, y - height/2), width, height,
             boxstyle="round,pad=0.25,rounding_size=0.5",
@@ -423,6 +463,7 @@ def draw_topology():
     print(f"    - PNG (Controller) : {OUTPUT_PNG}")
     print(f"    - SVG (Controller) : {OUTPUT_SVG}")
     print(f"    - PNG (.Assets)    : {ASSETS_PNG}")
+
 
 if __name__ == "__main__":
     draw_topology()

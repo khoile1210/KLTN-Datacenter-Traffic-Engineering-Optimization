@@ -11,25 +11,41 @@ Mô tả   : Topology Multi-tier Spine-Leaf chạy hoàn toàn trên DOCKER CONT
           - 32 Docker Hosts nội bộ (Mặc định 1 Rack = 4 Hosts: h1_1..h1_4 -> h8_1..h8_4)
           - 1 Docker Host Internet (inet)
           - Nhúng cổng nội bộ NFV Proxy (proxy-int) trên Access Leaf Switches
+Chạy    : sudo python3 controller/spine_leaf_topo.py
 """
 
+# [CHANGED] Chuẩn hóa thứ tự import theo 3 nhóm: Standard Library -> Third-party
+# 1. Standard library
+import json
 import os
 import sys
-import json
 import time
+
+# 2. Third-party
+# [CHANGED] Phải import mininet.net và mininet.node trước mininet.link để tránh lỗi circular import nội bộ của Containernet (mininet.link <-> mininet.node)
 from mininet.net import Containernet
-from mininet.node import RemoteController, OVSSwitch
+from mininet.node import OVSSwitch, RemoteController
 from mininet.cli import CLI
-from mininet.log import setLogLevel, info
 from mininet.link import TCLink
+from mininet.log import info, setLogLevel
 
 # ==============================================================================
-# NẠP CẤU HÌNH TỪ TOPOLOGY_CONFIG.JSON (CÓ FALLBACK AN TOÀN)
+# CẤU HÌNH
 # ==============================================================================
+# [CHANGED] Chuẩn hóa banner # CẤU HÌNH và gom hằng số đường dẫn lên đầu file
 CONFIG_FILE = os.path.join(os.path.dirname(__file__), "topology_config.json")
+TRAFFIC_CONFIG_FILE = os.path.join(os.path.dirname(__file__), "traffic_config.json")
 
 
 def load_config():
+    """
+    Tác dụng  : Đọc và phân tích tệp cấu hình topology_config.json.
+    Mô tả     : Kiểm tra sự tồn tại của tệp CONFIG_FILE, nạp dữ liệu JSON và trả về
+                từ điển cấu hình; nếu tệp lỗi hoặc không tồn tại sẽ trả về dict rỗng.
+    Gọi bởi   : Khối khởi tạo cấu hình mức module ngay khi nạp file spine_leaf_topo.py.
+    Đầu vào   : Không có (sử dụng hằng số đường dẫn CONFIG_FILE).
+    Đầu ra    : dict — từ điển chứa thông số cấu hình topology mạng.
+    """
     if os.path.exists(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
@@ -40,15 +56,22 @@ def load_config():
 
 
 def load_ecn_settings():
-    """Nạp cấu hình ECN ưu tiên từ traffic_config.json (nơi quản trị tập trung) với fallback an toàn."""
-    traffic_file = os.path.join(os.path.dirname(__file__), "traffic_config.json")
-    if os.path.exists(traffic_file):
+    """
+    Tác dụng  : Nạp bộ thông số cấu hình ECN/RED cho hàng đợi của Switch và Host.
+    Mô tả     : Ưu tiên đọc mục ecn_settings từ traffic_config.json (nơi quản trị tập trung),
+                nếu không đọc được sẽ fallback sang cấu hình ecn trong topology_config.json.
+    Gọi bởi   : build_docker_dcn() ở Bước 5.2 khi thiết lập qdisc RED/ECN.
+    Đầu vào   : Không có (sử dụng TRAFFIC_CONFIG_FILE và biến toàn cục cfg).
+    Đầu ra    : dict — chứa cờ enabled, ngưỡng marking_threshold_k_bytes và limit_bytes.
+    """
+    if os.path.exists(TRAFFIC_CONFIG_FILE):
         try:
-            with open(traffic_file, "r", encoding="utf-8") as tf:
+            with open(TRAFFIC_CONFIG_FILE, "r", encoding="utf-8") as tf:
                 tdata = json.load(tf)
                 if "ecn_settings" in tdata:
                     return tdata["ecn_settings"]
         except Exception:
+            # [CHANGED] Bỏ qua lỗi đọc file traffic_config.json để chuyển sang giá trị fallback an toàn
             pass
     ecn_raw = cfg.get("ecn", {})
     k_val = ecn_raw.get("marking_threshold_k_bytes", 30000)
@@ -130,6 +153,15 @@ PROXY_SUBNET_MASK = proxy_cfg.get("subnet_mask", "/24")
 
 
 def build_docker_dcn():
+    """
+    Tác dụng  : Khởi tạo, cấu hình và vận hành toàn bộ hạ tầng mạng Multi-tier Spine-Leaf trên Containernet.
+    Mô tả     : Dựng các nút Core/Aggregation/Access Switch, khởi chạy các Docker Host với giới hạn
+                cgroups CPU/RAM, đấu nối liên kết TCLink (Cluster-Aware hoặc Flat Mesh), tạo cổng nội bộ
+                proxy-int, kích hoạt ECN/RED trên các giao diện mạng và mở giao diện CLI tương tác.
+    Gọi bởi   : Khối thực thi chính (__main__) khi chạy trực tiếp kịch bản.
+    Đầu vào   : Không có (sử dụng các hằng số cấu hình đã nạp ở đầu file).
+    Đầu ra    : None. Khởi chạy mạng Containernet, mở CLI và dọn dẹp khi thoát.
+    """
     # Tắt autoStaticArp để Ryu Controller tự học vị trí qua ARP tự nhiên
     net = Containernet(
         controller=RemoteController,
@@ -291,7 +323,10 @@ def build_docker_dcn():
         for sw in access_switches + agg_switches:
             for intf in sw.intfList():
                 if intf.name != "lo" and PROXY_PORT_NAME not in intf.name:
-                    sw.cmd(f"tc qdisc add dev {intf.name} parent 5:1 handle 10: red limit 1500000 min {k_bytes} max {k_bytes + 5000} avpkt 1500 burst 25 ecn probability 1.0 2>/dev/null || true")
+                    sw.cmd(
+                        f"tc qdisc add dev {intf.name} parent 5:1 handle 10: red limit 1500000 "
+                        f"min {k_bytes} max {k_bytes + 5000} avpkt 1500 burst 25 ecn probability 1.0 2>/dev/null || true"
+                    )
 
     info("[+] Đang đợi 2s để Ryu Controller quét cấu trúc liên kết qua LLDP...\n")
     time.sleep(2)

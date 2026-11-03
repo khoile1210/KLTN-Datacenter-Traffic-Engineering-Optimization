@@ -4,21 +4,25 @@ Tên file: analyze_and_label_dataset.py
 Mô tả   : Script Phân tích Phân vị & Chốt Ngưỡng Ground-Truth cho Classifier (Phase 7):
           - Đọc dữ liệu luồng thực nghiệm thô (results/traffic_flow_dataset_with_paths.csv).
           - Tính toán các phân vị thực nghiệm (P50, P80, P90, P95, P99) của sbytes và Sload.
-          - Hiển thị bảng khuyến nghị ngưỡng phân tách Elephant Flow dựa trên nguyên lý 80/20 (Pareto).
+          - Hiển thị bảng khuyến nghị ngưỡng phân tách Elephant Flow dựa trên nguyên lý 80/20.
           - Vẽ biểu đồ phân phối học thuật (Histogram, ECDF, Scatter plot với đường ngưỡng).
           - Hỗ trợ người dùng lựa chọn ngưỡng (qua interactive prompt hoặc command-line args).
           - Gán nhãn chuẩn Ground-Truth (1: Elephant, 0: Mice).
           - Xuất file kết quả sạch: results/final_labeled_flow_dataset.csv.
           - Tự động cập nhật giá trị S_threshold_bytes vào controller/traffic_config.json.
+Chạy    : python controller/analyze_and_label_dataset.py [--input ...] [--output ...]
 """
 
+# 1. Standard library
+import argparse
+import json
 import os
 import sys
-import json
-import argparse
+
+# 2. Third-party
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 import seaborn as sns
 
 # Đảm bảo UTF-8
@@ -27,6 +31,10 @@ if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
 if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8')
 
+# ==============================================================================
+# CẤU HÌNH
+# ==============================================================================
+# [CHANGED] Khai báo tập trung đường dẫn dataset, config và đồ thị phân tích
 RESULTS_DIR = os.path.join(os.path.dirname(__file__), "..", "results")
 if not os.path.exists(RESULTS_DIR):
     RESULTS_DIR = os.path.join(os.path.dirname(__file__), "results")
@@ -40,14 +48,20 @@ CHART_OUTPUT_PATH = os.path.join(RESULTS_DIR, "flow_distribution_and_threshold_a
 
 def generate_synthetic_telemetry_if_needed(csv_path, num_samples=3000):
     """
-    Tạo dữ liệu telemetry mô phỏng nếu file CSV chưa có hoặc rỗng,
-    giúp người dùng kiểm thử toàn bộ pipeline Phase 7 ngay lập tức.
+    Tác dụng  : Sinh dữ liệu viễn trắc mô phỏng phục vụ kiểm thử pipeline.
+    Mô tả     : Khởi tạo UnifiedCdfSampler, lấy mẫu ngẫu nhiên phân phối luồng DCN
+                và xuất ra file CSV mẫu nếu file đầu vào chưa tồn tại hoặc rỗng.
+    Gọi bởi   : main() khi file đầu vào không tồn tại hoặc có kích thước < 100 bytes.
+    Đầu vào   : csv_path (str) — Đường dẫn tệp CSV cần tạo.
+                num_samples (int) — Số lượng bản ghi luồng cần sinh (mặc định: 3000).
+    Đầu ra    : pandas.DataFrame — Bảng dữ liệu viễn trắc mô phỏng đã sinh.
     """
     print(f"[*] Đang sinh tập dữ liệu mẫu ({num_samples} flows) dựa trên Unified Sampler để kiểm thử pipeline...")
     try:
         from unified_sampler import UnifiedCdfSampler
         sampler = UnifiedCdfSampler()
     except Exception:
+        # [CHANGED] Fallback import từ package controller khi chạy script từ thư mục gốc
         from controller.unified_sampler import UnifiedCdfSampler
         sampler = UnifiedCdfSampler()
 
@@ -109,7 +123,14 @@ def generate_synthetic_telemetry_if_needed(csv_path, num_samples=3000):
 
 
 def calculate_percentiles(series):
-    """Tính toán bảng phân vị chi tiết cho 1 thuộc tính."""
+    """
+    Tác dụng  : Tính toán bảng phân vị thực nghiệm chi tiết cho 1 đặc trưng số liệu.
+    Mô tả     : Trích xuất các giá trị min, max, mean, std và các mốc phân vị
+                P25, P50, P75, P80, P85, P90, P95, P98, P99.
+    Gọi bởi   : main() khi phân tích đặc trưng sbytes và Sload.
+    Đầu vào   : series (pandas.Series) — Chuỗi dữ liệu số cần tính phân vị.
+    Đầu ra    : dict — Dictionary chứa các giá trị thống kê và phân vị tương ứng.
+    """
     vals = series.dropna().values
     percentiles = [25, 50, 75, 80, 85, 90, 95, 98, 99]
     res = {
@@ -125,11 +146,15 @@ def calculate_percentiles(series):
 
 def plot_distribution_and_thresholds(df, sbytes_th, sload_th, output_img):
     """
-    Vẽ tổ hợp 4 biểu đồ phân tích phân phối học thuật:
-    1. Histogram & KDE của sbytes (thang Log10)
-    2. ECDF thực nghiệm của sbytes với các vạch phân vị
-    3. Histogram & KDE của Sload (thang Log10)
-    4. Scatter plot (sbytes vs Sload) với ranh giới phân tách Elephant/Mice Flow.
+    Tác dụng  : Vẽ tổ hợp 4 biểu đồ phân tích phân phối học thuật và ranh giới ngưỡng.
+    Mô tả     : Vẽ đồ thị Histogram/KDE của sbytes, ECDF sbytes, Histogram Sload
+                và Scatter plot (sbytes vs Sload) phân tách 2 lớp Elephant/Mice.
+    Gọi bởi   : main() sau khi hoàn tất chốt ngưỡng và gán nhãn.
+    Đầu vào   : df (pandas.DataFrame) — Tập dữ liệu viễn trắc đã gán nhãn.
+                sbytes_th (float) — Ngưỡng dung lượng sbytes đã chọn (Bytes).
+                sload_th (float) — Ngưỡng tốc độ Sload đã chọn (Bytes/s).
+                output_img (str) — Đường dẫn tệp ảnh xuất ra (.png).
+    Đầu ra    : None. Tệp ảnh 300 DPI được lưu tại output_img.
     """
     sns.set_theme(style="whitegrid", font="sans-serif")
     fig, axes = plt.subplots(2, 2, figsize=(15, 12))
@@ -203,7 +228,15 @@ def plot_distribution_and_thresholds(df, sbytes_th, sload_th, output_img):
 
 
 def update_traffic_config(sbytes_th, config_path=CONFIG_PATH):
-    """Cập nhật giá trị S_threshold_bytes vào tệp traffic_config.json."""
+    """
+    Tác dụng  : Cập nhật giá trị ngưỡng S_threshold_bytes vào tệp traffic_config.json.
+    Mô tả     : Đọc cấu hình JSON hiện hữu, gán giá trị ngưỡng mới vào trường
+                flow_threshold.S_threshold_bytes và lưu lại dạng format thụt dòng.
+    Gọi bởi   : main() sau khi người dùng hoặc tham số chốt ngưỡng thành công.
+    Đầu vào   : sbytes_th (float) — Ngưỡng dung lượng sbytes được chọn (Bytes).
+                config_path (str) — Đường dẫn tệp cấu hình traffic_config.json.
+    Đầu ra    : None.
+    """
     if os.path.exists(config_path):
         try:
             with open(config_path, "r", encoding="utf-8") as f:
@@ -213,10 +246,19 @@ def update_traffic_config(sbytes_th, config_path=CONFIG_PATH):
                 json.dump(cfg, f, indent=2, ensure_ascii=False)
             print(f"[+] Đã cập nhật S_threshold_bytes = {int(sbytes_th):,} Bytes ({int(sbytes_th)/1024:.1f} KB) vào {config_path}!")
         except Exception as e:
+            # [CHANGED] Báo lỗi ghi tệp cấu hình nhưng không làm gián đoạn luồng xử lý
             print(f"[!] Không thể ghi đè traffic_config.json: {e}")
 
 
 def main():
+    """
+    Tác dụng  : Điểm khởi nhập điều khiển phân tích phân vị và gán nhãn Ground-Truth.
+    Mô tả     : Xử lý tham số CLI, nạp dữ liệu telemetry, tính toán phân vị P80-P99,
+                nhận diện ngưỡng Elephant, gán nhãn nhị phân và xuất dataset sạch.
+    Gọi bởi   : Khối __main__ khi thực thi script trực tiếp.
+    Đầu vào   : None (đọc qua argparse từ sys.argv).
+    Đầu ra    : None.
+    """
     parser = argparse.ArgumentParser(description="SDN DCN Data-Driven Threshold Analysis & Labeling (Phase 7)")
     parser.add_argument("--input", default=DEFAULT_INPUT_CSV, help="File telemetry đầu vào (.csv)")
     parser.add_argument("--output", default=DEFAULT_OUTPUT_CSV, help="File dataset đã gán nhãn đầu ra (.csv)")
@@ -302,6 +344,7 @@ def main():
                 if sl_inp:
                     chosen_sl = float(sl_inp)
         except Exception:
+            # [CHANGED] Giữ nguyên ngưỡng khuyến nghị nếu người dùng ngắt prompt hoặc nhập sai
             pass
 
     print(f"\n[+] ĐÃ CHỐT NGƯỠNG GROUND-TRUTH:")

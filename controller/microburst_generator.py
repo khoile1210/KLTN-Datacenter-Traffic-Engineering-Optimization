@@ -2,40 +2,70 @@
 """
 Tên file: microburst_generator.py
 Mô tả   : Module sinh tải Heavy Jitter / Ephemeral Microburst độc lập (Phase 5):
-          - Bơm burst ngắn (< 10 ms, 20 KB - 80 KB) bằng Python TCP Socket trực tiếp.
-          - Kích hoạt cờ TCP_NODELAY = 1 và IP TOS ECT(0) = 0x02 phục vụ ECN testing.
+          - Bơm burst ngắn (< 10 ms, 20 KB - 80 KB) bằng TCP Socket trực tiếp.
+          - Kích hoạt cờ TCP_NODELAY = 1 và IP TOS ECT(0) = 0x02 cho ECN test.
           - Hỗ trợ 2 chế độ:
-            + Random Microburst: Host ngẫu nhiên bắn burst vào một host khác.
-            + Incast Congestion: Nhiều host đồng loạt bắn burst dồn về 1 host/rack mục tiêu.
-          - Tự ghi nhận nhật ký Ground-Truth Client-side: results/microburst_client_ground_truth.csv.
-          - Chạy độc lập với traffic_generator.py (không làm nhiễu luồng nền iperf3).
+            + Random Microburst: Host ngẫu nhiên bắn burst sang host khác.
+            + Incast Congestion: Nhiều host đồng loạt bắn burst dồn về 1 host.
+          - Tự ghi nhật ký Ground-Truth Client-side vào file CSV.
+          - Chạy độc lập với traffic_generator.py (không làm nhiễu luồng nền).
+Chạy    : python controller/microburst_generator.py [--mode random|incast|dry-run]
 """
 
-import os
-import sys
-import time
+# ==============================================================================
+# 1. Standard library
+# ==============================================================================
+import argparse
+from datetime import datetime
 import json
+import os
 import random
 import re
 import socket
 import subprocess
-import argparse
-from datetime import datetime
+import sys
+import time
 
-# Đảm bảo UTF-8
+# Đảm bảo UTF-8 cho luồng xuất chuẩn
 if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8')
 
-DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "traffic_config.json")
+# ==============================================================================
+# 2. Third-party
+# ==============================================================================
+# (Không sử dụng thư viện bên ngoài)
+
+# ==============================================================================
+# 3. Project-local
+# ==============================================================================
+# (Không sử dụng module nội bộ)
+
+# ==============================================================================
+# CẤU HÌNH
+# ==============================================================================
+# [CHANGED] Chuẩn hóa biến cấu hình và hằng số tập trung ở đầu file
+DEFAULT_CONFIG_PATH = os.path.join(
+    os.path.dirname(__file__), "traffic_config.json"
+)
 RESULTS_DIR = os.path.join(os.path.dirname(__file__), "..", "results")
 if not os.path.exists(RESULTS_DIR):
     RESULTS_DIR = os.path.join(os.path.dirname(__file__), "results")
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
-GROUND_TRUTH_CSV = os.path.join(RESULTS_DIR, "microburst_client_ground_truth.csv")
+GROUND_TRUTH_CSV = os.path.join(
+    RESULTS_DIR, "microburst_client_ground_truth.csv"
+)
 BURST_PORT = 9999
+DEFAULT_BURST_MIN_BYTES = 20480   # 20 KB
+DEFAULT_BURST_MAX_BYTES = 81920   # 80 KB
+DEFAULT_TARGET_DURATION_MS_MAX = 10.0
+DEFAULT_P_BURST = 0.02
+DEFAULT_ECN_K_BYTES = 30000
+DEFAULT_BURST_COUNT = 20
+DEFAULT_BURST_INTERVAL_SEC = 2.0
+BURST_SUBPROCESS_TIMEOUT_SEC = 5.0
 
 CSV_HEADERS = [
     "timestamp", "src_host", "src_ip", "dst_host", "dst_ip",
@@ -44,13 +74,20 @@ CSV_HEADERS = [
 
 
 def load_config(config_path=DEFAULT_CONFIG_PATH):
-    """Nạp tham số cấu hình microburst và ecn_settings từ traffic_config.json."""
+    """
+    Tác dụng  : Nạp tham số cấu hình microburst và ECN từ file JSON.
+    Mô tả     : Đọc file traffic_config.json, ghi đè giá trị mặc định cho
+                kích thước burst, thời lượng tối đa, và ngưỡng ECN k_bytes.
+    Gọi bởi   : main() khi bắt đầu tiến trình sinh tải microburst.
+    Đầu vào   : config_path (str) — Đường dẫn file cấu hình JSON.
+    Đầu ra    : dict — Từ điển chứa các thông số cấu hình microburst.
+    """
     defaults = {
-        "burst_size_min_bytes": 20480,   # 20 KB
-        "burst_size_max_bytes": 81920,   # 80 KB
-        "target_duration_ms_max": 10.0,
-        "p_burst": 0.02,
-        "ecn_k_bytes": 30000
+        "burst_size_min_bytes": DEFAULT_BURST_MIN_BYTES,
+        "burst_size_max_bytes": DEFAULT_BURST_MAX_BYTES,
+        "target_duration_ms_max": DEFAULT_TARGET_DURATION_MS_MAX,
+        "p_burst": DEFAULT_P_BURST,
+        "ecn_k_bytes": DEFAULT_ECN_K_BYTES
     }
     if os.path.exists(config_path):
         try:
@@ -67,7 +104,14 @@ def load_config(config_path=DEFAULT_CONFIG_PATH):
 
 
 def init_ground_truth_csv(csv_path=GROUND_TRUTH_CSV):
-    """Khởi tạo file CSV ghi nhận nhật ký Ground-Truth client-side."""
+    """
+    Tác dụng  : Khởi tạo file CSV lưu dữ liệu Ground-Truth microburst.
+    Mô tả     : Kiểm tra file tồn tại, nếu chưa có thì tạo mới và ghi tiêu đề
+                các cột theo định dạng chuẩn CSV_HEADERS.
+    Gọi bởi   : main(), run_dry_run_simulation().
+    Đầu vào   : csv_path (str) — Đường dẫn file CSV lưu ground-truth.
+    Đầu ra    : None.
+    """
     if not os.path.exists(csv_path):
         with open(csv_path, "w", encoding="utf-8") as f:
             f.write(",".join(CSV_HEADERS) + "\n")
@@ -75,7 +119,15 @@ def init_ground_truth_csv(csv_path=GROUND_TRUTH_CSV):
 
 
 def log_ground_truth_record(record, csv_path=GROUND_TRUTH_CSV):
-    """Ghi 1 bản ghi vào file CSV."""
+    """
+    Tác dụng  : Ghi 1 bản ghi microburst vào file Ground-Truth CSV.
+    Mô tả     : Định dạng các trường dữ liệu (thời gian, host, bytes, rate)
+                thành dòng CSV và nối vào cuối file đích.
+    Gọi bởi   : run_random_burst, run_incast_burst, run_dry_run_simulation.
+    Đầu vào   : record (dict) — Bản ghi thông tin đợt burst vừa hoàn tất.
+                csv_path (str) — Đường dẫn tới file CSV đích.
+    Đầu ra    : None.
+    """
     line = [
         str(record.get("timestamp", "")),
         str(record.get("src_host", "")),
@@ -95,9 +147,12 @@ def log_ground_truth_record(record, csv_path=GROUND_TRUTH_CSV):
 
 def discover_docker_hosts():
     """
-    Quét và nhận diện chính xác các Host containers trong mạng Spine-Leaf:
-    - Chỉ chấp nhận các host nội bộ (h1_1 -> h8_4) và node Internet (inet).
-    - Loại trừ hoàn toàn các switch OVS container (a1..a8, ag1..ag4, c1..c2) có IP proxy-int (10.255.0.x).
+    Tác dụng  : Quét và nhận diện container host hợp lệ trong topo Spine-Leaf.
+    Mô tả     : Truy vấn docker ps, lọc bỏ switch OVS và proxy IP, chỉ giữ
+                lại host nội bộ dải 10.0.0.x (h1_1..h8_4) và node Internet.
+    Gọi bởi   : main() để xác định danh sách các node gửi/nhận burst.
+    Đầu vào   : Không có.
+    Đầu ra    : dict — Ánh xạ short_name sang container_name và IP mạng DCN.
     """
     print("[*] Đang quét Docker container trong topo Spine-Leaf...")
     try:
@@ -132,13 +187,22 @@ def discover_docker_hosts():
                         "ip": match.group(1)
                     }
             except Exception:
+                # [CHANGED] Bỏ qua lỗi container không phản hồi để tiếp tục quét
                 pass
 
     return discovered_hosts
 
 
 def start_receiver_servers(hosts_dict, port=BURST_PORT):
-    """Khởi chạy Microburst TCP Server nhẹ trên các container để tiếp nhận burst."""
+    """
+    Tác dụng  : Khởi chạy receiver daemon lắng nghe microburst trên container.
+    Mô tả     : Diệt tiến trình cũ trên cổng port và khởi chạy script TCP
+                socket server nhẹ ngầm qua docker exec trên toàn bộ host.
+    Gọi bởi   : main() trước khi bắt đầu chu kỳ bơm burst.
+    Đầu vào   : hosts_dict (dict) — Danh mục host cần khởi động receiver.
+                port (int) — Cổng TCP lắng nghe burst.
+    Đầu ra    : None.
+    """
     print(f"[*] Khởi động Microburst receiver daemon trên cổng TCP {port}...")
 
     server_script = f"""import socket, threading, sys
@@ -148,6 +212,7 @@ def handle(c):
         while c.recv(65536):
             pass
     except Exception:
+        # Bỏ qua lỗi khi client ngắt kết nối
         pass
     finally:
         c.close()
@@ -161,16 +226,25 @@ while True:
         conn, _ = s.accept()
         threading.Thread(target=handle, args=(conn,), daemon=True).start()
     except Exception:
+        # Thoát daemon khi socket server bị đóng
         sys.exit(0)
 """
 
     for h_name, h_info in hosts_dict.items():
         c_name = h_info["container_name"]
         # Diệt tiến trình cũ lắng nghe cổng này nếu có
-        subprocess.call(["docker", "exec", "-d", c_name, "pkill", "-f", f"0.0.0.0.*{port}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.call(
+            ["docker", "exec", "-d", c_name, "pkill", "-f", f"0.0.0.0.*{port}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
 
         # Khởi chạy daemon mới với mã Python đa dòng hợp lệ
-        subprocess.call(["docker", "exec", "-d", c_name, "python3", "-c", server_script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.call(
+            ["docker", "exec", "-d", c_name, "python3", "-c", server_script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
 
     time.sleep(1.0)
     print(f"[+] Microburst receivers đã sẵn sàng trên toàn bộ {len(hosts_dict)} containers.")
@@ -178,8 +252,16 @@ while True:
 
 def send_single_burst(src_container, src_ip, dst_ip, burst_bytes, port=BURST_PORT):
     """
-    Thực thi mã phát burst từ bên trong container nguồn qua docker exec.
-    Sử dụng socket TCP_NODELAY + IP_TOS 0x02 (ECT(0)) và đo thời gian chính xác (ms).
+    Tác dụng  : Bơm 1 đợt microburst từ container nguồn tới container đích.
+    Mô tả     : Chạy mã client TCP socket với TCP_NODELAY và IP_TOS 0x02
+                bên trong container nguồn, đo thời gian hoàn thành (ms).
+    Gọi bởi   : run_random_burst().
+    Đầu vào   : src_container (str) — Tên container nguồn.
+                src_ip (str) — IP nguồn.
+                dst_ip (str) — IP đích.
+                burst_bytes (int) — Kích thước dữ liệu burst (bytes).
+                port (int) — Cổng dịch vụ receiver đích.
+    Đầu ra    : float hoặc None — Thời gian truyền dữ liệu tính bằng ms.
     """
     client_script = f"""import socket, time
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -187,6 +269,7 @@ s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 try:
     s.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x02)
 except Exception:
+    # Bỏ qua nếu kernel container không hỗ trợ thiết lập IP_TOS
     pass
 t0 = time.perf_counter()
 s.connect(('{dst_ip}', {port}))
@@ -199,16 +282,29 @@ print(f'{{dur_ms:.4f}}')
 """
     cmd = ["docker", "exec", src_container, "python3", "-c", client_script]
     try:
-        output = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=5.0).decode().strip()
+        output = subprocess.check_output(
+            cmd,
+            stderr=subprocess.DEVNULL,
+            timeout=BURST_SUBPROCESS_TIMEOUT_SEC
+        ).decode().strip()
         dur_ms = float(output)
         return dur_ms
     except Exception:
-        # Nếu lỗi hoặc timeout
+        # [CHANGED] Bỏ qua ngoại lệ docker exec timeout hoặc socket lỗi kết nối
         return None
 
 
 def run_random_burst(hosts_dict, burst_min, burst_max):
-    """Phát 1 burst ngẫu nhiên từ 1 host tới 1 host khác."""
+    """
+    Tác dụng  : Phát 1 đợt microburst ngẫu nhiên giữa 2 host nội bộ.
+    Mô tả     : Chọn ngẫu nhiên cặp nguồn - đích, phát burst, tính tốc độ
+                và ghi nhận vào file ground-truth CSV.
+    Gọi bởi   : main() trong vòng lặp khi chạy mode="random".
+    Đầu vào   : hosts_dict (dict) — Danh sách host tham gia.
+                burst_min (int) — Kích thước burst tối thiểu (bytes).
+                burst_max (int) — Kích thước burst tối đa (bytes).
+    Đầu ra    : dict hoặc None — Bản ghi thông tin đợt burst vừa phát.
+    """
     internal_hosts = [h for h in hosts_dict.keys() if h != "inet"]
     if len(internal_hosts) < 2:
         return None
@@ -253,8 +349,15 @@ def run_random_burst(hosts_dict, burst_min, burst_max):
 
 def run_incast_burst(hosts_dict, target_host_name, burst_min, burst_max):
     """
-    Phát đợt Incast Microburst: Toàn bộ các host còn lại đồng loạt bắn burst
-    vào target_host để kiểm thử tràn hàng đợi switch và ECN Congestion Experienced.
+    Tác dụng  : Phát một đợt bùng nổ Incast dồn dập vào một host mục tiêu.
+    Mô tả     : Điều phối tất cả host còn lại đồng thời gửi TCP burst tới
+                target host nhằm tạo áp lực nghẽn hàng đợi switch và ECN.
+    Gọi bởi   : main() khi chạy mode="incast".
+    Đầu vào   : hosts_dict (dict) — Danh sách host.
+                target_host_name (str) — Tên host đích nhận incast.
+                burst_min (int) — Kích thước burst tối thiểu (bytes).
+                burst_max (int) — Kích thước burst tối đa (bytes).
+    Đầu ra    : list[dict] — Danh sách bản ghi ground-truth của từng sender.
     """
     if target_host_name not in hosts_dict:
         # Fallback tự động chọn host nội bộ đầu tiên nếu target chỉ định không tồn tại
@@ -274,7 +377,6 @@ def run_incast_burst(hosts_dict, target_host_name, burst_min, burst_max):
 
     # Bắn đồng thời qua subprocess đa luồng
     procs = []
-    burst_plan = []
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
     for src_name in senders:
@@ -286,6 +388,7 @@ s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 try:
     s.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x02)
 except Exception:
+    # Bỏ qua lỗi IP_TOS nếu kernel container không hỗ trợ
     pass
 t0 = time.perf_counter()
 s.connect(('{dst_info['ip']}', {BURST_PORT}))
@@ -302,7 +405,7 @@ print(f'{{dur_ms:.4f}}')
 
     for src_name, src_info, burst_bytes, p in procs:
         try:
-            stdout, stderr = p.communicate(timeout=5.0)
+            stdout, stderr = p.communicate(timeout=BURST_SUBPROCESS_TIMEOUT_SEC)
             dur_ms = float(stdout.decode().strip())
             rate_mbps = (burst_bytes * 8.0) / (dur_ms * 1000.0) if dur_ms > 0 else 0.0
             rec = {
@@ -328,7 +431,14 @@ print(f'{{dur_ms:.4f}}')
 
 
 def run_dry_run_simulation(config):
-    """Chế độ mô phỏng kiểm thử độc lập (Dry-Run) khi chưa khởi động Containernet."""
+    """
+    Tác dụng  : Chạy chế độ mô phỏng kiểm thử độc lập (Dry-Run).
+    Mô tả     : Giả lập 32 host và 10 mẫu microburst mà không cần Docker
+                để kiểm tra định dạng dữ liệu và tính năng ghi nhật ký.
+    Gọi bởi   : main() khi chọn mode="dry-run" hoặc khi thiếu container.
+    Đầu vào   : config (dict) — Tham số cấu hình burst từ traffic_config.
+    Đầu ra    : None.
+    """
     print("\n" + "=" * 78)
     print("[*] CHẾ ĐỘ KIỂM THỬ ĐỘC LẬP (DRY-RUN / SIMULATION MODE)")
     print(f"    - Cấu hình burst size: {config['burst_size_min_bytes']/1024:.1f} KB -> {config['burst_size_max_bytes']/1024:.1f} KB")
@@ -375,7 +485,14 @@ def run_dry_run_simulation(config):
 
 
 def parse_duration_arg(val):
-    """Hỗ trợ linh hoạt cả số giây (10, 10s, 2.5), số phút (60m, 0.5m) lẫn số giờ (1h, 1.5h)."""
+    """
+    Tác dụng  : Phân tích cú pháp thời lượng chuỗi thành số giây float.
+    Mô tả     : Hỗ trợ linh hoạt cả số giây (10, 10s, 2.5), số phút (60m)
+                lẫn số giờ (1h, 1.5h) hoặc trả về None nếu không truyền.
+    Gọi bởi   : argparse khi parse --duration, --interval, --mininterval, --maxinterval.
+    Đầu vào   : val (str/float/int/None) — Chuỗi biểu diễn thời lượng.
+    Đầu ra    : float hoặc None — Tổng số giây tương ứng.
+    """
     if val is None:
         return None
     val_str = str(val).strip().lower()
@@ -388,20 +505,40 @@ def parse_duration_arg(val):
             return float(val_str[:-1])
         return float(val_str)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"Định dạng thời gian không hợp lệ: '{val}'. Ví dụ: 10s, 30s, 2.5, 60m, 1h, 3600.")
+        raise argparse.ArgumentTypeError(
+            f"Định dạng thời gian không hợp lệ: '{val}'. Ví dụ: 10s, 30s, 2.5, 60m, 1h, 3600."
+        )
 
 
 def cleanup_receiver_servers(hosts_dict, port=BURST_PORT):
-    """Giải phóng các daemon receiver cổng port trên tất cả container."""
-    print("\n[*] Đang giải phóng các daemon receiver cổng TCP 9999...")
+    """
+    Tác dụng  : Giải phóng các daemon receiver cổng port trên tất cả container.
+    Mô tả     : Gửi lệnh pkill diệt toàn bộ tiến trình lắng nghe cổng receiver.
+    Gọi bởi   : main() trong khối finally khi kết thúc chương trình.
+    Đầu vào   : hosts_dict (dict) — Danh mục host cần dọn dẹp tiến trình.
+                port (int) — Cổng TCP receiver cần giải phóng.
+    Đầu ra    : None.
+    """
+    print(f"\n[*] Đang giải phóng các daemon receiver cổng TCP {port}...")
     for h_name, h_info in hosts_dict.items():
         c_name = h_info["container_name"]
-        subprocess.call(["docker", "exec", "-d", c_name, "pkill", "-f", f"0.0.0.0.*{port}"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.call(
+            ["docker", "exec", "-d", c_name, "pkill", "-f", f"0.0.0.0.*{port}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
     print("[+] Toàn bộ tiến trình receiver đã được giải phóng an toàn.")
 
 
 def main():
+    """
+    Tác dụng  : Điều phối toàn bộ vòng đời sinh tải jitter và microburst.
+    Mô tả     : Xử lý CLI, nạp cấu hình, quét host topo, bật receiver server,
+                điều phối phát burst tuần hoàn/ngẫu nhiên và dọn dẹp sạch sẽ.
+    Gọi bởi   : Entrypoint `if __name__ == "__main__":`.
+    Đầu vào   : Không có.
+    Đầu ra    : None.
+    """
     parser = argparse.ArgumentParser(description="SDN DCN Heavy Jitter / Microburst Generator (Phase 5)")
     parser.add_argument("--mode", choices=["random", "incast", "dry-run"], default="random",
                         help="Chế độ bắn burst: random (ngẫu nhiên), incast (dồn về 1 host), hoặc dry-run (mô phỏng)")
@@ -432,16 +569,16 @@ def main():
                 min_interval, max_interval = max_interval, min_interval
         elif args.mininterval is not None:
             min_interval = float(args.mininterval)
-            base_ref = float(args.interval) if args.interval is not None else 2.0
+            base_ref = float(args.interval) if args.interval is not None else DEFAULT_BURST_INTERVAL_SEC
             max_interval = max(min_interval, base_ref)
         else:
             max_interval = float(args.maxinterval)
-            base_ref = float(args.interval) if args.interval is not None else 2.0
+            base_ref = float(args.interval) if args.interval is not None else DEFAULT_BURST_INTERVAL_SEC
             min_interval = min(base_ref, max_interval)
     elif args.interval is not None:
         min_interval = max_interval = float(args.interval)
     else:
-        min_interval = max_interval = 2.0
+        min_interval = max_interval = DEFAULT_BURST_INTERVAL_SEC
 
     if min_interval == max_interval:
         interval_desc = f"{min_interval:.1f} giây (Cố định)"
@@ -464,7 +601,7 @@ def main():
 
     # Nếu không cấu hình duration và count, mặc định count = 20
     if args.duration is None and args.count is None:
-        args.count = 20
+        args.count = DEFAULT_BURST_COUNT
 
     if args.duration:
         hours = args.duration / 3600.0

@@ -4,12 +4,20 @@ Tên file: extract_paper_figures.py
 Mô tả   : Trích xuất các biểu đồ ECDF thực nghiệm từ file PDF bài báo Facebook
           (ACM SIGCOMM 2015: Inside the Social Network's Datacenter Network)
           ở độ phân giải siêu nét (400 DPI) phục vụ số hóa dữ liệu.
+Chạy    : python controller/supply/extract_paper_figures.py
 """
 
+# 1. Standard library
 import os
 import sys
+
+# 2. Third-party
 import pymupdf
 
+# ==============================================================================
+# CẤU HÌNH
+# ==============================================================================
+# [CHANGED] Khai báo tập trung đường dẫn tệp PDF và danh mục tọa độ trích xuất biểu đồ
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
 
@@ -46,6 +54,14 @@ CROPS = [
 
 
 def extract_figures():
+    """
+    Tác dụng  : Trích xuất danh sách các biểu đồ mục tiêu từ tệp PDF gốc thành ảnh PNG.
+    Mô tả     : Mở tệp PDF bằng PyMuPDF, khởi tạo ma trận scale đạt độ phân giải 400 DPI,
+                cắt từng vùng BBox cấu hình trong CROPS và lưu đồng bộ vào OUTPUT_DIRS.
+    Gọi bởi   : main() khi thực thi script từ dòng lệnh.
+    Đầu vào   : None.
+    Đầu ra    : None. Lưu các tệp ảnh cắt ra các thư mục cấu hình.
+    """
     if not os.path.exists(PDF_PATH):
         print(f"[!] Không tìm thấy tệp PDF tại: {PDF_PATH}")
         sys.exit(1)
@@ -71,5 +87,16 @@ def extract_figures():
     print(f"\n[V] Hoàn tất! Ảnh đã được lưu đồng bộ vào: {OUTPUT_DIRS[0]} và {OUTPUT_DIRS[1]}")
 
 
-if __name__ == "__main__":
+def main():
+    """
+    Tác dụng  : Khởi chạy quy trình trích xuất ảnh biểu đồ từ tài liệu PDF.
+    Mô tả     : Điều phối gọi extract_figures() khi chạy file từ giao diện dòng lệnh.
+    Gọi bởi   : Khối __main__.
+    Đầu vào   : None.
+    Đầu ra    : None.
+    """
     extract_figures()
+
+
+if __name__ == "__main__":
+    main()

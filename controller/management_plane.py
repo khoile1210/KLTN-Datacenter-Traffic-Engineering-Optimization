@@ -22,31 +22,39 @@ Mô tả   : Tầng Quản trị & Telemetry Toàn Diện (Comprehensive Managem
              - Độ lệch chuẩn tải giữa các link lõi (Link Utilization Standard Deviation - thước đo cân bằng tải ECMP vs AI).
              - Thời gian hoàn thành trung bình của luồng Chuột (Mice Flow Completion Time indicator).
              - Xuất file: results/network_evaluation_kpis.csv.
+Chạy    : python controller/management_plane.py
 """
 
-import os
-import sys
-import time
-import subprocess
-import socket
-import re
-import requests
+# [CHANGED] Phân nhóm import chuẩn PEP 8 theo 3 nhóm độc lập
+# 1. Standard library
 import json
-import numpy as np
-import pandas as pd
-import networkx as nx
-import psutil
+import os
+import re
+import socket
+import subprocess
+import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
+# 2. Third-party
+import networkx as nx
+import numpy as np
+import pandas as pd
+import psutil
+import requests
+
+# 3. Project-local
 # Tích hợp hạ tầng eBPF / XDP High-Resolution Telemetry Engine
 try:
     from ebpf_loader import get_ebpf_manager
 except ImportError:
+    # [CHANGED] Thử import dự phòng từ controller.ebpf_loader khi chạy từ thư mục gốc
     try:
         from controller.ebpf_loader import get_ebpf_manager
     except ImportError:
+        # [CHANGED] Module eBPF là tùy chọn, gán None nếu môi trường thiếu kernel headers hoặc BCC
         get_ebpf_manager = None
 
 # Đảm bảo UTF-8
@@ -55,7 +63,13 @@ if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
 if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8')
 
+# ==============================================================================
+# CẤU HÌNH
+# ==============================================================================
+# [CHANGED] Chuẩn hóa các biến cấu hình tập trung theo quy ước clean-code
 RYU_REST_URL = "http://127.0.0.1:8080"
+POLL_INTERVAL_SEC = 0.5
+
 RESULTS_DIR = os.path.join(os.path.dirname(__file__), "..", "results")
 if not os.path.exists(RESULTS_DIR):
     RESULTS_DIR = os.path.join(os.path.dirname(__file__), "results")
@@ -70,8 +84,6 @@ OUTPUT_HEALTH_CSV = os.path.join(RESULTS_DIR, "system_and_network_health.csv")
 OUTPUT_LINK_CSV = os.path.join(RESULTS_DIR, "link_utilization_telemetry.csv")
 OUTPUT_KPI_CSV = os.path.join(RESULTS_DIR, "network_evaluation_kpis.csv")
 OUTPUT_QUEUE_CSV = os.path.join(RESULTS_DIR, "queue_occupancy_ecn.csv")
-
-POLL_INTERVAL_SEC = 0.5
 
 # ==============================================================================
 # ĐỊNH NGHĨA CẤU TRÚC TIÊU ĐỀ CSV CHO CÁC BỘ METRICS
@@ -124,7 +136,14 @@ QUEUE_CSV_HEADERS = [
 
 
 def parse_action_helper(act):
-    """Hỗ trợ bóc tách linh hoạt Action cả dạng Dict lẫn dạng String."""
+    """
+    Tác dụng  : Bóc tách loại hành động (Action Type) và giá trị tương ứng.
+    Mô tả     : Hỗ trợ bóc tách linh hoạt Action cả dạng Dict lẫn dạng String
+                như 'OUTPUT:port' hoặc 'GROUP:group_id'.
+    Gọi bởi   : determine_active_out_port(), trace_full_path().
+    Đầu vào   : act (dict | str) — Cấu trúc dữ liệu action của OpenFlow rule.
+    Đầu ra    : tuple (str | None, int | None) — (action_type, port_hoặc_group_id).
+    """
     if isinstance(act, dict):
         act_type = str(act.get("type", "")).upper()
         if act_type == "OUTPUT":
@@ -140,7 +159,14 @@ def parse_action_helper(act):
 
 
 def parse_size_bytes(val_str):
-    """Chuyển đổi chuỗi dung lượng (12.5MiB, 1024MB, 500kB, 1.2GB) sang số Bytes."""
+    """
+    Tác dụng  : Chuyển đổi chuỗi dung lượng sang đơn vị Bytes.
+    Mô tả     : Phân tích các chuỗi dung lượng có hậu tố đơn vị (12.5MiB,
+                1024MB, 500kB, 1.2GB) sang giá trị số thực Bytes tương ứng.
+    Gọi bởi   : DockerStatsCollectorThread.run().
+    Đầu vào   : val_str (str) — Chuỗi biểu diễn dung lượng.
+    Đầu ra    : float — Dung lượng tính theo đơn vị Bytes (0.0 nếu không hợp lệ).
+    """
     if not val_str or not isinstance(val_str, str):
         return 0.0
     val_str = val_str.strip().upper()
@@ -158,6 +184,7 @@ def parse_size_bytes(val_str):
             return num * 1024.0
         return num
     except Exception:
+        # [CHANGED] Trả về 0.0 nếu chuỗi dung lượng không thể chuyển đổi số thực
         return 0.0
 
 
@@ -169,6 +196,15 @@ class DockerStatsCollectorThread(threading.Thread):
     Có cơ chế Stale Cache Retention lưu giữ snapshot mới nhất khi có lỗi tạm thời.
     """
     def __init__(self, poll_interval=2.0, timeout=8.0):
+        """
+        Tác dụng  : Khởi tạo luồng thu thập tài nguyên container nền.
+        Mô tả     : Thiết lập chu kỳ truy vấn (poll_interval), thời gian chờ
+                    subprocess (timeout), khóa thread Lock và bộ nhớ đệm.
+        Gọi bởi   : ComprehensiveManagementPlane.__init__().
+        Đầu vào   : poll_interval (float) — Chu kỳ truy vấn docker stats (giây).
+                    timeout (float) — Thời hạn tối đa cho subprocess (giây).
+        Đầu ra    : None.
+        """
         super().__init__(daemon=True)
         self.poll_interval = poll_interval
         self.timeout = timeout
@@ -178,6 +214,15 @@ class DockerStatsCollectorThread(threading.Thread):
         self.last_update_time = 0.0
 
     def run(self):
+        """
+        Tác dụng  : Vòng lặp thu thập số liệu Docker containers định kỳ.
+        Mô tả     : Thực thi 'docker stats --no-stream', bóc tách CPU %,
+                    RAM used/limit, Net I/O và cập nhật vào cache; giữ nguyên
+                    Stale Cache khi gặp lỗi hoặc Docker Daemon bận.
+        Gọi bởi   : Khởi chạy ngầm khi gọi self.start().
+        Đầu vào   : Không có.
+        Đầu ra    : None.
+        """
         while self.running:
             try:
                 cmd = "docker stats --no-stream --format '{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.NetIO}}'"
@@ -194,6 +239,7 @@ class DockerStatsCollectorThread(threading.Thread):
                         try:
                             cpu_pct = float(cpu_raw) if cpu_raw else 0.0
                         except ValueError:
+                            # [CHANGED] Gán 0.0 nếu chuỗi phần trăm CPU không đúng định dạng số
                             cpu_pct = 0.0
 
                         # Phân tích RAM: used / limit
@@ -207,6 +253,7 @@ class DockerStatsCollectorThread(threading.Thread):
                         try:
                             mem_pct = float(mem_pct_raw) if mem_pct_raw else (mem_used_mb / max(mem_limit_mb, 1.0) * 100.0)
                         except ValueError:
+                            # [CHANGED] Gán 0.0 nếu chuỗi phần trăm RAM không đúng định dạng số
                             mem_pct = 0.0
 
                         # Phân tích Network I/O: rx / tx
@@ -227,15 +274,30 @@ class DockerStatsCollectorThread(threading.Thread):
                         self.cached_container_stats.update(parsed)
                         self.last_update_time = time.time()
             except Exception:
-                # Giữ nguyên Stale Cache khi gặp Timeout hoặc Docker Daemon bận
+                # [CHANGED] Giữ nguyên Stale Cache khi gặp Timeout hoặc Docker Daemon bận
                 pass
             time.sleep(self.poll_interval)
 
     def get_stats(self):
+        """
+        Tác dụng  : Lấy bản sao snapshot thống kê tài nguyên các container.
+        Mô tả     : Truy xuất an toàn luồng (thread-safe) từ điển số liệu CPU,
+                    RAM, Net I/O mới nhất từ bộ nhớ đệm cache.
+        Gọi bởi   : ComprehensiveManagementPlane.collect_device_telemetry().
+        Đầu vào   : Không có.
+        Đầu ra    : dict — Ánh xạ tên container tới từ điển các chỉ số tài nguyên.
+        """
         with self.lock:
             return dict(self.cached_container_stats)
 
     def stop(self):
+        """
+        Tác dụng  : Dừng luồng thu thập DockerStatsCollectorThread.
+        Mô tả     : Đặt biến cờ self.running = False để dừng vòng lặp ngầm.
+        Gọi bởi   : main() trong khối xử lý KeyboardInterrupt.
+        Đầu vào   : Không có.
+        Đầu ra    : None.
+        """
         self.running = False
 
 
@@ -247,6 +309,15 @@ class OVSQueueTelemetryCollectorThread(threading.Thread):
     - Cung cấp dữ liệu vi mô không điểm mù phục vụ DRL Agent và phát hiện tức thời vi bùng nổ Microburst.
     """
     def __init__(self, output_csv, poll_interval=0.5):
+        """
+        Tác dụng  : Khởi tạo luồng thu thập viễn trắc hàng đợi buffer OVS.
+        Mô tả     : Thiết lập đường dẫn file CSV xuất dữ liệu, chu kỳ truy vấn,
+                    khóa đồng bộ truy cập và từ điển latest_queue_stats.
+        Gọi bởi   : ComprehensiveManagementPlane.__init__().
+        Đầu vào   : output_csv (str) — Đường dẫn file queue_occupancy_ecn.csv.
+                    poll_interval (float) — Chu kỳ truy vấn thống kê qdisc (giây).
+        Đầu ra    : None.
+        """
         super().__init__(daemon=True, name="OVSQueueTelemetry")
         self.output_csv = output_csv
         self.poll_interval = poll_interval
@@ -255,6 +326,14 @@ class OVSQueueTelemetryCollectorThread(threading.Thread):
         self.latest_queue_stats = {}
 
     def run(self):
+        """
+        Tác dụng  : Vòng lặp thu thập độ sâu hàng đợi OVS qua lệnh Linux tc.
+        Mô tả     : Truy vấn batch qdisc dạng JSON, trích xuất backlog bytes,
+                    qlen, drops, ecn_marked và ghi nối tiếp vào tệp CSV.
+        Gọi bởi   : Khởi chạy ngầm khi gọi self.start().
+        Đầu vào   : Không có.
+        Đầu ra    : None.
+        """
         while self.running:
             try:
                 # Chạy single-shot batch query toàn bộ qdisc dạng JSON
@@ -301,17 +380,32 @@ class OVSQueueTelemetryCollectorThread(threading.Thread):
                     try:
                         pd.DataFrame(records).to_csv(self.output_csv, mode="a", header=False, index=False)
                     except Exception:
+                        # [CHANGED] Bỏ qua lỗi ghi file tạm thời khi CSV đang bị khóa bởi tiến trình khác
                         pass
             except Exception:
-                # Graceful fallback nếu không phải Linux kernel hoặc tc không hỗ trợ -j
+                # [CHANGED] Graceful fallback nếu không phải Linux kernel hoặc tc không hỗ trợ -j
                 pass
             time.sleep(self.poll_interval)
 
     def get_queue_stats(self):
+        """
+        Tác dụng  : Lấy bản sao snapshot thống kê hàng đợi OVS mới nhất.
+        Mô tả     : Đọc an toàn luồng từ điển latest_queue_stats của các cổng.
+        Gọi bởi   : ComprehensiveManagementPlane hoặc các module telemetry khác.
+        Đầu vào   : Không có.
+        Đầu ra    : dict — Ánh xạ tên giao tiếp (interface) tới thông số qdisc.
+        """
         with self.lock:
             return dict(self.latest_queue_stats)
 
     def stop(self):
+        """
+        Tác dụng  : Dừng luồng OVSQueueTelemetryCollectorThread.
+        Mô tả     : Gán self.running = False để dừng vòng lặp kiểm tra hàng đợi.
+        Gọi bởi   : main() trong khối xử lý KeyboardInterrupt.
+        Đầu vào   : Không có.
+        Đầu ra    : None.
+        """
         self.running = False
 
 
@@ -327,6 +421,15 @@ class BiFlowStitcher:
     - TTL Sweeper: Tự động dọn dẹp các luồng đơn chiều (UDP) sau 3.0 giây, triệt tiêu 100% rò rỉ bộ nhớ.
     """
     def __init__(self, ttl_sec=3.0, s_threshold_bytes=65536):
+        """
+        Tác dụng  : Khởi tạo cỗ máy ghép cặp luồng hai chiều bất đồng bộ.
+        Mô tả     : Thiết lập TTL dọn luồng đơn hướng, ngưỡng byte Voi/Chuột,
+                    các cấu trúc dữ liệu hàng đợi và khóa threading Lock.
+        Gọi bởi   : ComprehensiveManagementPlane.__init__().
+        Đầu vào   : ttl_sec (float) — Thời hạn lưu giữ luồng đơn hướng (giây).
+                    s_threshold_bytes (int) — Ngưỡng byte phân loại luồng Voi.
+        Đầu ra    : None.
+        """
         self.ttl_sec = ttl_sec
         self.s_threshold_bytes = s_threshold_bytes
         self.pending = {}  # canonical_key -> (event_dict, timestamp)
@@ -336,19 +439,55 @@ class BiFlowStitcher:
         self.lock = threading.Lock()
 
     def make_canonical_key(self, s_ip, s_pt, d_ip, d_pt, proto):
+        """
+        Tác dụng  : Sinh khóa định danh chuẩn hóa (Canonical Key) cho luồng.
+        Mô tả     : Sắp xếp hai đầu mút (IP, Port) để tạo khóa bất biến không
+                    phụ thuộc vào chiều truyền của gói tin.
+        Gọi bởi   : add_event(), sweep_ttl().
+        Đầu vào   : s_ip (str) — IP nguồn.
+                    s_pt (int) — Port nguồn.
+                    d_ip (str) — IP đích.
+                    d_pt (int) — Port đích.
+                    proto (int) — Giao thức vận chuyển IP (TCP/UDP/ICMP).
+        Đầu ra    : tuple — ((min_ip, min_pt), (max_ip, max_pt), proto).
+        """
         end_a = (s_ip, s_pt)
         end_b = (d_ip, d_pt)
         return (min(end_a, end_b), max(end_a, end_b), proto)
 
     def get_early_counters(self, c_key):
+        """
+        Tác dụng  : Truy xuất bộ đếm gói/byte ở giai đoạn chụp sớm (Early Probe).
+        Mô tả     : Đọc an toàn từ điển early_counters để thực hiện kẹp đơn điệu
+                    (monotonic clamping) tại poller, tránh sụt giảm counter.
+        Gọi bởi   : ComprehensiveManagementPlane.extract_biflow_stats().
+        Đầu vào   : c_key (tuple) — Khóa Canonical Key của luồng.
+        Đầu ra    : tuple | None — (sbytes, dbytes, Spkts, Dpkts) hoặc None.
+        """
         with self.lock:
             return self.early_counters.get(c_key)
 
     def get_initiator(self, c_key):
+        """
+        Tác dụng  : Lấy thông tin chiều khởi tạo Client-Initiator của luồng.
+        Mô tả     : Trả về thông tin gốc Client (src_ip, src_port) và Server
+                    cùng flow_instance_id đã khóa từ gói tin đầu tiên.
+        Gọi bởi   : ComprehensiveManagementPlane.extract_biflow_stats().
+        Đầu vào   : c_key (tuple) — Khóa Canonical Key của luồng.
+        Đầu ra    : dict | None — Từ điển thông tin initiator hoặc None.
+        """
         with self.lock:
             return self.known_initiators.get(c_key)
 
     def add_event(self, event):
+        """
+        Tác dụng  : Tiếp nhận và xử lý sự kiện viễn trắc luồng từ Ryu Controller.
+        Mô tả     : Xử lý bản ghi EARLY_FLOW_STATS (<10ms) hoặc ghép cặp hai
+                    chiều sự kiện gỡ bỏ luồng FlowRemoved thành Bi-flow.
+        Gọi bởi   : TelemetryIPCClientThread.run() khi nhận được sự kiện IPC.
+        Đầu vào   : event (dict) — Dữ liệu sự kiện viễn trắc luồng dạng từ điển.
+        Đầu ra    : None.
+        """
         now_ts = time.time()
         # 1. Xử lý tức thì bản ghi chụp sớm ở mốc < 10ms (EARLY_FLOW_STATS đã ghép 2 chiều tại Controller)
         if event.get("type") == "EARLY_FLOW_STATS":
@@ -462,6 +601,14 @@ class BiFlowStitcher:
                 dur = max(e1.get("dur", 0.0), e2.get("dur", 0.0))
 
                 def _extract_ms(evt):
+                    """
+                    Tác dụng  : Trích xuất mốc thời gian Unix epoch dạng mili-giây.
+                    Mô tả     : Lấy epoch ms từ timestamp_epoch_ms hoặc quy đổi
+                                từ timestamp giây của sự kiện, fallback time().
+                    Gọi bởi   : add_event() khi xác định nhãn thời gian của Bi-flow.
+                    Đầu vào   : evt (dict) — Bản ghi sự kiện luồng.
+                    Đầu ra    : int — Mốc thời gian Unix epoch (mili-giây).
+                    """
                     if not evt:
                         return int(now_ts * 1000)
                     if evt.get("timestamp_epoch_ms"):
@@ -508,7 +655,14 @@ class BiFlowStitcher:
                 self.pending[c_key] = (event, now_ts)
 
     def sweep_ttl(self):
-        """Quét và auto-commit các luồng đơn chiều (UDP/ICMP) quá hạn 3s, giải phóng RAM."""
+        """
+        Tác dụng  : Quét dọn các luồng đơn chiều quá hạn TTL trong hàng đợi pending.
+        Mô tả     : Duyệt qua các bản ghi pending quá 3.0s (UDP/ICMP), chuyển
+                    sang committed dưới dạng unilateral flow và giải phóng RAM.
+        Gọi bởi   : TelemetryIPCClientThread.run() theo chu kỳ 1.0 giây.
+        Đầu vào   : Không có.
+        Đầu ra    : None.
+        """
         now_ts = time.time()
         expired_keys = []
         with self.lock:
@@ -565,6 +719,14 @@ class BiFlowStitcher:
                 })
 
     def drain_committed(self):
+        """
+        Tác dụng  : Rút toàn bộ bản ghi luồng đã cam kết ra khỏi bộ đệm.
+        Mô tả     : Làm rỗng danh sách self.committed dưới bảo vệ khóa thread Lock
+                    và trả về tập hợp các bản ghi luồng hoàn chỉnh.
+        Gọi bởi   : ComprehensiveManagementPlane.collect_flow_dataset().
+        Đầu vào   : Không có.
+        Đầu ra    : list[dict] — Danh sách các bản ghi luồng đã hoàn tất.
+        """
         with self.lock:
             records = self.committed
             self.committed = []
@@ -577,6 +739,15 @@ class TelemetryIPCClientThread(threading.Thread):
     Hỗ trợ cơ chế tự động tái kết nối (Auto-Reconnect) và định kỳ chạy TTL Sweeper.
     """
     def __init__(self, stitcher, host="127.0.0.1", port=6654):
+        """
+        Tác dụng  : Khởi tạo luồng client nhận stream IPC từ Ryu Controller.
+        Mô tả     : Thiết lập đối tượng stitcher, host, port và cờ running.
+        Gọi bởi   : ComprehensiveManagementPlane.__init__().
+        Đầu vào   : stitcher (BiFlowStitcher) — Đối tượng ghép luồng 2 chiều.
+                    host (str) — Địa chỉ IP IPC Server (mặc định "127.0.0.1").
+                    port (int) — Cổng lắng nghe IPC Stream (mặc định 6654).
+        Đầu ra    : None.
+        """
         super(TelemetryIPCClientThread, self).__init__(daemon=True, name="TelemetryIPCReceiver")
         self.stitcher = stitcher
         self.host = host
@@ -584,6 +755,14 @@ class TelemetryIPCClientThread(threading.Thread):
         self.running = True
 
     def run(self):
+        """
+        Tác dụng  : Vòng lặp nhận sự kiện viễn trắc qua socket TCP IPC stream.
+        Mô tả     : Kết nối socket tới Ryu, phân tách các dòng JSON stream để nạp
+                    vào stitcher.add_event(), đồng thời định kỳ gọi sweep_ttl().
+        Gọi bởi   : Khởi chạy ngầm khi gọi self.start().
+        Đầu vào   : Không có.
+        Đầu ra    : None.
+        """
         last_sweep = time.time()
         buf = ""
         while self.running:
@@ -613,16 +792,20 @@ class TelemetryIPCClientThread(threading.Thread):
                                     evt = json.loads(line)
                                     self.stitcher.add_event(evt)
                                 except Exception:
+                                    # [CHANGED] Bỏ qua gói tin JSON lỗi cú pháp hoặc bị cắt ngắn giữa chừng
                                     pass
                     except socket.timeout:
+                        # [CHANGED] Tiếp tục vòng lặp khi timeout 1s để kiểm tra cờ running và sweep TTL
                         continue
             except Exception:
+                # [CHANGED] Bỏ qua lỗi kết nối khi Ryu IPC Server chưa sẵn sàng hoặc bị gián đoạn
                 pass
             finally:
                 if sock:
                     try:
                         sock.close()
                     except Exception:
+                        # [CHANGED] Bỏ qua lỗi khi đóng socket đã bị ngắt kết nối trước đó
                         pass
                 now = time.time()
                 if now - last_sweep >= 1.0:
@@ -631,11 +814,35 @@ class TelemetryIPCClientThread(threading.Thread):
                 time.sleep(1.0)
 
     def stop(self):
+        """
+        Tác dụng  : Dừng an toàn luồng nhận tin IPC client.
+        Mô tả     : Đặt self.running = False để thoát khỏi vòng lặp nhận dữ liệu socket.
+        Gọi bởi   : main() trong khối xử lý KeyboardInterrupt.
+        Đầu vào   : Không có.
+        Đầu ra    : None.
+        """
         self.running = False
 
 
 class ComprehensiveManagementPlane:
+    """
+    Tầng Quản trị & Telemetry Toàn Diện (Comprehensive Management Plane):
+    - Thu thập toàn diện số liệu luồng (10 Features + Hop-by-Hop paths + Locality).
+    - Giám sát sức khỏe hạ tầng phần cứng (Host Docker Containers & Switch OVS).
+    - Giám sát băng thông và tỷ lệ chiếm dụng liên kết (Link Telemetry).
+    - Đo đạc và đánh giá các chỉ số KPI hiệu năng mạng (Total Throughput, Jain's Fairness, Loss).
+    - Quản lý đồng bộ và lưu trữ dữ liệu viễn trắc ra 7 tập tin CSV/JSON chuẩn.
+    """
     def __init__(self, rest_url=RYU_REST_URL):
+        """
+        Tác dụng  : Khởi tạo đối tượng Tầng Quản trị & Telemetry Toàn Diện.
+        Mô tả     : Thiết lập các đường dẫn file CSV/JSON, khởi tạo HTTP Session
+                    kèm connection pooling, nạp topo từ JSON, khởi động các worker
+                    threads (Docker, Queue, IPC) và bộ quản lý eBPF telemetry.
+        Gọi bởi   : main().
+        Đầu vào   : rest_url (str) — URL REST API của Ryu Controller.
+        Đầu ra    : None.
+        """
         self.rest_url = rest_url
         self.flow_csv = OUTPUT_FLOW_CSV
         self.completed_flow_csv = OUTPUT_COMPLETED_FLOW_CSV
@@ -687,6 +894,7 @@ class ComprehensiveManagementPlane:
             try:
                 self.ebpf_manager.attach_mininet_interfaces()
             except Exception:
+                # [CHANGED] Bỏ qua lỗi đính kèm eBPF nếu các giao tiếp mạng Mininet chưa sẵn sàng
                 pass
 
         # ======================================================================
@@ -701,7 +909,15 @@ class ComprehensiveManagementPlane:
         self.queue_collector.start()
 
     def _load_topology_config(self):
-        """Nạp các thông số hạ tầng phần cứng và băng thông mở từ topology_config.json."""
+        """
+        Tác dụng  : Nạp thông số hạ tầng topo và băng thông từ topology_config.json.
+        Mô tả     : Đọc cấu hình số lượng switch các tầng, hosts/rack, inet_node,
+                    băng thông thiết kế, phân cụm cluster, và sinh danh bạ ánh xạ
+                    IP sang Switch DPID và Port tương ứng.
+        Gọi bởi   : ComprehensiveManagementPlane.__init__().
+        Đầu vào   : Không có.
+        Đầu ra    : None (Cập nhật các thuộc tính cấu hình nội bộ).
+        """
         config_path = os.path.join(os.path.dirname(__file__), "topology_config.json")
         self.num_access = 8
         self.num_agg = 4
@@ -739,6 +955,7 @@ class ComprehensiveManagementPlane:
                     self.clusters_cfg = cfg_data.get("clusters", {})
                     self.is_clustered = self.clusters_cfg.get("enabled", False)
             except Exception as e:
+                # [CHANGED] Thông báo lỗi và sử dụng tham số mặc định khi file cấu hình topo bị lỗi
                 print(f"[!] Cảnh báo nạp cấu hình: {e}. Sử dụng cấu hình mặc định.")
                 self.clusters_cfg = {}
                 self.is_clustered = False
@@ -755,6 +972,7 @@ class ComprehensiveManagementPlane:
                     tcfg = json.load(tf)
                     self.s_threshold_bytes = tcfg.get("flow_threshold", {}).get("S_threshold_bytes")
             except Exception:
+                # [CHANGED] Bỏ qua lỗi khi traffic_config.json vắng mặt hoặc sai cấu trúc cú pháp
                 pass
 
         # Xây dựng danh bạ ánh xạ IP -> Switch DPID và Port cắm (Cluster-Aware)
@@ -782,7 +1000,14 @@ class ComprehensiveManagementPlane:
         self.host_port_map[self.inet_ip] = 1
 
     def _init_csv_files(self):
-        """Khởi tạo toàn bộ các tệp tin CSV với header chuẩn nếu chưa tồn tại."""
+        """
+        Tác dụng  : Khởi tạo toàn bộ các tệp tin CSV với header chuẩn nếu chưa có.
+        Mô tả     : Kiểm tra 7 tệp tin CSV đầu ra của hệ thống và tạo tệp mới
+                    kèm danh sách cột tiêu đề chuẩn nếu tệp chưa tồn tại.
+        Gọi bởi   : ComprehensiveManagementPlane.__init__().
+        Đầu vào   : Không có.
+        Đầu ra    : None.
+        """
         files_headers = [
             (self.flow_csv, FLOW_CSV_HEADERS, "Dataset luồng thô & viễn trắc (Raw Telemetry Trace)"),
             (self.completed_flow_csv, FLOW_CSV_HEADERS, "Dataset luồng hoàn tất (Completed Flows SSoT)"),
@@ -798,7 +1023,14 @@ class ComprehensiveManagementPlane:
                 print(f"[+] Khởi tạo file {desc}: {path}")
 
     def generate_run_manifest(self):
-        """Tự động sinh tập tin Provenance/Reproducibility Manifest run_manifest.json."""
+        """
+        Tác dụng  : Tự động sinh tập tin run_manifest.json lưu trữ thông tin nguồn gốc.
+        Mô tả     : Thu thập Git commit hash, trạng thái dirty, thông số quy mô
+                    topo mạng và chính sách gán nhãn để lưu lại tính tái lập.
+        Gọi bởi   : ComprehensiveManagementPlane.__init__().
+        Đầu vào   : Không có.
+        Đầu ra    : None (Ghi tập tin run_manifest.json).
+        """
         git_commit = "unknown"
         git_dirty = False
         try:
@@ -806,6 +1038,7 @@ class ComprehensiveManagementPlane:
             dirty_out = subprocess.check_output(["git", "status", "--porcelain"], stderr=subprocess.DEVNULL).decode().strip()
             git_dirty = len(dirty_out) > 0
         except Exception:
+            # [CHANGED] Bỏ qua lỗi khi chạy ngoài kho mã nguồn Git hoặc môi trường thiếu git CLI
             pass
 
         manifest_data = {
@@ -846,10 +1079,18 @@ class ComprehensiveManagementPlane:
                 json.dump(manifest_data, mf, indent=2)
             print(f"[+] Khởi tạo Run Provenance Manifest: {self.run_manifest}")
         except Exception as e:
+            # [CHANGED] Ghi log cảnh báo khi không thể xuất tập tin run_manifest.json
             print(f"[!] Cảnh báo tạo run_manifest.json: {e}")
 
     def format_dpid_name(self, dpid):
-        """Định dạng số DPID sang tên switch trực quan (a1..a8, ag1..ag4, c1..c2)."""
+        """
+        Tác dụng  : Định dạng mã số DPID sang tên switch trực quan (a1..a8, ag1..ag4, c1..c2).
+        Mô tả     : Chuyển đổi số nguyên Datapath ID sang định dạng tên phân tầng
+                    chuẩn: a{id} cho Access, ag{id} cho Aggregation, c{id} cho Core.
+        Gọi bởi   : trace_full_path(), collect_device_telemetry(), collect_link_telemetry().
+        Đầu vào   : dpid (int) — Mã định danh Datapath ID của switch.
+        Đầu ra    : str — Tên switch trực quan (ví dụ "a1", "ag1", "c1").
+        """
         if 1 <= dpid <= self.num_access:
             return f"a{dpid}"
         elif 17 <= dpid <= 16 + self.num_agg:
@@ -863,7 +1104,14 @@ class ComprehensiveManagementPlane:
         return f"s{dpid}"
 
     def ip_to_host_name(self, ip):
-        """Chuyển đổi địa chỉ IP sang định dạng tên host chuẩn h{rack}_{host} hoặc inet."""
+        """
+        Tác dụng  : Chuyển đổi địa chỉ IP sang tên host chuẩn h{rack}_{host} hoặc inet.
+        Mô tả     : Phân tích địa chỉ IPv4 10.0.0.x dựa theo số hosts_per_rack để xác định
+                    tên host tương ứng, hoặc trả về "inet" nếu là node Internet ngoài.
+        Gọi bởi   : trace_full_path(), collect_link_telemetry(), collect_flow_dataset().
+        Đầu vào   : ip (str) — Địa chỉ IP nguồn hoặc đích (ví dụ "10.0.0.1").
+        Đầu ra    : str — Tên định danh host chuẩn (ví dụ "h1_1", "inet").
+        """
         if ip == self.inet_ip:
             return "inet"
         m = re.search(r"10\.0\.0\.(\d+)", ip)
@@ -875,7 +1123,14 @@ class ComprehensiveManagementPlane:
         return ip
 
     def get_cluster_by_rack(self, rack_num):
-        """Xác định Cụm của một rack Access Switch (dựa trên cấu hình topology_config.json)."""
+        """
+        Tác dụng  : Xác định Cụm (Cluster) tương ứng của một rack Access Switch.
+        Mô tả     : Tra cứu cấu hình topology_config.json để phân loại rack vào
+                    cluster_1 hoặc cluster_2 phục vụ phân tích phụ tải Locality.
+        Gọi bởi   : _load_topology_config(), collect_flow_dataset().
+        Đầu vào   : rack_num (int) — Chỉ số rack của Access Switch (1..num_access).
+        Đầu ra    : str — Tên cụm ("cluster_1", "cluster_2" hoặc "default").
+        """
         if not self.is_clustered:
             return "default"
         for cl_key in ["cluster_1", "cluster_2"]:
@@ -887,7 +1142,15 @@ class ComprehensiveManagementPlane:
         return "cluster_1" if rack_num <= 4 else "cluster_2"
 
     def get_link_type_and_capacity(self, src_name, dst_name):
-        """Xác định loại liên kết và dung lượng băng thông thiết kế (Capacity Mbps)."""
+        """
+        Tác dụng  : Xác định loại liên kết và dung lượng băng thông thiết kế (Capacity Mbps).
+        Mô tả     : Phân loại cặp liên kết thành Core-Agg, Core-Inet, Agg-Access
+                    hoặc Access-Host và trả về dung lượng Mbps cấu hình tương ứng.
+        Gọi bởi   : collect_link_telemetry().
+        Đầu vào   : src_name (str) — Tên node đầu nguồn của liên kết.
+                    dst_name (str) — Tên node đầu đích của liên kết.
+        Đầu ra    : tuple (str, float) — (loại_liên_kết, dung_lượng_băng_thông_mbps).
+        """
         s, d = str(src_name).lower(), str(dst_name).lower()
         if (s.startswith("c") and d.startswith("ag")) or (s.startswith("ag") and d.startswith("c")):
             return "Core-Agg", self.bw_core_agg
@@ -900,18 +1163,32 @@ class ComprehensiveManagementPlane:
         return "Internal-Fabric", self.bw_agg_access
 
     def get_active_switches(self):
-        """Lấy danh sách các Switch đang kết nối tới Ryu Controller."""
+        """
+        Tác dụng  : Lấy danh sách các Switch đang kết nối tới Ryu Controller.
+        Mô tả     : Gửi request GET tới endpoint /stats/switches để lấy danh sách
+                    các DPID switch đang online; trả về rỗng nếu timeout hoặc lỗi.
+        Gọi bởi   : collect_and_save_all().
+        Đầu vào   : Không có.
+        Đầu ra    : list[int] — Danh sách DPID các switch đang hoạt động.
+        """
         try:
             resp = self.session.get(f"{self.rest_url}/stats/switches", timeout=0.8)
             if resp.status_code == 200:
                 return resp.json()
         except Exception:
-            # Ryu Controller tạm thời chưa phản hồi hoặc bận
+            # [CHANGED] Ryu Controller tạm thời chưa phản hồi hoặc bận, trả về danh sách rỗng
             pass
         return []
 
     def update_topology_graph(self):
-        """Cập nhật đồ thị liên kết topo chi tiết cả out_port và in_port giữa các switch."""
+        """
+        Tác dụng  : Cập nhật đồ thị liên kết topo chi tiết giữa các switch.
+        Mô tả     : Truy vấn /v1.0/topology/links từ Ryu REST API, tái tạo đồ thị
+                    DiGraph hai chiều chứa đầy đủ thông tin out_port và in_port.
+        Gọi bởi   : collect_and_save_all().
+        Đầu vào   : Không có.
+        Đầu ra    : None (Cập nhật trực tiếp self.topo_graph).
+        """
         try:
             resp = self.session.get(f"{self.rest_url}/v1.0/topology/links", timeout=0.8)
             if resp.status_code == 200:
@@ -924,10 +1201,18 @@ class ComprehensiveManagementPlane:
                     self.topo_graph.add_edge(src_dpid, dst_dpid, out_port=src_port, in_port=dst_port)
                     self.topo_graph.add_edge(dst_dpid, src_dpid, out_port=dst_port, in_port=src_port)
         except Exception:
-            # Topology links chưa thay đổi hoặc Ryu API tạm thời bận
+            # [CHANGED] Topology links chưa thay đổi hoặc Ryu API tạm thời bận
             pass
 
     def get_group_desc(self, dpid):
+        """
+        Tác dụng  : Lấy mô tả cấu hình các bảng nhóm (Group Desc) của switch.
+        Mô tả     : Truy vấn /stats/groupdesc/{dpid} để đọc danh sách buckets và
+                    actions tương ứng, hỗ trợ cơ chế lưu cache trong từng chu kỳ.
+        Gọi bởi   : determine_active_out_port().
+        Đầu vào   : dpid (int) — Datapath ID của switch cần truy vấn.
+        Đầu ra    : list[dict] — Danh sách từ điển mô tả bảng nhóm OpenFlow.
+        """
         if hasattr(self, '_cycle_group_desc') and dpid in self._cycle_group_desc:
             return self._cycle_group_desc[dpid]
         try:
@@ -938,11 +1223,19 @@ class ComprehensiveManagementPlane:
                     self._cycle_group_desc[dpid] = data
                 return data
         except Exception:
-            # Không có group desc hoặc switch không hỗ trợ group
+            # [CHANGED] Không có group desc hoặc switch không hỗ trợ group table
             pass
         return []
 
     def get_group_stats(self, dpid):
+        """
+        Tác dụng  : Lấy số liệu thống kê gói tin và byte của bảng nhóm (Group Stats).
+        Mô tả     : Truy vấn /stats/group/{dpid} để đọc packet_count và byte_count
+                    của từng bucket trong group, có lưu đệm theo chu kỳ polling.
+        Gọi bởi   : determine_active_out_port().
+        Đầu vào   : dpid (int) — Datapath ID của switch cần kiểm tra.
+        Đầu ra    : list[dict] — Danh sách từ điển thống kê lưu lượng của nhóm.
+        """
         if hasattr(self, '_cycle_group_stats') and dpid in self._cycle_group_stats:
             return self._cycle_group_stats[dpid]
         try:
@@ -953,14 +1246,19 @@ class ComprehensiveManagementPlane:
                     self._cycle_group_stats[dpid] = data
                 return data
         except Exception:
-            # Không có group stats hoặc nhóm chưa truyền traffic
+            # [CHANGED] Không có group stats hoặc nhóm chưa có lưu lượng truyền qua
             pass
         return []
 
     def _fetch_single_switch_telemetry(self, dpid):
         """
-        Truy vấn song song Port Stats và Flow Table của một Switch qua HTTP Keep-Alive Session.
-        Loại bỏ hoàn toàn OFPTableStatsRequest (tránh 254 tables làm nghẽn Eventlet của Ryu).
+        Tác dụng  : Truy vấn đồng thời Port Stats và Flow Stats của một switch.
+        Mô tả     : Gửi request song song qua HTTP Keep-Alive Session tới hai endpoint
+                    /stats/port/{dpid} và /stats/flow/{dpid}; loại bỏ hoàn toàn
+                    OFPTableStatsRequest để tránh nghẽn Eventlet của Ryu.
+        Gọi bởi   : collect_and_save_all() qua ThreadPoolExecutor.
+        Đầu vào   : dpid (int) — Datapath ID của switch cần lấy dữ liệu viễn trắc.
+        Đầu ra    : tuple (int, list[dict], list[dict]) — (dpid, port_stats, flow_stats).
         """
         port_stats = []
         flow_stats = []
@@ -969,7 +1267,7 @@ class ComprehensiveManagementPlane:
             if p_resp.status_code == 200:
                 port_stats = p_resp.json().get(str(dpid), [])
         except Exception:
-            # Bỏ qua khi switch tạm thời không phản hồi port stats
+            # [CHANGED] Bỏ qua khi switch tạm thời không phản hồi port stats
             pass
 
         try:
@@ -977,13 +1275,21 @@ class ComprehensiveManagementPlane:
             if f_resp.status_code == 200:
                 flow_stats = f_resp.json().get(str(dpid), [])
         except Exception:
-            # Bỏ qua khi switch tạm thời không phản hồi flow stats
+            # [CHANGED] Bỏ qua khi switch tạm thời không phản hồi flow stats
             pass
 
         return dpid, port_stats, flow_stats
 
     def determine_active_out_port(self, dpid, group_id):
-        """Giải mã cổng vật lý đang chuyển gói trong bảng nhóm ECMP."""
+        """
+        Tác dụng  : Giải mã cổng vật lý đang chuyển gói trong bảng nhóm ECMP.
+        Mô tả     : Phân tích danh sách buckets của group_id, đối chiếu với
+                    group_stats để tìm bucket có mức tăng byte delta lớn nhất.
+        Gọi bởi   : trace_full_path().
+        Đầu vào   : dpid (int) — Datapath ID của switch chứa bảng nhóm ECMP.
+                    group_id (int) — Mã định danh bảng nhóm OpenFlow (Group ID).
+        Đầu ra    : int | None — Số cổng vật lý đang kích hoạt hoặc None.
+        """
         group_desc_list = self.get_group_desc(dpid)
         group_stats_list = self.get_group_stats(dpid)
 
@@ -1024,8 +1330,15 @@ class ComprehensiveManagementPlane:
 
     def trace_full_path(self, src_ip, dst_ip, switch_flows_map):
         """
-        Dò vết TOÀN BỘ ĐƯỜNG ĐI CHI TIẾT NHẤT (Full End-to-End Hop-by-Hop):
-        h_src -> a_src[in:X->out:Y] -> ag_src[in:X->out:Y] -> [c_core[in:X->out:Y] ->] ag_dst[in:X->out:Y] -> a_dst[in:X->out:Y] -> h_dst
+        Tác dụng  : Dò vết toàn bộ đường đi chi tiết nhất (Full End-to-End Hop-by-Hop).
+        Mô tả     : Theo dõi lộ trình gói tin từng chặng qua chuỗi switch kèm cổng vào/ra
+                    [in:X->out:Y] dựa trên Flow Tables và Group Tables, kèm cơ chế
+                    Dijkstra shortest path fallback.
+        Gọi bởi   : collect_flow_dataset().
+        Đầu vào   : src_ip (str) — Địa chỉ IP nguồn.
+                    dst_ip (str) — Địa chỉ IP đích.
+                    switch_flows_map (dict) — Bản đồ ánh xạ DPID tới danh sách flow rules.
+        Đầu ra    : tuple (int, str) — (hop_count, full_path_string).
         """
         src_name = self.ip_to_host_name(src_ip)
         dst_name = self.ip_to_host_name(dst_ip)
@@ -1080,6 +1393,7 @@ class ComprehensiveManagementPlane:
                         if len(sp) > 1:
                             out_port = self.topo_graph[current_dpid][sp[1]]["out_port"]
                     except Exception:
+                        # [CHANGED] Dừng tìm đường fallback nếu không tìm thấy đường đi giữa 2 switch trong topo
                         break
                 else:
                     break
@@ -1109,6 +1423,7 @@ class ComprehensiveManagementPlane:
                         if edge:
                             next_in_port = edge.get("in_port")
                 except Exception:
+                    # [CHANGED] Dừng dò đường kế tiếp nếu đồ thị topo bị ngắt quãng
                     break
 
             current_dpid = next_dpid
@@ -1124,11 +1439,14 @@ class ComprehensiveManagementPlane:
 
     def extract_biflow_stats(self, switch_flows_map):
         """
-        Ghép cặp Luồng đối xứng (Bidirectional Flow Pairing) từ các Flow Rules 5-tuple
-        được Controller cài đặt trên các Access Switch:
-        - Bóc tách đầy đủ cả chuẩn OpenFlow 1.3 và Ryu REST API cũ (tp_src/tp_dst, nw_proto).
-        - Triển khai Flow State Machine & True FCT: chỉ tính FCT thực tế thay vì tuổi thọ rule.
-        - Single Commit: Chỉ xuất bản ghi luồng đã hoàn thành 1 lần duy nhất, chống nhân bản luồng lặp lại.
+        Tác dụng  : Ghép cặp Luồng đối xứng (Bidirectional Flow Pairing) từ flow rules.
+        Mô tả     : Ghép cặp 2 chiều từ Flow Rules 5-tuple của switch, khóa chiều
+                    Client-Initiator, kẹp đơn điệu counter từ early probe, áp dụng
+                    Flow State Machine loại trừ trạng thái Zombie Idle-Wait và tính
+                    True FCT chính xác.
+        Gọi bởi   : collect_flow_dataset().
+        Đầu vào   : switch_flows_map (dict) — Bản đồ ánh xạ DPID tới danh sách flow rules.
+        Đầu ra    : list[dict] — Danh sách bản ghi luồng đã ghép cặp đang hoạt động.
         """
         raw_flows = {}
 
@@ -1311,8 +1629,17 @@ class ComprehensiveManagementPlane:
     # ==========================================================================
     def collect_device_telemetry(self, active_dpids, now_str, dt, raw_port_stats_map=None, switch_flows_map=None):
         """
-        Thu thập toàn diện tài nguyên Host Containers và Switch OVS:
-        CPU %, RAM used (MB), RAM limit (MB), RAM %, Network Rx/Tx bytes, Network I/O (Mbps), Drop count.
+        Tác dụng  : Thu thập toàn diện tài nguyên Host Containers và Switch OVS.
+        Mô tả     : Thu thập CPU %, RAM used/limit, Net I/O từ worker thread Docker;
+                    áp dụng mô hình phân bổ tài nguyên động Dynamic Attribution Model
+                    cho OVS switches và đếm active rules TCAM.
+        Gọi bởi   : collect_and_save_all().
+        Đầu vào   : active_dpids (list[int]) — Danh sách DPID các switch đang hoạt động.
+                    now_str (str) — Chuỗi nhãn thời gian hiện tại.
+                    dt (float) — Khoảng thời gian delta giữa hai chu kỳ thu thập (giây).
+                    raw_port_stats_map (dict | None) — Dữ liệu port stats nạp sẵn.
+                    switch_flows_map (dict | None) — Dữ liệu flow tables nạp sẵn.
+        Đầu ra    : tuple (list[dict], list[dict], dict) — (device_records, health_records, port_stats_by_dpid).
         """
         device_records = []
         health_records = []
@@ -1378,7 +1705,7 @@ class ComprehensiveManagementPlane:
                 }
                 health_records.append(hlth_rec)
         except Exception:
-            # Bỏ qua khi collector thread chưa có dữ liệu ban đầu
+            # [CHANGED] Bỏ qua khi collector thread chưa có dữ liệu ban đầu
             pass
 
         # 2. Thu thập Telemetry Switch OVS từ Ryu REST API theo Dynamic Resource Attribution Model
@@ -1390,6 +1717,7 @@ class ComprehensiveManagementPlane:
                     ovs_cpu += proc.cpu_percent(interval=None)
                     ovs_ram_mb += proc.info['memory_info'].rss / (1024 * 1024)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
+                # [CHANGED] Tiến trình ovs-vswitchd đã kết thúc hoặc không có quyền truy cập
                 pass
 
         # PHA 1: Trích xuất số liệu mạng & bảng luồng từ dữ liệu thu thập song song
@@ -1415,7 +1743,7 @@ class ComprehensiveManagementPlane:
                     if p_resp.status_code == 200:
                         p_list = p_resp.json().get(str(dpid), [])
                 except Exception:
-                    # Bỏ qua khi truy vấn port đơn lẻ gặp lỗi
+                    # [CHANGED] Bỏ qua khi truy vấn port đơn lẻ gặp lỗi hoặc timeout
                     p_list = []
 
             for ps in p_list:
@@ -1427,6 +1755,7 @@ class ComprehensiveManagementPlane:
                     if port_no >= 0xFFFFFF00:
                         continue
                 except (ValueError, TypeError):
+                    # [CHANGED] Bỏ qua cổng không hợp lệ hoặc cổng ảo đặc biệt
                     continue
 
                 p_tx_b = int(ps.get("tx_bytes", 0))
@@ -1474,6 +1803,7 @@ class ComprehensiveManagementPlane:
                         pps = round(delta_k_pkts / dt, 2)
                         self.last_port_stats[(dpid, "KERNEL_PKTS")] = (time.time(), k_pkts)
                 except Exception:
+                    # [CHANGED] Bỏ qua khi bộ đo vi mô eBPF chưa sẵn sàng cho dpid này
                     pass
             self.last_port_stats[(dpid, "TOTAL")] = (time.time(), tx_bytes, rx_bytes, tx_pkts, rx_pkts, tx_dropped, errors)
 
@@ -1609,8 +1939,15 @@ class ComprehensiveManagementPlane:
     # ==========================================================================
     def collect_link_telemetry(self, active_dpids, port_stats_by_dpid, now_str, dt):
         """
-        Thu thập telemetry chi tiết cho từng đường link (Inter-switch & Access-Host):
-        Throughput (Mbps), Capacity (Mbps), Utilization %, Drop delta, Error delta.
+        Tác dụng  : Thu thập dữ liệu viễn trắc chi tiết cho từng đường link mạng.
+        Mô tả     : Tính Throughput (Mbps), Capacity (Mbps), Utilization %, Drop delta,
+                    Error delta cho toàn bộ liên kết Inter-switch và Access-Host.
+        Gọi bởi   : collect_and_save_all().
+        Đầu vào   : active_dpids (list[int]) — Danh sách DPID các switch đang hoạt động.
+                    port_stats_by_dpid (dict) — Bản đồ thống kê lưu lượng cổng theo switch.
+                    now_str (str) — Chuỗi nhãn thời gian thu thập.
+                    dt (float) — Khoảng thời gian delta giữa hai chu kỳ (giây).
+        Đầu ra    : list[dict] — Danh sách bản ghi viễn trắc liên kết.
         """
         link_records = []
 
@@ -1702,9 +2039,15 @@ class ComprehensiveManagementPlane:
     # ==========================================================================
     def collect_flow_dataset(self, active_dpids, switch_flows_map, now_str):
         """
-        Thu thập bộ 10 Features và thông tin lần vết Hop-by-Hop phục vụ huấn luyện Machine Learning (Kiến trúc Hybrid):
-        1. Nhận các luồng hoàn chỉnh tức thì từ Kênh Event Push (OFPFlowRemoved qua IPC Stream).
-        2. Ghép cùng các luồng dài hạn đang hoạt động (Active Elephant Flows) từ OVS polling.
+        Tác dụng  : Thu thập bộ 10 đặc trưng luồng chuẩn phục vụ AI và lần vết đường đi.
+        Mô tả     : Kết hợp luồng hoàn thành từ Kênh Event Push và luồng từ OVS Polling,
+                    khử trùng lặp, tính toán 10 features, xác định Locality và lần vết
+                    Hop-by-Hop đường đi chi tiết.
+        Gọi bởi   : collect_and_save_all().
+        Đầu vào   : active_dpids (list[int]) — Danh sách DPID các switch hoạt động.
+                    switch_flows_map (dict) — Dữ liệu flow tables của các switch.
+                    now_str (str) — Chuỗi nhãn thời gian thu thập.
+        Đầu ra    : list[dict] — Danh sách bản ghi luồng hoàn chỉnh đã tính features.
         """
         # 1. Luồng hoàn thành tức thì từ Event-Driven Push (True FCT chuẩn nanosecond)
         pushed_flows = self.biflow_stitcher.drain_committed() if hasattr(self, 'biflow_stitcher') else []
@@ -1841,8 +2184,16 @@ class ComprehensiveManagementPlane:
     # ==========================================================================
     def compute_and_save_kpis(self, flow_records, link_records, health_records, now_str):
         """
-        Tính toán các chỉ số đánh giá toàn mạng:
-        Throughput, Bisection Bandwidth, Packet Loss Rate %, Jain's Fairness Index, Mice FCT.
+        Tác dụng  : Tính toán các chỉ số KPI đánh giá hiệu năng mạng toàn diện.
+        Mô tả     : Tính tổng thông lượng mạng, mức chiếm dụng đường cắt ngang Core-Agg,
+                    tỷ lệ mất gói toàn mạng, chỉ số công bằng Jain's Fairness Index,
+                    độ lệch chuẩn tải và thời gian hoàn thành luồng chuột (Mice FCT).
+        Gọi bởi   : collect_and_save_all().
+        Đầu vào   : flow_records (list[dict]) — Danh sách bản ghi luồng trong chu kỳ.
+                    link_records (list[dict]) — Danh sách bản ghi liên kết trong chu kỳ.
+                    health_records (list[dict]) — Danh sách bản ghi sức khỏe hệ thống.
+                    now_str (str) — Chuỗi nhãn thời gian chu kỳ.
+        Đầu ra    : dict — Từ điển chứa các chỉ số KPI đánh giá mạng.
         """
         active_flows_count = len(flow_records)
         if self.s_threshold_bytes is None or self.s_threshold_bytes <= 0:
@@ -1912,7 +2263,18 @@ class ComprehensiveManagementPlane:
         return kpi_rec
 
     def _print_dashboard(self, now_str, flow_records, device_records, link_records, kpi_record):
-        """In dashboard trạng thái định kỳ ra màn hình Terminal 3 một cách trực quan."""
+        """
+        Tác dụng  : In bảng điều khiển (dashboard) trạng thái định kỳ ra màn hình Terminal.
+        Mô tả     : Hiển thị tóm tắt trực quan số lượng luồng (Voi/Chuột), tổng throughput,
+                    mức độ chiếm dụng Core-Agg, chỉ số Jain's Fairness và số gói rớt.
+        Gọi bởi   : collect_and_save_all().
+        Đầu vào   : now_str (str) — Chuỗi thời gian hiện tại.
+                    flow_records (list[dict]) — Tập bản ghi luồng.
+                    device_records (list[dict]) — Tập bản ghi thiết bị.
+                    link_records (list[dict]) — Tập bản ghi liên kết.
+                    kpi_record (dict) — Bản ghi KPI tổng hợp.
+        Đầu ra    : None.
+        """
         time_str = now_str.split(" ")[1] if " " in now_str else now_str
         n_flows = len(flow_records)
         n_eleph = kpi_record.get("active_elephant_flows", 0) if kpi_record else 0
@@ -1934,6 +2296,15 @@ class ComprehensiveManagementPlane:
     # 6. VÒNG LẶP CHÍNH THU THẬP VÀ GHI DỮ LIỆU ĐỒNG THỜI
     # ==========================================================================
     def collect_and_save_all(self):
+        """
+        Tác dụng  : Điều phối chu kỳ thu thập viễn trắc và lưu trữ dữ liệu đồng thời.
+        Mô tả     : Kích hoạt truy vấn song song port/flow stats, thu thập telemetry
+                    thiết bị, cập nhật topo, đo đạc liên kết, trích xuất dataset luồng,
+                    tính KPI, ghi vào các file CSV và in dashboard thời gian thực.
+        Gọi bởi   : main() trong vòng lặp chính.
+        Đầu vào   : Không có.
+        Đầu ra    : None.
+        """
         cur_time = time.time()
         dt = max(cur_time - self.last_time, 0.001)
         self.last_time = cur_time
@@ -1995,6 +2366,15 @@ class ComprehensiveManagementPlane:
 
 
 def main():
+    """
+    Tác dụng  : Điểm khởi nhập (Entry Point) của tiến trình Management Plane.
+    Mô tả     : Khởi tạo ComprehensiveManagementPlane, in biểu ngữ cấu hình,
+                thực thi vòng lặp vô tận theo chu kỳ POLL_INTERVAL_SEC và xử lý
+                giải phóng tài nguyên an toàn khi dừng tiến trình.
+    Gọi bởi   : Khối thực thi `if __name__ == "__main__":`.
+    Đầu vào   : Không có.
+    Đầu ra    : None.
+    """
     collector = ComprehensiveManagementPlane(RYU_REST_URL)
     print("\n" + "=" * 80)
     print("[*] TẦNG QUẢN TRỊ & TELEMETRY TOÀN DIỆN (COMPREHENSIVE MANAGEMENT PLANE - v3)")
@@ -2018,6 +2398,7 @@ def main():
             sleep_time = max(0.05, POLL_INTERVAL_SEC - elapsed)
             time.sleep(sleep_time)
     except KeyboardInterrupt:
+        # [CHANGED] Giải phóng tài nguyên session, threads và eBPF an toàn khi người dùng dừng bằng Ctrl+C
         if hasattr(collector, 'session'):
             collector.session.close()
         if collector.ebpf_manager:

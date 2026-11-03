@@ -10,8 +10,10 @@ Mô tả   : Hòa trộn toán học 9 file phân phối thực nghiệm từ Fa
               w_cache = 0.184 (18.4%)
           - Xuất ra 3 file CSV hồ sơ tại: controller/cdf_profiles/
           - Vẽ đồ thị trực quan hóa quá trình hòa trộn.
+Chạy    : python controller/supply/blend_cdfs.py
 """
 
+# 1. Standard library
 import os
 import sys
 import tempfile
@@ -25,12 +27,17 @@ mpl_temp = os.path.join(tempfile.gettempdir(), "mpl_cache")
 os.makedirs(mpl_temp, exist_ok=True)
 os.environ["MPLCONFIGDIR"] = mpl_temp
 
-import numpy as np
-import pandas as pd
+# 2. Third-party
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 
+# ==============================================================================
+# CẤU HÌNH
+# ==============================================================================
+# [CHANGED] Khai báo tập trung trọng số phân phối và đường dẫn thư mục xuất hồ sơ
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 RAW_BASE = os.path.join(SCRIPT_DIR, "raw_digitized")
 if not os.path.exists(RAW_BASE):
@@ -51,8 +58,18 @@ NUM_POINTS = 1000
 
 def blend_single_metric(hadoop_csv, frontend_csv, cache_csv, out_csv, is_log_val=True, output_scale=1.0):
     """
-    Hòa trộn 3 phân phối thành 1 phân phối thống nhất trên lưới phân vị u in [0.001, 0.999].
-    Áp dụng output_scale để chuyển đổi sang đơn vị chuẩn hệ thống (Bytes cho size, Giây cho time).
+    Tác dụng  : Hòa trộn 3 phân phối dịch vụ thành 1 phân phối thống nhất.
+    Mô tả     : Chiếu 3 phân phối lên lưới phân vị đều u in [0.001, 0.999] qua hàm nghịch đảo,
+                áp dụng tổ hợp lồi log-scale có trọng số Table 3 và chuyển đổi hệ đơn vị.
+    Gọi bởi   : blend_all() cho từng đặc trưng (flow_size, inter_arrival, flow_duration).
+    Đầu vào   : hadoop_csv (str) — Đường dẫn CSV dữ liệu Hadoop cluster.
+                frontend_csv (str) — Đường dẫn CSV dữ liệu Web Frontend cluster.
+                cache_csv (str) — Đường dẫn CSV dữ liệu Cache Follower cluster.
+                out_csv (str) — Đường dẫn tệp CSV hồ sơ thống nhất xuất ra.
+                is_log_val (bool) — Nội suy trên thang Log10 (mặc định: True).
+                output_scale (float) — Hệ số tỷ lệ đơn vị đầu ra (vd: 1024 cho KB->Bytes).
+    Đầu ra    : tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame] —
+                (df_h, df_f, df_c, df_unified).
     """
     df_h = pd.read_csv(hadoop_csv)
     df_f = pd.read_csv(frontend_csv)
@@ -64,6 +81,14 @@ def blend_single_metric(hadoop_csv, frontend_csv, cache_csv, out_csv, is_log_val
     # Hàm nghịch đảo F^{-1}(u) cho từng dịch vụ:
     # Với is_log_val=True, nội suy trên không gian log10 để bảo toàn bản chất heavy-tail
     def get_inverse(df):
+        """
+        Tác dụng  : Tính hàm phân vị nghịch đảo F^{-1}(u) từ dữ liệu ECDF thực nghiệm.
+        Mô tả     : Khử trùng lặp cdf, nội suy trên không gian log10 hoặc tuyến tính
+                    tại các điểm lưới phân vị chuẩn u_grid.
+        Gọi bởi   : blend_single_metric() cho từng dataframe dịch vụ (Hadoop, Web, Cache).
+        Đầu vào   : df (pandas.DataFrame) — Bảng dữ liệu chứa cột 'value' và 'cdf'.
+        Đầu ra    : numpy.ndarray — Mảng giá trị ứng với lưới phân vị u_grid.
+        """
         vals = df["value"].values
         cdfs = df["cdf"].values
         # Đảm bảo tăng ngặt cdfs
@@ -109,6 +134,14 @@ def blend_single_metric(hadoop_csv, frontend_csv, cache_csv, out_csv, is_log_val
 
 
 def blend_all():
+    """
+    Tác dụng  : Thực hiện toàn bộ quy trình hòa trộn cho cả 3 chỉ số then chốt.
+    Mô tả     : Lần lượt xử lý Flow Size, Inter-Arrival Time, Flow Duration,
+                lưu kết quả vào cdf_profiles/ và kích hoạt vẽ đồ thị đối soát.
+    Gọi bởi   : main() khi thực thi script từ giao diện dòng lệnh.
+    Đầu vào   : None.
+    Đầu ra    : None.
+    """
     print("=" * 80)
     print("[*] HÒA TRỘN PHÂN PHỐI ECDF THỐNG NHẤT (UNIFIED DATACENTER WORKLOAD)")
     print(f"    - Trọng số chuẩn hóa: Hadoop={W_HADOOP*100:.1f}%, Frontend={W_FRONTEND*100:.1f}%, Cache={W_CACHE*100:.1f}%")
@@ -163,6 +196,16 @@ def blend_all():
 
 
 def plot_blended_cdfs(fs_tuple, ia_tuple, fd_tuple):
+    """
+    Tác dụng  : Xuất biểu đồ so sánh chồng hình (Overlay Plot) của các phân phối thành phần và hòa trộn.
+    Mô tả     : Vẽ đồ thị 3 panels (Flow Size KB, SYN Interarrival usec, Duration ms)
+                với các đường thành phần và đường UNIFIED ECDF đen đậm chuẩn bài báo.
+    Gọi bởi   : blend_all() sau khi hoàn thành tạo 3 tệp CSV thống nhất.
+    Đầu vào   : fs_tuple — Bộ tuple 4 dataframes của đặc trưng Flow Size.
+                ia_tuple — Bộ tuple 4 dataframes của đặc trưng Inter-Arrival Time.
+                fd_tuple — Bộ tuple 4 dataframes của đặc trưng Flow Duration.
+    Đầu ra    : None. Tệp ảnh blended_unified_cdfs.png được lưu vào RESULTS_DIR.
+    """
     plt.figure(figsize=(16, 5))
 
     # 1. Flow Size (Kilobytes)
@@ -220,9 +263,16 @@ def plot_blended_cdfs(fs_tuple, ia_tuple, fd_tuple):
     print(f"\n[+] Đã lưu biểu đồ đối soát hòa trộn chuẩn đơn vị bài báo: {chart_path}")
 
 
-if __name__ == "__main__":
+def main():
+    """
+    Tác dụng  : Khởi chạy quy trình hòa trộn phân phối lưu lượng Datacenter.
+    Mô tả     : Điều phối gọi blend_all() khi thực thi file từ dòng lệnh.
+    Gọi bởi   : Khối __main__.
+    Đầu vào   : None.
+    Đầu ra    : None.
+    """
     blend_all()
 
 
 if __name__ == "__main__":
-    blend_all()
+    main()

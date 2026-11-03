@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
 """
 Tên file: standardize_dataset_v2.py
-Mục đích: Chuẩn hóa toàn diện Dataset Viễn trắc SDN DCN theo 5 Giải pháp Kiến trúc chuẩn quốc tế:
+Mô tả   : Chuẩn hóa toàn diện Dataset Viễn trắc SDN DCN theo 5 Giải pháp Kiến trúc chuẩn quốc tế:
           1. Khóa Cố định Chiều Khởi tạo (Client-Initiator Direction Lock).
           2. Cấp phát Định danh Phiên Duy nhất (flow_instance_id) xuyên suốt vòng đời.
-          3. Kẹp Đơn điệu Bộ đếm (Monotonic Counter Clamping) - triệt tiêu 100% hiện tượng sụt giảm counter.
-          4. Gán nhãn Hồi cứu Chuẩn Học máy (Retrospective Ground-Truth Labeling) - loại bỏ Horizon Leakage.
+          3. Kẹp Đơn điệu Bộ đếm (Monotonic Counter Clamping) - triệt tiêu sụt giảm counter.
+          4. Gán nhãn Hồi cứu Chuẩn Học máy (Retrospective Ground-Truth Labeling).
           5. Minh bạch hóa Nhãn Nguồn Bắt sớm (early_probe_sub10ms vs early_probe_extended).
-          6. Đồng bộ hóa Tuyệt đối Timestamp và Epoch ms, sắp xếp đơn điệu (0 inversions).
-          7. Tự động xuất Dataset Chuyên biệt 1-1 cho Huấn luyện AI: early_flow_classification_dataset.csv.
+          6. Đồng bộ hóa Tuyệt đối Timestamp và Epoch ms, sắp xếp đơn điệu.
+          7. Tự động xuất Dataset Chuyên biệt 1-1: early_flow_classification_dataset.csv.
           8. Tự động xuất Provenance & Reproducibility Manifest: run_manifest.json.
+Chạy    : python controller/standardize_dataset_v2.py [target_dir]
 """
 
-import os
-import sys
-import json
-import subprocess
-import pandas as pd
-import numpy as np
+# 1. Standard library
 from datetime import datetime
+import json
+import os
+import subprocess
+import sys
+
+# 2. Third-party
+import numpy as np
+import pandas as pd
 
 # Đảm bảo UTF-8
 if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
@@ -26,6 +30,10 @@ if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
 if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8')
 
+# ==============================================================================
+# CẤU HÌNH
+# ==============================================================================
+# [CHANGED] Khai báo tập trung cấu hình đường dẫn, ngưỡng SSoT và header CSV chuẩn hóa
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 RESULTS_DIR = os.path.join(BASE_DIR, "..", "results")
 
@@ -53,13 +61,36 @@ EARLY_AI_CSV_HEADERS = [
 
 
 def make_canonical_key(s_ip, s_pt, d_ip, d_pt, proto):
+    """
+    Tác dụng  : Tạo khóa canonical vô hướng đại diện cho phiên kết nối 2 chiều.
+    Mô tả     : Sắp xếp hai đầu mút (IP, Port) theo thứ tự từ điển min-max kết hợp
+                với mã giao thức L4 (protocol) để gom nhóm dữ liệu song chiều.
+    Gọi bởi   : standardize_directory() khi quét gom nhóm các bản ghi thành phiên luồng.
+    Đầu vào   : s_ip (str) — IP nguồn.
+                s_pt (int/str) — Cổng nguồn.
+                d_ip (str) — IP đích.
+                d_pt (int/str) — Cổng đích.
+                proto (int/str) — Mã giao thức tầng truyền vận (vd: 6 cho TCP).
+    Đầu ra    : tuple — ((min_ip, min_pt), (max_ip, max_pt), proto_int).
+    """
     end_a = (s_ip, int(s_pt))
     end_b = (d_ip, int(d_pt))
     return (min(end_a, end_b), max(end_a, end_b), int(proto))
 
 
 def generate_provenance_manifest(target_dir, total_records, total_sessions, total_elephants, total_mice):
-    """Sinh run_manifest.json ghi nhận đầy đủ tham số học thuật và metadata tái lập."""
+    """
+    Tác dụng  : Sinh tệp run_manifest.json ghi nhận tham số và metadata thực nghiệm.
+    Mô tả     : Ghi lại thông tin git commit, trạng thái working directory, thống kê
+                tổng số bản ghi, phiên luồng, tỷ lệ Elephant/Mice và chính sách gán nhãn.
+    Gọi bởi   : standardize_directory() sau khi hoàn thành chuẩn hóa dữ liệu.
+    Đầu vào   : target_dir (str) — Thư mục chứa dataset cần xuất manifest.
+                total_records (int) — Tổng số bản ghi viễn trắc đã chuẩn hóa.
+                total_sessions (int) — Tổng số phiên luồng độc lập nhận diện được.
+                total_elephants (int) — Số lượng luồng Voi (>= 64 KB).
+                total_mice (int) — Số lượng luồng Chuột (< 64 KB).
+    Đầu ra    : None. Tệp run_manifest.json được ghi vào target_dir.
+    """
     git_commit = "unknown"
     git_dirty = False
     try:
@@ -67,6 +98,7 @@ def generate_provenance_manifest(target_dir, total_records, total_sessions, tota
         dirty_out = subprocess.check_output(["git", "status", "--porcelain"], stderr=subprocess.DEVNULL).decode().strip()
         git_dirty = len(dirty_out) > 0
     except Exception:
+        # [CHANGED] Giữ nguyên git_commit='unknown' nếu không chạy trong git repository
         pass
 
     manifest = {
@@ -108,6 +140,15 @@ def generate_provenance_manifest(target_dir, total_records, total_sessions, tota
 
 
 def standardize_directory(target_dir):
+    """
+    Tác dụng  : Thực hiện toàn bộ quy trình chuẩn hóa dataset viễn trắc trong thư mục.
+    Mô tả     : Đọc traffic_flow_dataset_with_paths.csv, khóa chiều Client-Initiator,
+                kẹp đơn điệu monotonic counters, gán nhãn retrospective, phân loại
+                early probe và xuất completed_flows, early_flow_classification, manifest.
+    Gọi bởi   : main() khi thực thi script từ dòng lệnh hoặc pipeline tự động.
+    Đầu vào   : target_dir (str) — Đường dẫn thư mục chứa dataset viễn trắc.
+    Đầu ra    : None. Ghi đè dataset chuẩn hóa và xuất các tệp phái sinh liên quan.
+    """
     flow_csv = os.path.join(target_dir, "traffic_flow_dataset_with_paths.csv")
     if not os.path.exists(flow_csv):
         print(f"[!] Không tìm thấy file: {flow_csv}")
@@ -178,6 +219,7 @@ def standardize_directory(target_dir):
                 try:
                     birth_epoch = int(pd.to_datetime(early_row["timestamp"]).timestamp() * 1000)
                 except Exception:
+                    # [CHANGED] Sử dụng mốc epoch fallback cố định nếu chuỗi timestamp lỗi định dạng
                     birth_epoch = 1792470000000
         elif removal_row is not None:
             init_src_ip = removal_row["src_ip"]
@@ -240,6 +282,14 @@ def standardize_directory(target_dir):
 
         # Sắp xếp nội bộ group: Early trước -> Polling theo timestamp -> Removal cuối
         def _sort_group_key(item):
+            """
+            Tác dụng  : Khóa sắp xếp bản ghi nội bộ trong từng phiên luồng.
+            Mô tả     : Ưu tiên Early probe (0) -> Polling checkpoints (1) -> Removal (2),
+                        kết hợp timestamp_epoch_ms tăng dần.
+            Gọi bởi   : sorted() khi sắp xếp group_items trong standardize_directory().
+            Đầu vào   : item (tuple) — Tuple dạng (idx, row_series/dict).
+            Đầu ra    : tuple — (stage_priority, timestamp_epoch_ms).
+            """
             src = str(item[1].get("record_source", ""))
             if "early" in src:
                 return (0, item[1].get("timestamp_epoch_ms", 0))
@@ -389,7 +439,15 @@ def standardize_directory(target_dir):
     generate_provenance_manifest(target_dir, len(df_std), len(sessions), total_elephants, total_mice)
 
 
-if __name__ == "__main__":
+def main():
+    """
+    Tác dụng  : Điểm khởi nhập điều khiển thực thi script từ giao diện dòng lệnh.
+    Mô tả     : Tiếp nhận tham số đường dẫn target_dir từ sys.argv hoặc tự động
+                tìm thư mục kết quả thực nghiệm mới nhất trong results/ để chuẩn hóa.
+    Gọi bởi   : Khối __main__ khi chạy trực tiếp file script.
+    Đầu vào   : None (đọc trực tiếp sys.argv).
+    Đầu ra    : None.
+    """
     if len(sys.argv) > 1:
         target = sys.argv[1]
     else:
@@ -402,3 +460,7 @@ if __name__ == "__main__":
             target = RESULTS_DIR
 
     standardize_directory(target)
+
+
+if __name__ == "__main__":
+    main()

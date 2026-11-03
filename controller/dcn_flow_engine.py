@@ -1,45 +1,98 @@
 #!/usr/bin/env python3
 """
 Tên file: dcn_flow_engine.py
-Mô tả   : Công cụ sinh và tiếp nhận luồng TCP chính xác cấp độ byte cho DCN Containernet:
-          - Chế độ --server: Multi-threaded TCP Sink Server nhận luồng không giới hạn kết nối đồng thời.
-          - Chế độ --client: Tạo kết nối TCP duy nhất, gửi chính xác N bytes dữ liệu (zero control overhead).
-          - Khắc phục hoàn toàn lỗi phân mảnh khối (block quantization 128KB) và lỗi 327B của iperf3.
+Mô tả   : Công cụ sinh và tiếp nhận luồng TCP chính xác cấp độ byte:
+          - Chế độ --server: TCP + UDP Sink Server đa luồng nhận luồng.
+          - Chế độ --client: Tạo kết nối TCP/UDP, gửi chính xác N bytes.
+          - Khắc phục lỗi phân mảnh 128KB và 327B của iperf3 chuẩn.
+Chạy    : python controller/dcn_flow_engine.py --server -p 5201,5202
+          python controller/dcn_flow_engine.py --client -d 10.0.0.2 -p 5201 -b 65536
 """
 
-import sys
+# ==============================================================================
+# 1. Standard library
+# ==============================================================================
+import argparse
 import os
 import socket
-import time
-import argparse
+import sys
 import threading
+import time
 
+# Đảm bảo UTF-8 cho luồng xuất chuẩn
 if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8')
 
-CHUNK_SIZE = 16384  # 16 KB chunks
+# ==============================================================================
+# 2. Third-party
+# ==============================================================================
+# (Không sử dụng thư viện bên ngoài)
+
+# ==============================================================================
+# 3. Project-local
+# ==============================================================================
+# (Không sử dụng module nội bộ)
+
+# ==============================================================================
+# CẤU HÌNH
+# ==============================================================================
+# [CHANGED] Chuẩn hóa khối cấu hình và hằng số tập trung ở đầu file
+CHUNK_SIZE = 16384  # 16 KB chunks truyền nhận TCP
+UDP_CHUNK_SIZE = 1400  # Kích thước payload UDP tương thích MTU chuẩn
+DEFAULT_PORTS = "5201,5202,5203,5204"
+DEFAULT_FLOW_BYTES = 1024
+TCP_CONNECT_TIMEOUT_SEC = 5.0
+TCP_TRANSFER_TIMEOUT_SEC = 15.0
+TCP_ACK_TIMEOUT_SEC = 2.0
+UDP_SOCKET_TIMEOUT_SEC = 5.0
+UDP_INTER_BURST_DELAY_SEC = 0.002  # 2ms nghỉ sau gói đầu cho Ryu FlowMod
+TCP_LISTEN_BACKLOG = 256
+UDP_BUFFER_SIZE = 65535
 
 
 def run_server(ports_str):
+    """
+    Tác dụng  : Khởi chạy Flow Sink Server đa luồng (TCP và UDP).
+    Mô tả     : Phân tích danh sách cổng, tạo luồng phục vụ riêng biệt cho
+                từng cổng TCP và UDP để hứng trọn luồng dữ liệu.
+    Gọi bởi   : main() khi cờ --server được kích hoạt.
+    Đầu vào   : ports_str (str) — Chuỗi các cổng phân tách bởi dấu phẩy.
+    Đầu ra    : None.
+    """
     ports = [int(p.strip()) for p in ports_str.split(",") if p.strip()]
-    
+
     def serve_port(p):
+        """
+        Tác dụng  : Mở socket TCP lắng nghe và chấp nhận kết nối trên cổng p.
+        Mô tả     : Thiết lập SO_REUSEADDR và TCP_NODELAY, sinh worker thread.
+        Gọi bởi   : run_server().
+        Đầu vào   : p (int) — Cổng TCP cần lắng nghe.
+        Đầu ra    : None.
+        """
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         srv.bind(("0.0.0.0", p))
-        srv.listen(256)
-        
+        srv.listen(TCP_LISTEN_BACKLOG)
+
         while True:
             try:
                 conn, _ = srv.accept()
                 threading.Thread(target=handle_incoming, args=(conn,), daemon=True).start()
             except Exception:
+                # [CHANGED] Thoát vòng lặp chấp nhận kết nối khi socket server bị đóng
                 break
-                
+
     def handle_incoming(conn):
+        """
+        Tác dụng  : Tiếp nhận toàn bộ byte truyền qua socket TCP và gửi ACK.
+        Mô tả     : Đọc từng khối CHUNK_SIZE đến khi hết stream và gửi 1 byte ACK.
+        Gọi bởi   : serve_port() cho mỗi kết nối client mới.
+        Đầu vào   : conn (socket.socket) — Socket kết nối từ client.
+        Đầu ra    : None.
+        """
         try:
             total_rcv = 0
             while True:
@@ -51,26 +104,38 @@ def run_server(ports_str):
             try:
                 conn.sendall(b"K")
             except Exception:
+                # [CHANGED] Bỏ qua lỗi gửi byte ACK nếu client đã đóng socket trước
                 pass
         except Exception:
+            # [CHANGED] Bỏ qua lỗi stream dữ liệu socket bị gián đoạn giữa chừng
             pass
         finally:
             try:
                 conn.close()
             except Exception:
+                # [CHANGED] Bỏ qua lỗi giải phóng socket nếu socket đã đóng trước đó
                 pass
 
     def serve_udp_port(p):
+        """
+        Tác dụng  : Mở socket UDP nhận datagram trên cổng p.
+        Mô tả     : Lắng nghe liên tục trên cổng p và xả buffer dữ liệu nhận.
+        Gọi bởi   : run_server().
+        Đầu vào   : p (int) — Cổng UDP cần lắng nghe.
+        Đầu ra    : None.
+        """
         try:
             udp_srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             udp_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             udp_srv.bind(("0.0.0.0", p))
             while True:
                 try:
-                    data, _ = udp_srv.recvfrom(65535)
+                    data, _ = udp_srv.recvfrom(UDP_BUFFER_SIZE)
                 except Exception:
+                    # [CHANGED] Thoát vòng lặp nhận UDP khi socket bị đóng
                     break
         except Exception:
+            # [CHANGED] Bỏ qua lỗi bind UDP port để không làm hỏng các cổng khác
             pass
 
     threads = []
@@ -82,73 +147,100 @@ def run_server(ports_str):
         t_udp = threading.Thread(target=serve_udp_port, args=(p,), daemon=True)
         t_udp.start()
         threads.append(t_udp)
-        
+
     print(f"[+] DCN Flow Server (TCP + UDP) đã khởi động trên các cổng {ports}")
     for t in threads:
         t.join()
 
 
 def run_client_tcp(dst_ip, dst_port, total_bytes, bind_ip=None):
+    """
+    Tác dụng  : Kết nối TCP và gửi chính xác số byte yêu cầu tới server.
+    Mô tả     : Bật TCP_NODELAY, bind IP nguồn tùy chọn, gửi theo chunk
+                và đợi nhận byte ACK trước khi đóng socket hoàn tất.
+    Gọi bởi   : run_client().
+    Đầu vào   : dst_ip (str) — Địa chỉ IP đích.
+                dst_port (int) — Cổng TCP đích.
+                total_bytes (int) — Tổng số byte cần gửi.
+                bind_ip (str/None) — IP nguồn cần bind (nếu có).
+    Đầu ra    : None.
+    """
     total_bytes = int(total_bytes)
     if total_bytes <= 0:
         return
-        
+
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    
+
     if bind_ip:
         try:
             s.bind((bind_ip, 0))
         except Exception:
+            # [CHANGED] Bỏ qua lỗi bind IP nguồn để OS dùng routing table mặc định
             pass
-            
+
     try:
-        s.settimeout(5.0)
+        s.settimeout(TCP_CONNECT_TIMEOUT_SEC)
         s.connect((dst_ip, int(dst_port)))
-        s.settimeout(15.0)
-        
+        s.settimeout(TCP_TRANSFER_TIMEOUT_SEC)
+
         dummy_chunk = b"X" * min(CHUNK_SIZE, total_bytes)
         rem = total_bytes
-        
+
         while rem > 0:
             send_size = min(len(dummy_chunk), rem)
             s.sendall(dummy_chunk[:send_size])
             rem -= send_size
-            
+
         # Thông báo đóng chiều gửi để server gửi ACK
         s.shutdown(socket.SHUT_WR)
-        
+
         # Đợi ACK xác nhận
         try:
-            s.settimeout(2.0)
+            s.settimeout(TCP_ACK_TIMEOUT_SEC)
             s.recv(1)
         except Exception:
+            # [CHANGED] Bỏ qua lỗi timeout chờ ACK nếu server không gửi phản hồi
             pass
     except Exception:
+        # [CHANGED] Bỏ qua lỗi kết nối socket hoặc gián đoạn truyền TCP phía client
         pass
     finally:
         try:
             s.close()
         except Exception:
+            # [CHANGED] Bỏ qua lỗi đóng socket client TCP nếu socket đã được đóng
             pass
 
 
 def run_client_udp(dst_ip, dst_port, total_bytes, bind_ip=None):
+    """
+    Tác dụng  : Gửi dữ liệu UDP với chính xác số byte yêu cầu tới server.
+    Mô tả     : Chia nhỏ dữ liệu thành datagram <= 1400 bytes, chèn nhịp
+                nghỉ vi mô sau gói đầu để OVS và Ryu kịp nạp FlowMod.
+    Gọi bởi   : run_client().
+    Đầu vào   : dst_ip (str) — Địa chỉ IP đích.
+                dst_port (int) — Cổng UDP đích.
+                total_bytes (int) — Tổng số byte cần gửi.
+                bind_ip (str/None) — IP nguồn cần bind (nếu có).
+    Đầu ra    : None.
+    """
     total_bytes = int(total_bytes)
     if total_bytes <= 0:
         return
-        
+
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     if bind_ip:
         try:
             s.bind((bind_ip, 0))
         except Exception:
+            # [CHANGED] Bỏ qua lỗi bind IP nguồn UDP để fallback theo OS routing
             pass
 
     try:
-        s.settimeout(5.0)
+        s.settimeout(UDP_SOCKET_TIMEOUT_SEC)
         rem = total_bytes
-        chunk = b"U" * min(1400, rem)
+        chunk = b"U" * min(UDP_CHUNK_SIZE, rem)
         first_packet = True
         while rem > 0:
             send_size = min(len(chunk), rem)
@@ -158,17 +250,30 @@ def run_client_udp(dst_ip, dst_port, total_bytes, bind_ip=None):
                 first_packet = False
                 # Nhịp nghỉ vi mô 2ms sau gói UDP đầu tiên để Ryu kịp cài FlowMod Priority 150
                 # xuống OVS Ingress Switch trước khi các gói UDP tiếp theo đi tới
-                time.sleep(0.002)
+                time.sleep(UDP_INTER_BURST_DELAY_SEC)
     except Exception:
+        # [CHANGED] Bỏ qua lỗi truyền gói UDP (socket error hoặc host unreachable)
         pass
     finally:
         try:
             s.close()
         except Exception:
+            # [CHANGED] Bỏ qua lỗi đóng socket client UDP nếu socket đã đóng
             pass
 
 
 def run_client(dst_ip, dst_port, total_bytes, bind_ip=None, proto="tcp"):
+    """
+    Tác dụng  : Điều phối gửi luồng client theo giao thức TCP hoặc UDP.
+    Mô tả     : Kiểm tra giao thức proto để ủy quyền cho hàm chuyên biệt.
+    Gọi bởi   : main() khi cờ --client được chỉ định.
+    Đầu vào   : dst_ip (str) — Địa chỉ IP máy đích.
+                dst_port (int) — Cổng dịch vụ máy đích.
+                total_bytes (int) — Dung lượng byte cần truyền.
+                bind_ip (str/None) — Địa chỉ IP giao diện nguồn.
+                proto (str) — Giao thức ("tcp" hoặc "udp").
+    Đầu ra    : None.
+    """
     if str(proto).lower() == "udp":
         run_client_udp(dst_ip, dst_port, total_bytes, bind_ip=bind_ip)
     else:
@@ -176,17 +281,24 @@ def run_client(dst_ip, dst_port, total_bytes, bind_ip=None, proto="tcp"):
 
 
 def main():
+    """
+    Tác dụng  : Điểm nhập chính thực thi Flow Engine từ giao diện dòng lệnh.
+    Mô tả     : Phân tích cờ dòng lệnh và kích hoạt chế độ Server hoặc Client.
+    Gọi bởi   : Entrypoint `if __name__ == "__main__":`.
+    Đầu vào   : Không có (đọc trực tiếp sys.argv).
+    Đầu ra    : None.
+    """
     parser = argparse.ArgumentParser(description="DCN Precise Byte Flow Engine")
     parser.add_argument("--server", action="store_true", help="Chạy chế độ Server")
     parser.add_argument("--client", action="store_true", help="Chạy chế độ Client")
-    parser.add_argument("-p", "--ports", default="5201,5202,5203,5204", help="Cổng server")
+    parser.add_argument("-p", "--ports", default=DEFAULT_PORTS, help="Cổng server")
     parser.add_argument("-d", "--dest", default=None, help="Địa chỉ IP đích")
-    parser.add_argument("-b", "--bytes", type=int, default=1024, help="Kích thước luồng cần truyền (Bytes)")
+    parser.add_argument("-b", "--bytes", type=int, default=DEFAULT_FLOW_BYTES, help="Kích thước luồng cần truyền (Bytes)")
     parser.add_argument("-B", "--bind", default=None, help="Địa chỉ IP nguồn bind")
     parser.add_argument("--proto", choices=["tcp", "udp"], default="tcp", help="Giao thức truyền (tcp hoặc udp)")
-    
+
     args = parser.parse_args()
-    
+
     if args.server:
         run_server(args.ports)
     elif args.client:

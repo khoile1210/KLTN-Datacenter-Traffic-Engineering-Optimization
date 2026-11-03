@@ -8,15 +8,18 @@ Mô tả   : Kiểm định Thống kê Học thuật Kolmogorov-Smirnov (KS-Tes
             1. Kích thước luồng (Flow Size)
             2. Thời lượng truyền luồng (Flow Duration / FCT)
             3. Khoảng cách thời gian giữa các luồng (Inter-arrival Time - IAT)
-          - Xuất biểu đồ so sánh chồng hình (Overlay Plot) chuẩn báo cáo Luận văn tốt nghiệp:
-            + Đường nét đứt / chấm: Facebook Paper Unified ECDF (Ground Truth lý thuyết).
-            + Đường nét liền: Mininet/Containernet Emulated Traffic (Thực nghiệm).
+          - Xuất biểu đồ so sánh chồng hình (Overlay Plot) chuẩn báo cáo Luận văn.
           - Lưu hình ảnh vào results/chart_facebook_workload_validation.png.
+Chạy    : python controller/validate_workload_kstest.py [-o output_dir] [-d dataset]
 """
 
+# 1. Standard library
+import argparse
+from datetime import datetime
 import os
 import sys
 import tempfile
+import time
 
 # Tối ưu cấu hình matplotlib cache trên Windows để tránh cảnh báo phân quyền và tăng tốc nạp thư viện (< 0.5s)
 if "MPLCONFIGDIR" not in os.environ:
@@ -24,14 +27,16 @@ if "MPLCONFIGDIR" not in os.environ:
     os.makedirs(mpl_cache, exist_ok=True)
     os.environ["MPLCONFIGDIR"] = mpl_cache
 
+# 2. Third-party
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 from scipy import stats
 
 try:
     import seaborn as sns
 except ImportError:
+    # [CHANGED] Môi trường thiếu seaborn, fallback sử dụng style matplotlib mặc định
     sns = None
 
 # Đảm bảo UTF-8
@@ -40,13 +45,17 @@ if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
 if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8')
 
-import argparse
-
+# 3. Project-local
 try:
     from unified_sampler import UnifiedCdfSampler
 except ImportError:
+    # [CHANGED] Fallback nạp module từ package controller khi chạy từ thư mục gốc
     from controller.unified_sampler import UnifiedCdfSampler
 
+# ==============================================================================
+# CẤU HÌNH
+# ==============================================================================
+# [CHANGED] Khai báo tập trung đường dẫn thư mục kết quả và profiles CDF
 RESULTS_DIR = os.path.join(os.path.dirname(__file__), "..", "results")
 if not os.path.exists(RESULTS_DIR):
     RESULTS_DIR = os.path.join(os.path.dirname(__file__), "results")
@@ -59,7 +68,14 @@ if not os.path.exists(DATASET_PATH):
 
 
 def load_unified_cdf(filename):
-    """Nạp file CDF thống nhất từ cdf_profiles/."""
+    """
+    Tác dụng  : Nạp hồ sơ phân phối ECDF thống nhất từ thư mục cdf_profiles/.
+    Mô tả     : Đọc tệp CSV chứa 2 cột 'value' và 'cdf', trả về mảng numpy
+                tương ứng phục vụ nội suy kiểm định Kolmogorov-Smirnov.
+    Gọi bởi   : main() khi tải dữ liệu lý thuyết phân phối Facebook.
+    Đầu vào   : filename (str) — Tên tệp hồ sơ CDF (vd: cdf_flow_size_unified.csv).
+    Đầu ra    : tuple[numpy.ndarray, numpy.ndarray] — (values, cdfs).
+    """
     path = os.path.join(PROFILES_DIR, filename)
     if not os.path.exists(path):
         raise FileNotFoundError(f"[!] Không tìm thấy file {path}. Hãy chạy controller/supply/blend_cdfs.py trước!")
@@ -68,6 +84,14 @@ def load_unified_cdf(filename):
 
 
 def main(argv=None):
+    """
+    Tác dụng  : Điều khiển kiểm định thống kê Kolmogorov-Smirnov và vẽ biểu đồ đối soát.
+    Mô tả     : Nạp dataset thực nghiệm, nạp hồ sơ Facebook lý thuyết, thực hiện
+                ks_2samp cho Flow Size, Flow Duration, IAT và xuất biểu đồ Overlay.
+    Gọi bởi   : Khối __main__ hoặc từ visualize_all_results.py.
+    Đầu vào   : argv (list[str] | None) — Danh sách tham số dòng lệnh (mặc định sys.argv).
+    Đầu ra    : None.
+    """
     parser = argparse.ArgumentParser(description="Academic Kolmogorov-Smirnov (KS-Test) Validation")
     parser.add_argument("-o", "--output-dir", default=RESULTS_DIR, help="Directory to save output chart and validation report")
     parser.add_argument("-d", "--dataset", default=None, help="Path to experimental dataset CSV")
@@ -86,7 +110,6 @@ def main(argv=None):
             subdirs.sort(key=os.path.getmtime, reverse=True)
             output_dir = subdirs[0]
         else:
-            from datetime import datetime
             output_dir = os.path.join(RESULTS_DIR, datetime.now().strftime("%Y-%m-%d_%H-%M"))
     os.makedirs(output_dir, exist_ok=True)
     chart_output_path = os.path.join(output_dir, "chart_facebook_workload_validation.png")
@@ -133,6 +156,7 @@ def main(argv=None):
                 df_exp = pd.read_csv(dataset_path)
                 break
         except Exception:
+            # [CHANGED] File đang được ghi bởi tiến trình khác, tạm dừng 0.5s rồi thử lại
             time.sleep(0.5)
     if df_exp is None:
         df_exp = pd.read_csv(dataset_path)
@@ -169,6 +193,7 @@ def main(argv=None):
             all_dur = df_trace["dur"].dropna().values
             total_records = len(df_trace)
         except Exception:
+            # [CHANGED] Không đọc được trace thô riêng, fallback dùng dữ liệu df_exp
             all_sbytes = df_exp["sbytes"].dropna().values
             all_dur = df_exp["dur"].dropna().values
     else:
@@ -204,6 +229,14 @@ def main(argv=None):
     # Khử lớp vỏ đóng gói L2/L3/L4 (Header De-encapsulation) để quy đổi L2 Wire sbytes về L7 Application Payload
     # tương đương với hệ quy chiếu L7 Payload của bài báo Facebook ACM SIGCOMM 2015
     def _estimate_l7_payload_series(df_in):
+        """
+        Tác dụng  : Khử lớp vỏ đóng gói L2/L3/L4 (Header De-encapsulation).
+        Mô tả     : Quy đổi số byte L2 Wire (sbytes) về L7 Application Payload
+                    để đồng nhất hệ quy chiếu với bài báo Facebook ACM SIGCOMM 2015.
+        Gọi bởi   : main() khi chuẩn bị dữ liệu kiểm định Flow Size.
+        Đầu vào   : df_in (pandas.DataFrame) — DataFrame chứa cột sbytes, Spkts, protocol.
+        Đầu ra    : numpy.ndarray — Mảng số byte ứng dụng L7 payload đã khử overhead.
+        """
         s_b = df_in["sbytes"].fillna(0).values.astype(float)
         if "Spkts" in df_in.columns and "protocol" in df_in.columns:
             s_p = np.maximum(df_in["Spkts"].fillna(1).values.astype(float), np.ceil(s_b / 1514.0))
@@ -219,6 +252,14 @@ def main(argv=None):
 
     # Tính toán thời điểm bắt đầu luồng (Flow Arrival / Start Timestamp) và khoảng cách thời gian (Inter-arrival Time - IAT)
     def _compute_inter_arrival_times(df_in):
+        """
+        Tác dụng  : Tính khoảng cách thời gian giữa các luồng đến liên tiếp (IAT).
+        Mô tả     : Tính thời điểm bắt đầu luồng (t_start = t_end - dur), sắp xếp
+                    tăng dần và lấy hiệu số bậc một np.diff(t_sorted).
+        Gọi bởi   : main() khi chuẩn bị dữ liệu kiểm định Inter-arrival Time.
+        Đầu vào   : df_in (pandas.DataFrame) — DataFrame chứa thông tin timestamp và dur.
+        Đầu ra    : numpy.ndarray — Mảng khoảng cách thời gian đến (IAT tính bằng giây).
+        """
         if df_in is None or len(df_in) < 2:
             return np.array([0.1])
         if "timestamp_epoch_ms" in df_in.columns and "dur" in df_in.columns:

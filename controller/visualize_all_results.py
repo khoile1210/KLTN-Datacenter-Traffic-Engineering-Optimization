@@ -7,11 +7,17 @@ Mô tả   : Sinh toàn bộ hệ thống biểu đồ trực quan hóa dữ li�
           3. 03_link_utilization_telemetry.png (Link Utilization by Tier, Top Links, Link TX throughput)
           4. 04_network_evaluation_kpis.png (Active flows time series, Throughput, Jain's fairness index)
           5. 05_microburst_ground_truth.png (Microburst duration, bytes, rate distribution)
-          Tất cả biểu đồ và báo cáo tóm tắt được lưu vào thư mục timestamp: results/<YYYY-MM-DD_HH-MM>/
-          python controller/visualize_all_results.py
+          6. 06_jains_fairness_comprehensive_analysis.png (Chỉ số công bằng đa tầng)
+          Tất cả biểu đồ và báo cáo tóm tắt được lưu vào thư mục snapshot: results/<YYYY-MM-DD_HH-MM>/
+Chạy    : python controller/visualize_all_results.py [-o output_dir]
 """
 
+# 1. Standard library
+import argparse
+from datetime import datetime
+import json
 import os
+import shutil
 import sys
 import tempfile
 
@@ -21,11 +27,10 @@ if "MPLCONFIGDIR" not in os.environ:
     os.makedirs(mpl_cache, exist_ok=True)
     os.environ["MPLCONFIGDIR"] = mpl_cache
 
-import json
-from datetime import datetime
+# 2. Third-party
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 import seaborn as sns
 
 # Thiết lập UTF-8
@@ -34,8 +39,10 @@ if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
 if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8')
 
-import argparse
-
+# ==============================================================================
+# CẤU HÌNH
+# ==============================================================================
+# [CHANGED] Khai báo tập trung cấu hình thư mục kết quả và tham số hiển thị
 parser = argparse.ArgumentParser(description="SDN DCN Academic Results Visualizer")
 parser.add_argument("-o", "--output-dir", default=None, help="Thư mục lưu biểu đồ kết quả")
 cli_args, _ = parser.parse_known_args()
@@ -63,7 +70,15 @@ plt.rcParams['axes.linewidth'] = 0.8
 
 
 def safe_savefig(out_path, **kwargs):
-    """Lưu biểu đồ an toàn, chống lỗi file lock trên Windows khi file đang mở xem."""
+    """
+    Tác dụng  : Lưu biểu đồ Matplotlib an toàn, chống lỗi file lock trên Windows.
+    Mô tả     : Bắt ngoại lệ OSError khi file đang mở xem trong ứng dụng khác,
+                ghi ra file tạm thời rồi thay thế nguyên tử (atomic replace).
+    Gọi bởi   : Tất cả các hàm vẽ biểu đồ trong module (plot_traffic_flows, plot_device_resources,...).
+    Đầu vào   : out_path (str) — Đường dẫn tệp ảnh đích cần lưu.
+                **kwargs — Các tham số truyền cho plt.savefig (dpi, bbox_inches,...).
+    Đầu ra    : None.
+    """
     try:
         plt.savefig(out_path, **kwargs)
     except OSError:
@@ -74,15 +89,23 @@ def safe_savefig(out_path, **kwargs):
                 if os.path.exists(out_path):
                     os.remove(out_path)
             except Exception:
+                # [CHANGED] Bỏ qua lỗi xóa tệp đích nếu tệp đang bị khóa tạm thời bởi người dùng
                 pass
             os.replace(alt_path, out_path)
         except Exception:
+            # [CHANGED] Bỏ qua lỗi ghi đè ảnh tạm thời khi cả 2 đường dẫn bị khóa
             pass
 
 
 def move_csv_files_to_target():
-    """Di chuyển toàn bộ các file CSV từ thư mục gốc results/ vào TARGET_DIR."""
-    import shutil
+    """
+    Tác dụng  : Gom chuyển toàn bộ tệp CSV kết quả từ results/ vào TARGET_DIR.
+    Mô tả     : Quét thư mục gốc results/, nhận diện file CSV và run_manifest.json,
+                sử dụng shutil.move để di chuyển về thư mục snapshot tương ứng.
+    Gọi bởi   : main() ở cuối chu trình xử lý trực quan hóa.
+    Đầu vào   : None.
+    Đầu ra    : list[str] — Danh sách tên các tệp đã di chuyển thành công.
+    """
     moved_files = []
     if not os.path.exists(RESULTS_DIR):
         return moved_files
@@ -101,7 +124,14 @@ def move_csv_files_to_target():
 
 
 def resolve_csv_path(filename):
-    """Tìm file CSV trong TARGET_DIR, RESULTS_DIR hoặc trong thư mục snapshot mới nhất."""
+    """
+    Tác dụng  : Truy tìm đường dẫn khả dụng của một tệp CSV kết quả thực nghiệm.
+    Mô tả     : Tìm kiếm theo thứ tự ưu tiên: TARGET_DIR -> RESULTS_DIR gốc ->
+                các thư mục con snapshot mới nhất. Tránh thất lạc tệp dữ liệu.
+    Gọi bởi   : Các hàm vẽ biểu đồ khi cần đọc dữ liệu đầu vào.
+    Đầu vào   : filename (str) — Tên tệp CSV cần tìm (vd: completed_flows_dataset.csv).
+    Đầu ra    : str — Đường dẫn tuyệt đối hoặc tương đối tới tệp CSV tìm được.
+    """
     target_path = os.path.join(TARGET_DIR, filename)
     if os.path.exists(target_path):
         return target_path
@@ -126,6 +156,14 @@ def resolve_csv_path(filename):
 
 
 def plot_traffic_flows():
+    """
+    Tác dụng  : Vẽ biểu đồ 01_traffic_flows_characteristics.png.
+    Mô tả     : Tổ hợp 4 đồ thị con: ECDF kích thước luồng (sbytes), Histogram thời lượng
+                (FCT), biểu đồ tròn Locality và biểu đồ cột phân bố số chặng (Hop count).
+    Gọi bởi   : main() trong chu trình trực quan hóa kết quả.
+    Đầu vào   : None (đọc dữ liệu từ completed_flows_dataset hoặc traffic_flow_dataset_with_paths).
+    Đầu ra    : None. Tệp ảnh 300 DPI được lưu vào TARGET_DIR.
+    """
     # Ưu tiên completed_flows_dataset.csv, fallback sang traffic_flow_dataset_with_paths.csv
     csv_path = resolve_csv_path("completed_flows_dataset.csv")
     if not os.path.exists(csv_path):
@@ -157,6 +195,7 @@ def plot_traffic_flows():
             sbytes_all = df_trace["sbytes"].dropna().values
             total_records = len(df_trace)
         except Exception:
+            # [CHANGED] Không đọc được tệp trace thô, fallback lấy sbytes từ dữ liệu luồng hoàn tất
             sbytes_all = df["sbytes"].dropna().values
     else:
         sbytes_all = df["sbytes"].dropna().values
@@ -184,6 +223,7 @@ def plot_traffic_flows():
             with open(cfg_path, "r", encoding="utf-8") as cf:
                 s_th = json.load(cf).get("flow_threshold", {}).get("S_threshold_bytes")
         except Exception:
+            # [CHANGED] Giữ s_th = None nếu không đọc được tệp traffic_config.json
             pass
     if s_th and s_th > 0:
         ax1.axvline(x=s_th, color="#d62728", linestyle="--", linewidth=1.8, label=f"Ngưỡng Elephant ({s_th/1024:.1f} KB)")
@@ -250,6 +290,14 @@ def plot_traffic_flows():
 
 
 def plot_device_resources():
+    """
+    Tác dụng  : Vẽ biểu đồ 02_device_resource_utilization.png.
+    Mô tả     : Giám sát tài nguyên RAM theo phân tầng Switch, số lượng mục luật TCAM,
+                tải CPU của Switch và tương quan CPU vs RAM trên 33 host container.
+    Gọi bởi   : main() trong chu trình trực quan hóa kết quả.
+    Đầu vào   : None (đọc dữ liệu từ device_resource_utilization.csv).
+    Đầu ra    : None. Tệp ảnh 300 DPI được lưu vào TARGET_DIR.
+    """
     csv_path = resolve_csv_path("device_resource_utilization.csv")
     if not os.path.exists(csv_path):
         print(f"[!] Bỏ qua device resources vì không thấy: {csv_path}")
@@ -265,6 +313,13 @@ def plot_device_resources():
     
     # Định nghĩa Switch Tier
     def get_switch_tier(name):
+        """
+        Tác dụng  : Phân loại tầng của switch dựa trên tiền tố định danh.
+        Mô tả     : Ánh xạ tiền tố 'a' thành Access, 'ag' thành Aggregation, 'c' thành Core.
+        Gọi bởi   : plot_device_resources() khi phân nhóm switches['tier'].
+        Đầu vào   : name (str) — Tên node switch (vd: a1, ag2, c1).
+        Đầu ra    : str — Tên phân tầng tương ứng.
+        """
         if name.startswith('a') and not name.startswith('ag'):
             return 'Access (a1-a8)'
         elif name.startswith('ag'):
@@ -282,6 +337,7 @@ def plot_device_resources():
             with open(topo_cfg_path, "r", encoding="utf-8") as tf:
                 tcam_cap = json.load(tf).get("switches", {}).get("tcam_capacity_rules", 1000)
         except Exception:
+            # [CHANGED] Giữ dung lượng TCAM mặc định 1000 rules nếu không đọc được topology_config.json
             pass
 
     fig, axes = plt.subplots(2, 2, figsize=(15, 11))
@@ -345,6 +401,14 @@ def plot_device_resources():
 
 
 def plot_link_utilization():
+    """
+    Tác dụng  : Vẽ biểu đồ 03_link_utilization_telemetry.png.
+    Mô tả     : Thể hiện phân phối mức tải (%) theo từng phân lớp đường truyền và
+                bảng xếp hạng Top 12 liên kết có mức tải đỉnh (Peak Utilization) cao nhất.
+    Gọi bởi   : main() trong chu trình trực quan hóa kết quả.
+    Đầu vào   : None (đọc dữ liệu từ link_utilization_telemetry.csv).
+    Đầu ra    : None. Tệp ảnh 300 DPI được lưu vào TARGET_DIR.
+    """
     csv_path = resolve_csv_path("link_utilization_telemetry.csv")
     if not os.path.exists(csv_path):
         print(f"[!] Bỏ qua link utilization vì không thấy: {csv_path}")
@@ -392,6 +456,14 @@ def plot_link_utilization():
 
 
 def plot_network_kpis():
+    """
+    Tác dụng  : Vẽ biểu đồ 04_network_evaluation_kpis.png.
+    Mô tả     : Biểu diễn chuỗi thời gian số lượng luồng hoạt động, tổng thông lượng mạng,
+                chỉ số công bằng Jain's Fairness Index và thời gian hoàn tất luồng Mice (FCT).
+    Gọi bởi   : main() trong chu trình trực quan hóa kết quả.
+    Đầu vào   : None (đọc dữ liệu từ network_evaluation_kpis.csv).
+    Đầu ra    : None. Tệp ảnh 300 DPI được lưu vào TARGET_DIR.
+    """
     csv_path = resolve_csv_path("network_evaluation_kpis.csv")
     if not os.path.exists(csv_path):
         print(f"[!] Bỏ qua KPI vì không thấy: {csv_path}")
@@ -447,6 +519,13 @@ def plot_network_kpis():
                 elephants = df_tr[df_tr['sbytes'] >= 65536]
                 if len(elephants) > 0:
                     def _jain_calc(sloads):
+                        """
+                        Tác dụng  : Tính chỉ số công bằng Jain's Fairness Index cho một nhóm tải.
+                        Mô tả     : Áp dụng công thức (sum(x))^2 / (n * sum(x^2)) cho mảng tốc độ sload.
+                        Gọi bởi   : pandas.Series.groupby().apply() trong plot_network_kpis().
+                        Đầu vào   : sloads (pandas.Series) — Tập giá trị Sload của các luồng voi.
+                        Đầu ra    : float — Chỉ số công bằng trong khoảng [0.0, 1.0].
+                        """
                         if len(sloads) <= 1:
                             return 1.0
                         arr = sloads.values
@@ -460,6 +539,7 @@ def plot_network_kpis():
                     flow_jain['jain_flow_smooth'] = flow_jain['jain_flow'].rolling(window=30, min_periods=3).mean()
                     ax3.plot(flow_jain['time_min'], flow_jain['jain_flow_smooth'], color='#d35400', linewidth=2.0, label="PA B: Flow-Level Elephant (Smoothed)")
         except Exception:
+            # [CHANGED] Bỏ qua lỗi tính toán phụ nếu dữ liệu thiếu trường hoặc định dạng không khớp
             pass
 
     ax3.axhline(y=1.0, color='#7f8c8d', linestyle='--', label='Công bằng tuyệt đối (1.0)')
@@ -488,6 +568,14 @@ def plot_network_kpis():
 
 
 def plot_microbursts():
+    """
+    Tác dụng  : Vẽ biểu đồ 05_microburst_ground_truth.png.
+    Mô tả     : Phân tích đặc trưng các đợt phát xung lưu lượng đột biến: tốc độ xung (Mbps),
+                tương quan thời lượng vs dung lượng xung và tần suất phát theo từng host.
+    Gọi bởi   : main() trong chu trình trực quan hóa kết quả.
+    Đầu vào   : None (đọc dữ liệu từ microburst_client_ground_truth.csv).
+    Đầu ra    : None. Tệp ảnh 300 DPI được lưu vào TARGET_DIR.
+    """
     csv_path = resolve_csv_path("microburst_client_ground_truth.csv")
     if not os.path.exists(csv_path):
         print(f"[!] Bỏ qua microburst vì không thấy: {csv_path}")
@@ -539,6 +627,14 @@ def plot_microbursts():
 
 
 def plot_jains_fairness_analysis():
+    """
+    Tác dụng  : Vẽ biểu đồ 06_jains_fairness_comprehensive_analysis.png.
+    Mô tả     : Phân tích chuyên sâu độ công bằng băng thông theo 2 góc nhìn: Link-level ECMP
+                trên trục Core và Flow-level giữa các luồng voi, kèm tỷ lệ phân bổ c1 vs c2.
+    Gọi bởi   : main() trong chu trình trực quan hóa kết quả.
+    Đầu vào   : None (đọc dữ liệu từ network_evaluation_kpis.csv, link_utilization_telemetry.csv).
+    Đầu ra    : None. Tệp ảnh 300 DPI được lưu vào TARGET_DIR.
+    """
     kpi_path = resolve_csv_path("network_evaluation_kpis.csv")
     if not os.path.exists(kpi_path):
         return
@@ -563,6 +659,13 @@ def plot_jains_fairness_analysis():
                 elephants = df_trace[df_trace['sbytes'] >= 65536]
                 if len(elephants) > 0:
                     def calc_jain(sloads):
+                        """
+                        Tác dụng  : Tính chỉ số công bằng Jain's Fairness Index.
+                        Mô tả     : Áp dụng công thức (sum(x))^2 / (n * sum(x^2)) cho mảng tốc độ luồng.
+                        Gọi bởi   : groupby().apply() trong plot_jains_fairness_analysis().
+                        Đầu vào   : sloads (pandas.Series) — Mảng tốc độ truyền Sload.
+                        Đầu ra    : float — Chỉ số công bằng trong đoạn [0.0, 1.0].
+                        """
                         if len(sloads) <= 1:
                             return 1.0
                         arr = sloads.values
@@ -575,6 +678,7 @@ def plot_jains_fairness_analysis():
                     flow_jain['time_min'] = (flow_jain['ts_sec'] - df_kpi['timestamp'].iloc[0]).dt.total_seconds() / 60.0
                     flow_jain['jain_flow_rolling'] = flow_jain['jain_flow'].rolling(window=30, min_periods=3).mean()
         except Exception:
+            # [CHANGED] Bỏ qua lỗi tính toán phụ nếu dữ liệu thiếu trường hoặc định dạng không khớp
             pass
 
     # 3. Core 1 vs Core 2 Split
@@ -594,6 +698,7 @@ def plot_jains_fairness_analysis():
                 core_grp_active['time_min'] = (core_grp_active.index - df_kpi['timestamp'].iloc[0]).total_seconds() / 60.0
                 core_grp_active['c1_rolling'] = core_grp_active['c1_pct'].rolling(window=20, min_periods=3).mean()
         except Exception:
+            # [CHANGED] Bỏ qua lỗi tính toán phụ nếu dữ liệu thiếu trường hoặc định dạng không khớp
             pass
 
     fig, axes = plt.subplots(2, 2, figsize=(16, 11))
@@ -666,6 +771,14 @@ def plot_jains_fairness_analysis():
 
 
 def create_summary_report():
+    """
+    Tác dụng  : Sinh tệp báo cáo tổng kết SUMMARY_REPORT.md bằng Markdown.
+    Mô tả     : Liệt kê danh mục toàn bộ biểu đồ đã tạo cùng mô tả giải thích ý nghĩa
+                học thuật của từng đồ thị để đưa vào báo cáo và slide thuyết minh.
+    Gọi bởi   : main() sau khi vẽ xong toàn bộ hệ thống biểu đồ.
+    Đầu vào   : None.
+    Đầu ra    : None. Tệp SUMMARY_REPORT.md được lưu tại TARGET_DIR.
+    """
     report_file = os.path.join(TARGET_DIR, "SUMMARY_REPORT.md")
     content = f"""# BÁO CÁO TRỰC QUAN HÓA & ĐỐI SOÁT DỮ LIỆU THỰC NGHIỆM SDN DCN
 **Thời điểm tạo:** {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
@@ -717,6 +830,14 @@ def create_summary_report():
 
 
 def main():
+    """
+    Tác dụng  : Điều khiển toàn bộ quy trình trực quan hóa kết quả thực nghiệm DCN.
+    Mô tả     : Tuần tự gọi các hàm vẽ biểu đồ 01-06, kích hoạt validate_workload_kstest.py,
+                xuất báo cáo tóm tắt Markdown và di chuyển tệp dữ liệu vào thư mục snapshot.
+    Gọi bởi   : Khối __main__ khi thực thi script trực tiếp.
+    Đầu vào   : None.
+    Đầu ra    : str — Đường dẫn thư mục lưu trữ kết quả TARGET_DIR.
+    """
     print("=" * 80)
     print(f" KHỞI TẠO TIẾN TRÌNH TRỰC QUAN HÓA TOÀN DIỆN DỮ LIỆU SDN DCN")
     print(f" Thư mục đích: {TARGET_DIR}")

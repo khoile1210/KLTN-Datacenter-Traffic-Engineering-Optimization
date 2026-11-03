@@ -1,22 +1,35 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ebpf_loader.py - Userspace eBPF / XDP Loader & Graceful Fallback Manager
-Quản lý vòng đời của chương trình eBPF/XDP trong Linux Kernel:
-  1. Kiểm tra môi trường & Tự động kích hoạt cơ chế Fallback 3 Tầng nếu thiếu dependencies.
-  2. Nạp chương trình C (ebpf_telemetry.c) vào Kernel thông qua BCC.
-  3. Tự động ánh xạ ifindex của các cổng veth vào DPID của Switch trong Root Namespace.
-  4. Lắng nghe sự kiện Microburst thời gian thực qua BPF Perf Event Ring Buffer.
-  5. Cung cấp API truy xuất số liệu độ phân giải micro-giây cho management_plane.py.
+Tên file: ebpf_loader.py
+Mô tả   : Userspace eBPF / XDP Loader & Graceful Fallback Manager:
+          1. Kiểm tra môi trường & Tự động kích hoạt cơ chế Fallback 3 Tầng nếu thiếu dependencies.
+          2. Nạp chương trình C (ebpf_telemetry.c) vào Kernel thông qua BCC.
+          3. Tự động ánh xạ ifindex của các cổng veth vào DPID của Switch trong Root Namespace.
+          4. Lắng nghe sự kiện Microburst thời gian thực qua BPF Perf Event Ring Buffer.
+          5. Cung cấp API truy xuất số liệu độ phân giải micro-giây cho management_plane.py.
+Chạy    : Được import trực tiếp bởi controller/management_plane.py
 """
 
-import os
-import sys
-import time
-import socket
+# [CHANGED] Chuẩn hóa File Header (Tên file / Mô tả / Chạy) và phân nhóm Import
+# 1. Standard library
 import logging
-import threading
+import os
+import socket
 import subprocess
+import sys
+import threading
+import time
+
+# ==============================================================================
+# CẤU HÌNH
+# ==============================================================================
+# [CHANGED] Khai báo tập trung các hằng số cấu hình eBPF ở đầu file dưới banner # CẤU HÌNH
+DEFAULT_EBPF_C_SOURCE = os.path.join(os.path.dirname(__file__), "ebpf_telemetry.c")
+MAX_BURST_EVENTS_LOG = 1000
+PERF_POLL_TIMEOUT_MS = 100
+FALLBACK_TIER_NAME = "Tier 3: Baseline Dynamic Attribution (Fallback)"
+ACTIVE_TIER_NAME = "Tier 1: Full High-Res eBPF/XDP + Perf Ring Buffer"
 
 logger = logging.getLogger("eBPF_Loader")
 
@@ -35,13 +48,22 @@ class EBPFTelemetryManager:
     Quản lý tập trung toàn bộ hạ tầng eBPF / XDP Telemetry.
     Đảm bảo tính trong suốt, không bao giờ làm sập hệ thống khi thiếu quyền hạn hoặc kernel headers.
     """
+
     def __init__(self, c_src_path=None):
+        """
+        Tác dụng  : Khởi tạo đối tượng quản lý chương trình eBPF/XDP Telemetry.
+        Mô tả     : Thiết lập đường dẫn file mã nguồn C, khởi tạo trạng thái mặc định (Tier 3 Fallback),
+                    khóa đồng bộ luồng (Lock) và gọi hàm _initialize() để thử nạp eBPF vào Kernel.
+        Gọi bởi   : get_ebpf_manager() khi khởi tạo singleton lần đầu tiên.
+        Đầu vào   : c_src_path (str | None) — đường dẫn tới file mã nguồn C ebpf_telemetry.c.
+        Đầu ra    : None.
+        """
         if c_src_path is None:
-            c_src_path = os.path.join(os.path.dirname(__file__), "ebpf_telemetry.c")
+            c_src_path = DEFAULT_EBPF_C_SOURCE
         self.c_src_path = c_src_path
         self.bpf = None
         self.is_active = False
-        self.active_tier = "Tier 3: Baseline Dynamic Attribution (Fallback)"
+        self.active_tier = FALLBACK_TIER_NAME
         self.attached_interfaces = []
         self.burst_events_log = []
         self.lock = threading.Lock()
@@ -52,7 +74,14 @@ class EBPFTelemetryManager:
         self._initialize()
 
     def _initialize(self):
-        """Kiểm tra điều kiện môi trường và nạp eBPF nếu đủ điều kiện."""
+        """
+        Tác dụng  : Kiểm tra các điều kiện tiên quyết của hệ điều hành và biên dịch/nạp eBPF vào Kernel.
+        Mô tả     : Xác minh nền tảng Linux, quyền root (geteuid == 0), thư viện BCC và sự tồn tại
+                    của file ebpf_telemetry.c; nếu thỏa mãn sẽ biên dịch BPF, gắn tracepoints và mở Perf Reader.
+        Gọi bởi   : __init__() ngay khi khởi tạo EBPFTelemetryManager.
+        Đầu vào   : Không có.
+        Đầu ra    : None. Cập nhật self.is_active và self.active_tier.
+        """
         # 1. Kiểm tra hệ điều hành Linux
         if not sys.platform.startswith("linux"):
             logger.info("[eBPF] Hệ điều hành không phải Linux (%s). Kích hoạt Tier 3 Fallback.", sys.platform)
@@ -78,7 +107,7 @@ class EBPFTelemetryManager:
             logger.info("[eBPF] Đang biên dịch và nạp %s vào Linux Kernel...", self.c_src_path)
             self.bpf = BPF(src_file=self.c_src_path, cflags=["-Wno-macro-redefined"])
             self.is_active = True
-            self.active_tier = "Tier 1: Full High-Res eBPF/XDP + Perf Ring Buffer"
+            self.active_tier = ACTIVE_TIER_NAME
             logger.info("[eBPF] Nạp thành công chương trình eBPF vào Kernel! (%s)", self.active_tier)
 
             # Đính kèm Tracepoints ngắt mạng
@@ -93,7 +122,14 @@ class EBPFTelemetryManager:
             self.bpf = None
 
     def _attach_tracepoints(self):
-        """Gắn Tracepoints theo dõi ngắt mềm softirq NET_RX."""
+        """
+        Tác dụng  : Đính kèm chương trình eBPF vào các Kernel Tracepoints theo dõi ngắt mềm mạng.
+        Mô tả     : Gắn hàm trace_softirq_entry và trace_softirq_exit vào sự kiện irq:softirq_entry/exit
+                    để đo chính xác thời gian CPU xử lý ngắt mạng NET_RX.
+        Gọi bởi   : _initialize() sau khi biên dịch thành công mã nguồn C.
+        Đầu vào   : Không có.
+        Đầu ra    : None.
+        """
         if not self.is_active or not self.bpf:
             return
         try:
@@ -104,11 +140,26 @@ class EBPFTelemetryManager:
             logger.warning("[eBPF] Không thể gắn Tracepoints softirq: %s", str(e))
 
     def _start_perf_reader(self):
-        """Khởi động luồng đọc Ring Buffer nhận sự kiện Microburst theo thời gian thực."""
+        """
+        Tác dụng  : Khởi chạy luồng nền lắng nghe sự kiện Microburst từ BPF Perf Event Ring Buffer.
+        Mô tả     : Định nghĩa callback giải mã cấu trúc dữ liệu sự kiện từ Kernel và khởi tạo
+                    daemon thread chạy vòng lặp perf_buffer_poll liên tục.
+        Gọi bởi   : _initialize() sau khi gắn tracepoints.
+        Đầu vào   : Không có.
+        Đầu ra    : None. Khởi chạy luồng self.perf_thread.
+        """
         if not self.is_active or not self.bpf:
             return
 
         def _perf_callback(cpu, data, size):
+            """
+            Tác dụng  : Hàm callback giải mã bản tin sự kiện Microburst đẩy lên từ tầng Kernel XDP.
+            Mô tả     : Trích xuất thông tin timestamp, ifindex, dpid, bytes, packets, rate_mbps và
+                        lưu vào danh sách self.burst_events_log có giới hạn kích thước.
+            Gọi bởi   : BPF perf_buffer_poll() khi có sự kiện mới trong Ring Buffer.
+            Đầu vào   : cpu (int) — core CPU sinh sự kiện; data (c_void_p) — con trỏ dữ liệu; size (int) — kích thước.
+            Đầu ra    : None.
+            """
             evt = self.bpf["burst_events"].event(data)
             rec = {
                 "timestamp_ns": evt.timestamp_ns,
@@ -122,15 +173,23 @@ class EBPFTelemetryManager:
             }
             with self.lock:
                 self.burst_events_log.append(rec)
-                if len(self.burst_events_log) > 1000:
+                if len(self.burst_events_log) > MAX_BURST_EVENTS_LOG:
                     self.burst_events_log.pop(0)
 
         def _worker():
+            """
+            Tác dụng  : Vòng lặp luồng nền thực hiện polling BPF Perf Ring Buffer.
+            Mô tả     : Mở perf buffer trên bảng burst_events và gọi perf_buffer_poll định kỳ.
+            Gọi bởi   : threading.Thread (self.perf_thread) trong _start_perf_reader().
+            Đầu vào   : Không có.
+            Đầu ra    : None.
+            """
             self.bpf["burst_events"].open_perf_buffer(_perf_callback)
             while self.running and self.is_active:
                 try:
-                    self.bpf.perf_buffer_poll(timeout=100)
+                    self.bpf.perf_buffer_poll(timeout=PERF_POLL_TIMEOUT_MS)
                 except Exception:
+                    # [CHANGED] Thoát vòng lặp đọc perf buffer an toàn khi tiến trình dừng hoặc đóng BPF
                     break
 
         self.running = True
@@ -140,7 +199,12 @@ class EBPFTelemetryManager:
 
     def attach_mininet_interfaces(self, topology_switches=None):
         """
-        Quét các cổng mạng veth của Mininet, ánh xạ ifindex sang Switch DPID và gắn XDP Hook.
+        Tác dụng  : Quét các giao diện mạng ảo veth của các Switch và đính kèm XDP Hook.
+        Mô tả     : Chạy lệnh 'ip -o link show' để tìm tất cả cổng veth của switch (a*, ag*, c*),
+                    chuyển đổi tên switch sang DPID, cập nhật BPF Map ifindex_to_bridge_map và gắn XDP.
+        Gọi bởi   : management_plane.py khi bắt đầu chu trình giám sát mạng.
+        Đầu vào   : topology_switches (list | None) — danh sách tên switch tùy chọn.
+        Đầu ra    : None. Cập nhật self.attached_interfaces.
         """
         if not self.is_active or not self.bpf:
             return
@@ -158,6 +222,7 @@ class EBPFTelemetryManager:
                     if any(ifname.startswith(pfx) for pfx in ["a", "ag", "c"]) and "-eth" in ifname:
                         target_interfaces.append(ifname)
         except Exception:
+            # [CHANGED] Bỏ qua lỗi nếu lệnh ip link không khả dụng trên môi trường hiện tại
             pass
 
         # 2. Điền BPF Map ifindex_to_bridge_map và gắn XDP
@@ -171,7 +236,7 @@ class EBPFTelemetryManager:
                 # Tính nhẩm DPID đại diện từ tên switch (ví dụ a1 -> dpid 1, ag1 -> dpid 17, c1 -> dpid 33)
                 sw_name = dev.split("-")[0]
                 dpid = self._convert_sw_name_to_dpid(sw_name)
-                
+
                 # Nạp vào BPF Map
                 ifindex_map[ifindex_map.Key(idx)] = ifindex_map.Leaf(dpid)
 
@@ -186,7 +251,13 @@ class EBPFTelemetryManager:
         logger.info("[eBPF] Đã đính kèm thành công XDP Passive Hook vào %d giao diện mạng veth.", attached_count)
 
     def _convert_sw_name_to_dpid(self, sw_name):
-        """Quy đổi tên switch thành dpid số nguyên tương ứng."""
+        """
+        Tác dụng  : Quy đổi tên định danh Switch (a1..a8, ag1..ag4, c1..c2) sang số nguyên DPID.
+        Mô tả     : Áp dụng quy tắc đánh số DPID của topology (Access: 1..8, Agg: 17..20, Core: 33..34).
+        Gọi bởi   : attach_mininet_interfaces().
+        Đầu vào   : sw_name (str) — tên switch cắt từ tên interface veth.
+        Đầu ra    : int — giá trị DPID số nguyên (mặc định trả về 1 nếu không khớp).
+        """
         try:
             if sw_name.startswith("a") and not sw_name.startswith("ag"):
                 return int(sw_name.replace("a", ""))
@@ -195,11 +266,18 @@ class EBPFTelemetryManager:
             elif sw_name.startswith("c"):
                 return 32 + int(sw_name.replace("c", ""))
         except Exception:
+            # [CHANGED] Trả về DPID mặc định (1) nếu hậu tố tên switch không phải là số hợp lệ
             pass
         return 1
 
     def get_kernel_switch_stats(self, dpid_int):
-        """Đọc số liệu gói tin và thời gian ngắt softirq đo trực tiếp từ Kernel của switch."""
+        """
+        Tác dụng  : Truy xuất thống kê gói tin và số đợt Microburst của một Switch trực tiếp từ BPF Map.
+        Mô tả     : Đọc bảng switch_telemetry_map trong Kernel theo khóa dpid_int.
+        Gọi bởi   : management_plane.py khi thu thập chỉ số sức khỏe thiết bị.
+        Đầu vào   : dpid_int (int) — mã định danh DPID dạng số nguyên của switch.
+        Đầu ra    : dict | None — từ điển chứa rx_bytes, rx_packets, burst_count, last_update_ns hoặc None.
+        """
         if not self.is_active or not self.bpf:
             return None
         try:
@@ -214,11 +292,18 @@ class EBPFTelemetryManager:
                     "last_update_ns": val.last_update_ns
                 }
         except Exception:
+            # [CHANGED] Trả về None nếu BPF map chưa có khóa hoặc đang bị khóa truy cập
             pass
         return None
 
     def get_kernel_softirq_runtime_ns(self):
-        """Đọc tổng thời gian ngắt mạng NET_RX softirq (nano-giây) từ BPF Array."""
+        """
+        Tác dụng  : Đọc tổng thời gian thực thi ngắt mạng NET_RX softirq (tính bằng nano-giây) từ Kernel.
+        Mô tả     : Truy cập phần tử đầu tiên (index 0) của mảng BPF softirq_metric_array.
+        Gọi bởi   : management_plane.py để tính toán tỷ lệ chiếm dụng CPU của tầng mạng Kernel.
+        Đầu vào   : Không có.
+        Đầu ra    : int — tổng thời gian xử lý softirq tính bằng nano-giây (trả về 0 nếu lỗi).
+        """
         if not self.is_active or not self.bpf:
             return 0
         try:
@@ -230,8 +315,12 @@ class EBPFTelemetryManager:
 
     def get_flow_fct_records(self):
         """
-        Trích xuất danh sách luồng mạng kèm Flow Completion Time (FCT micro-giây) 
-        được đo trực tiếp từ tầng Ingress XDP.
+        Tác dụng  : Trích xuất toàn bộ bản ghi luồng mạng kèm Flow Completion Time (FCT µs) từ Kernel XDP.
+        Mô tả     : Duyệt qua BPF Map flow_metrics_map, giải mã địa chỉ IP/cổng 5-tuple và thông số
+                    bytes, packets, fct_us, cờ TCP FIN/RST và số gói bị đánh dấu ECN CE.
+        Gọi bởi   : management_plane.py trong mỗi chu kỳ thu thập telemetry.
+        Đầu vào   : Không có.
+        Đầu ra    : dict — ánh xạ từ khóa 5-tuple (src_ip, dst_ip, src_port, dst_port, proto) sang thông số FCT.
         """
         if not self.is_active or not self.bpf:
             return {}
@@ -253,18 +342,33 @@ class EBPFTelemetryManager:
                     "last_ecn_bits": getattr(v, "last_ecn_bits", 0)
                 }
         except Exception:
+            # [CHANGED] Bỏ qua lỗi nếu BPF map đang được cập nhật đồng thời và trả về các bản ghi đã đọc được
             pass
         return fct_dict
 
     def get_recent_microburst_events(self):
-        """Lấy danh sách các đợt Microburst vừa được phát hiện qua Ring Buffer."""
+        """
+        Tác dụng  : Lấy và xóa danh sách các sự kiện Microburst vừa thu thập được từ Ring Buffer.
+        Mô tả     : Sao chép an toàn danh sách self.burst_events_log bên trong khóa luồng (self.lock)
+                    và làm rỗng bộ đệm để chuẩn bị cho chu kỳ tiếp theo.
+        Gọi bởi   : management_plane.py khi ghi log cảnh báo Microburst.
+        Đầu vào   : Không có.
+        Đầu ra    : list[dict] — danh sách các sự kiện Microburst phát sinh từ lần đọc trước.
+        """
         with self.lock:
             evts = list(self.burst_events_log)
             self.burst_events_log.clear()
             return evts
 
     def cleanup(self):
-        """Gỡ bỏ an toàn toàn bộ XDP Hooks khỏi các interface veth khi dừng hệ thống."""
+        """
+        Tác dụng  : Gỡ bỏ toàn bộ XDP Hooks khỏi các giao diện mạng veth và dừng luồng đọc Ring Buffer.
+        Mô tả     : Đặt self.running = False, lặp qua self.attached_interfaces để gọi remove_xdp()
+                    nhằm giải phóng tài nguyên Kernel an toàn trước khi kết thúc chương trình.
+        Gọi bởi   : management_plane.py khi nhận tín hiệu dừng hệ thống (KeyboardInterrupt / SIGTERM).
+        Đầu vào   : Không có.
+        Đầu ra    : None.
+        """
         self.running = False
         if not self.is_active or not self.bpf:
             return
@@ -273,6 +377,7 @@ class EBPFTelemetryManager:
             try:
                 self.bpf.remove_xdp(dev, flags=BPF.XDP_FLAGS_SKB_MODE)
             except Exception:
+                # [CHANGED] Bỏ qua lỗi nếu interface veth đã bị Mininet xóa trước đó
                 pass
         self.attached_interfaces.clear()
         logger.info("[eBPF] Đã hoàn tất giải phóng tài nguyên Kernel an toàn.")
@@ -281,7 +386,15 @@ class EBPFTelemetryManager:
 # Khởi tạo singleton dùng chung
 _global_ebpf_manager = None
 
+
 def get_ebpf_manager():
+    """
+    Tác dụng  : Cung cấp đối tượng Singleton của EBPFTelemetryManager cho toàn bộ tiến trình.
+    Mô tả     : Khởi tạo _global_ebpf_manager nếu chưa tồn tại và trả về tham chiếu dùng chung.
+    Gọi bởi   : management_plane.py khi khởi tạo hệ thống giám sát.
+    Đầu vào   : Không có.
+    Đầu ra    : EBPFTelemetryManager — đối tượng quản lý eBPF/XDP duy nhất.
+    """
     global _global_ebpf_manager
     if _global_ebpf_manager is None:
         _global_ebpf_manager = EBPFTelemetryManager()
