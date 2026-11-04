@@ -405,7 +405,7 @@ def main():
                 print(f"\n[*] Đã phát đủ {args.flows:,} luồng. Tự động dừng sinh tải.")
                 break
 
-            # 1. Lấy mẫu IAT cho luồng kế tiếp từ ECDF Facebook sau dãn nhịp D_arrival (16.0x)
+            # 1. Lấy mẫu IAT cho luồng kế tiếp từ ECDF Facebook sau dãn nhịp D_arrival
             dt_raw, dt_scaled = sampler.sample_inter_arrival()
             target_dispatch_time += dt_scaled
 

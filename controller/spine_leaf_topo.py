@@ -99,26 +99,26 @@ SW_DOCKER_IMAGE = sw_cfg.get("dimage", "dcn-ovs:latest")
 
 NUM_CORE = sw_cfg.get("core", {}).get("count", 2)
 CORE_RES = sw_cfg.get("core", {}).get("resources", {
-    "cpu_quota": 100000, "cpu_period": 100000, "cpu_shares": 1024, "mem_limit": "1024m", "memswap_limit": "2048m"
+    "cpus": 0.5, "cpu_quota": 50000, "cpu_period": 100000, "cpu_shares": 1024, "mem_limit": "1024m", "memswap_limit": "1024m"
 })
 
 NUM_AGG = sw_cfg.get("aggregation", {}).get("count", 4)
 AGG_RES = sw_cfg.get("aggregation", {}).get("resources", {
-    "cpu_quota": 100000, "cpu_period": 100000, "cpu_shares": 1024, "mem_limit": "1024m", "memswap_limit": "2048m"
+    "cpus": 0.5, "cpu_quota": 50000, "cpu_period": 100000, "cpu_shares": 1024, "mem_limit": "1024m", "memswap_limit": "1024m"
 })
 
 NUM_ACCESS = sw_cfg.get("access", {}).get("count", 8)
 ACCESS_RES = sw_cfg.get("access", {}).get("resources", {
-    "cpu_quota": 100000, "cpu_period": 100000, "cpu_shares": 1024, "mem_limit": "1024m", "memswap_limit": "2048m"
+    "cpus": 0.5, "cpu_quota": 50000, "cpu_period": 100000, "cpu_shares": 1024, "mem_limit": "1024m", "memswap_limit": "1024m"
 })
 
 # 3. Links settings
 links_cfg = cfg.get("links", {})
 bw_cfg = links_cfg.get("bandwidth_mbps", {})
-BW_CORE_INET = bw_cfg.get("core_inet", 100)
-BW_CORE_AGG = bw_cfg.get("core_agg", 100)
-BW_AGG_ACC = bw_cfg.get("agg_access", 50)
-BW_HOST_ACC = bw_cfg.get("access_host", 20.0)
+BW_CORE_INET = bw_cfg.get("core_inet", 40.0)
+BW_CORE_AGG = bw_cfg.get("core_agg", 20.0)
+BW_AGG_ACC = bw_cfg.get("agg_access", 15.0)
+BW_HOST_ACC = bw_cfg.get("access_host", 15.0)
 LINK_DELAY = links_cfg.get("delay", "1ms")
 MAX_QUEUE = links_cfg.get("max_queue_size_packets", 1000)
 
@@ -130,7 +130,7 @@ NUM_HOSTS = int(hosts_cfg.get("total_hosts", NUM_ACCESS * HOSTS_PER_RACK))
 IP_PREFIX = hosts_cfg.get("ip_prefix", "10.0.0.")
 SUBNET_MASK = hosts_cfg.get("subnet_mask", "/24")
 HOST_RES = hosts_cfg.get("resources", {
-    "cpu_quota": 100000, "cpu_period": 100000, "cpu_shares": 1024, "mem_limit": "1024m", "memswap_limit": "2048m"
+    "cpus": 0.5, "cpu_quota": 50000, "cpu_period": 100000, "cpu_shares": 1024, "mem_limit": "1024m", "memswap_limit": "1024m"
 })
 
 INET_NODE = hosts_cfg.get("inet_node", {
@@ -139,7 +139,7 @@ INET_NODE = hosts_cfg.get("inet_node", {
     "mac": "00:00:00:00:00:99",
     "default_gw_dev": "inet-eth0",
     "resources": {
-        "cpu_quota": 100000, "cpu_period": 100000, "cpu_shares": 1024, "mem_limit": "1024m", "memswap_limit": "2048m"
+        "cpus": 0.5, "cpu_quota": 50000, "cpu_period": 100000, "cpu_shares": 1024, "mem_limit": "1024m", "memswap_limit": "1024m"
     }
 })
 INET_RES = INET_NODE.get("resources", HOST_RES)
@@ -320,7 +320,11 @@ def build_docker_dcn():
                 if intf.name != "lo" and PROXY_PORT_NAME not in intf.name:
                     sw.cmd(f"ethtool -K {intf.name} tso off gso off gro off 2>/dev/null || true")
 
-        for sw in access_switches + agg_switches:
+        # Áp dụng hàng đợi RED/ECN (K=30KB) đồng nhất trên cả 3 phân tầng Switch (Core, Aggregation, Access).
+        # Trước đây chỉ gắn trên Access + Aggregation nên khi xảy ra nghẽn cổ chai tại tầng Core-Agg (20 Mbps)
+        # hoặc Core-Inet (40 Mbps), các cổng của Core Switch (c1, c2) không đánh dấu cờ ECN (CE bit) và không
+        # báo cáo số liệu ecn_marked về queue_occupancy_ecn.csv cho tác tử định tuyến GAT+PPO.
+        for sw in core_switches + agg_switches + access_switches:
             for intf in sw.intfList():
                 if intf.name != "lo" and PROXY_PORT_NAME not in intf.name:
                     sw.cmd(

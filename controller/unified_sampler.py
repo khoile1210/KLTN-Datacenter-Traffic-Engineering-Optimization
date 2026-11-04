@@ -13,7 +13,9 @@ Chạy    : python controller/unified_sampler.py
 # ==============================================================================
 # 1. Standard library
 # ==============================================================================
+import ast
 import json
+import operator
 import os
 import random
 import re
@@ -87,39 +89,124 @@ class UnifiedCdfSampler:
         self._load_config()
         self._load_cdf_profiles()
 
-    def _resolve_val(self, val, default_val=None):
+    def _resolve_val(self, val, default_val=None, context=None):
         """
-        Tác dụng  : Giải mã giá trị tham chiếu hoặc ép kiểu số float.
-        Mô tả     : Hỗ trợ cú pháp tham chiếu 'ref:<file>#/<json_path>' để liên kết
-                    giá trị giữa các file cấu hình hoặc trả về float tương ứng.
-        Gọi bởi   : _load_config() khi đọc các tham số cấu hình.
-        Đầu vào   : val (Any) — Giá trị hoặc chuỗi tham chiếu cần giải mã.
-                    default_val (float/None) — Giá trị mặc định khi lỗi.
-        Đầu ra    : float/None — Giá trị số đã được giải mã hoặc mặc định.
+        Tác dụng  : Giải mã giá trị số, tham chiếu chéo 'ref:...' hoặc biểu thức toán học 'expr:...'.
+        Mô tả     : - Nếu là 'ref:<file>#/<json_path>', đọc tự động giá trị từ file JSON đích.
+                    - Nếu là 'expr:<math_formula>', tính toán biểu thức toán học an toàn qua cây
+                      cú pháp trừu tượng (AST) dựa trên từ điển biến context của khối cấu hình.
+        Gọi bởi   : _load_config() khi nạp và tính toán các tham số cấu hình động.
+        Đầu vào   : val (Any) — Giá trị, chuỗi tham chiếu 'ref:' hoặc biểu thức 'expr:'.
+                    default_val (float/None) — Giá trị dự phòng mặc định khi lỗi.
+                    context (dict/None) — Từ điển chứa các biến thành phần phục vụ tính 'expr:'.
+        Đầu ra    : float/None — Giá trị số thực đã giải mã hoặc tính toán.
         """
         if val is None:
             return default_val
         if isinstance(val, (int, float)):
             return float(val)
-        if isinstance(val, str) and val.startswith("ref:"):
-            try:
-                ref_part = val[4:]
-                file_part, path_part = ref_part.split("#", 1)
-                target_file = os.path.join(os.path.dirname(self.config_path), file_part)
-                if os.path.exists(target_file):
-                    with open(target_file, "r", encoding="utf-8") as tf:
-                        tdata = json.load(tf)
-                    keys = [k for k in path_part.split("/") if k]
-                    cur = tdata
-                    for k in keys:
-                        cur = cur[k]
-                    return float(cur)
-            except Exception as e:
-                print(f"[!] Lỗi giải mã tham chiếu '{val}': {e}. Dùng default: {default_val}")
+        if isinstance(val, str):
+            val_str = val.strip()
+            if val_str.startswith("ref:"):
+                try:
+                    ref_part = val_str[4:]
+                    file_part, path_part = ref_part.split("#", 1)
+                    target_file = os.path.join(os.path.dirname(self.config_path), file_part)
+                    if os.path.exists(target_file):
+                        with open(target_file, "r", encoding="utf-8") as tf:
+                            tdata = json.load(tf)
+                        keys = [k for k in path_part.split("/") if k]
+                        cur = tdata
+                        for k in keys:
+                            cur = cur[k]
+                        return float(cur)
+                except Exception as e:
+                    print(f"[!] Lỗi giải mã tham chiếu '{val}': {e}. Dùng default: {default_val}")
+                    return default_val
+            elif val_str.startswith("expr:"):
+                expr_str = val_str[5:].strip()
+                return self._eval_math_expr(expr_str, context or {}, default_val)
         try:
             return float(val)
         except (ValueError, TypeError):
             return default_val
+
+    def _eval_math_expr(self, expr_str, variables, default_val=None):
+        """
+        Tác dụng  : Tính toán biểu thức toán học động một cách an toàn qua AST (không dùng eval).
+        Mô tả     : Phân tích chuỗi công thức (hỗ trợ +, -, *, /, **, dấu ngoặc và tên biến
+                    trong khối JSON) để tính tự động các hệ số như alpha_elephant và D_arrival
+                    thay vì phải gán số cứng.
+        Gọi bởi   : _resolve_val() khi gặp chuỗi cấu hình bắt đầu bằng tiền tố 'expr:'.
+        Đầu vào   : expr_str (str) — Biểu thức toán học (vd: '(C_host_mbps + C_core_mbps) * ...').
+                    variables (dict) — Từ điển ánh xạ tên biến sang giá trị float đã giải mã.
+                    default_val (float/None) — Giá trị mặc định nếu công thức lỗi.
+        Đầu ra    : float/None — Kết quả tính toán biểu thức.
+        """
+        allowed_ops = {
+            ast.Add: operator.add,
+            ast.Sub: operator.sub,
+            ast.Mult: operator.mul,
+            ast.Div: operator.truediv,
+            ast.FloorDiv: operator.floordiv,
+            ast.Mod: operator.mod,
+            ast.Pow: operator.pow,
+            ast.USub: operator.neg,
+            ast.UAdd: operator.pos,
+        }
+
+        def _eval_node(node):
+            if isinstance(node, ast.Expression):
+                return _eval_node(node.body)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+                return float(node.value)
+            elif isinstance(node, ast.Num):
+                return float(node.n)
+            elif isinstance(node, ast.Name):
+                if node.id in variables:
+                    return float(variables[node.id])
+                raise KeyError(f"Biến '{node.id}' chưa được định nghĩa trong khối cấu hình")
+            elif isinstance(node, ast.BinOp) and type(node.op) in allowed_ops:
+                return allowed_ops[type(node.op)](_eval_node(node.left), _eval_node(node.right))
+            elif isinstance(node, ast.UnaryOp) and type(node.op) in allowed_ops:
+                return allowed_ops[type(node.op)](_eval_node(node.operand))
+            raise ValueError(f"Toán tử hoặc cú pháp không được hỗ trợ trong biểu thức: {ast.dump(node)}")
+
+        try:
+            tree = ast.parse(expr_str, mode="eval")
+            return float(_eval_node(tree))
+        except Exception as e:
+            print(f"[!] Lỗi tính biểu thức 'expr:{expr_str}': {e}. Dùng default: {default_val}")
+            return default_val
+
+    def _resolve_section(self, section_dict):
+        """
+        Tác dụng  : Giải mã tuần tự toàn bộ biến tham chiếu ('ref:') trước, sau đó tính các
+                    biểu thức ('expr:') trong cùng một khối cấu hình JSON.
+        Mô tả     : Bước 1 giải mã tất cả các khóa số hoặc 'ref:' vào từ điển context;
+                    Bước 2 dùng chính context đó để tính giá trị cho các khóa 'expr:'.
+        Gọi bởi   : _load_config().
+        Đầu vào   : section_dict (dict) — Khối cấu hình con từ traffic_config.json.
+        Đầu ra    : dict[str, float] — Từ điển các tham số đã được giải mã thành số thực.
+        """
+        resolved = {}
+        # Pha 1: Giải mã toàn bộ hằng số và tham chiếu 'ref:'
+        for k, v in section_dict.items():
+            if k == "note":
+                continue
+            if not (isinstance(v, str) and v.strip().startswith("expr:")):
+                val = self._resolve_val(v, default_val=None)
+                if val is not None:
+                    resolved[k] = val
+        # Pha 2: Tính toán các biểu thức toán học 'expr:' dựa trên các biến ở Pha 1
+        for k, v in section_dict.items():
+            if k == "note":
+                continue
+            if isinstance(v, str) and v.strip().startswith("expr:"):
+                val = self._resolve_val(v, default_val=None, context=resolved)
+                if val is not None:
+                    resolved[k] = val
+        return resolved
 
     def _load_config(self):
         """
@@ -136,17 +223,33 @@ class UnifiedCdfSampler:
         with open(self.config_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
 
-        # 1. Băng thông & Tỷ số scale alpha
+        # 1. Băng thông & Tỷ số co giãn kích thước luồng (Piecewise Flow Size Scaling):
+        #    - Giải mã băng thông 1 đường host-access thực nghiệm (C_host_mbps = 15 Mbps),
+        #      băng thông 1 đường host-access bài báo (C_paper_mbps = 10,000 Mbps), và biến
+        #      điều chỉnh biên độ luồng Voi (elephant_scale_factor = 16.0).
+        #    - Tính tự động hệ số alpha_elephant từ tỷ số 1-1 trên đường host-access nhân với
+        #      biến điều chỉnh: 'expr:(C_host_mbps / C_paper_mbps) * elephant_scale_factor' = 0.024.
         bw_cfg = cfg.get("bandwidth_scaling", {})
-        self.c_paper = self._resolve_val(bw_cfg.get("C_paper_mbps"), default_val=DEFAULT_C_PAPER_MBPS)
-        self.c_host = self._resolve_val(bw_cfg.get("C_host_mbps"), default_val=DEFAULT_C_HOST_MBPS)
-        self.alpha = self.c_host / self.c_paper
+        bw_resolved = self._resolve_section(bw_cfg)
+        self.c_paper = bw_resolved.get("C_paper_mbps", DEFAULT_C_PAPER_MBPS)
+        self.c_host = bw_resolved.get("C_host_mbps", DEFAULT_C_HOST_MBPS)
+        self.alpha_mice = bw_resolved.get("alpha_mice", 1.0)
+        self.alpha = bw_resolved.get("alpha_elephant", self.c_host / self.c_paper)
+        self.alpha_elephant = self.alpha
 
-        # 2. CPU & Hệ số giãn thời gian D_arrival
+        # 2. CPU & Hệ số giãn nhịp thời gian đến D_arrival (CPU Time Dilation):
+        #    - Giải mã số core CPU tham chiếu của 1 máy chủ bài báo (CPU_paper_cores = 16),
+        #      giới hạn CPU 1 container máy chủ (CPU_host_cores = 0.5) và biến điều chỉnh giãn nhịp
+        #      phát luồng (arrival_scale_factor = 0.25).
+        #    - Tính tự động hệ số giãn nhịp D_arrival từ tỷ số CPU 1-1 nhân với biến điều chỉnh:
+        #      'expr:(CPU_paper_cores / CPU_host_cores) * arrival_scale_factor' = (16.0 / 0.5) * 0.25 = 8.0.
         cpu_cfg = cfg.get("cpu_time_dilation", {})
-        self.cpu_host = self._resolve_val(cpu_cfg.get("CPU_host_cores"), default_val=DEFAULT_CPU_HOST_CORES)
-        self.cpu_paper = self._resolve_val(cpu_cfg.get("CPU_paper_cores"), default_val=DEFAULT_CPU_PAPER_CORES)
-        self.d_arrival = self.cpu_paper / self.cpu_host
+        cpu_resolved = self._resolve_section(cpu_cfg)
+        self.cpu_host = cpu_resolved.get("CPU_host_cores", DEFAULT_CPU_HOST_CORES)
+        self.cpu_paper = cpu_resolved.get("CPU_paper_cores", DEFAULT_CPU_PAPER_CORES)
+        # Nếu trong traffic_config.json có khai báo biểu thức hoặc giá trị D_arrival thì lấy kết quả
+        # đã tính từ biểu thức đó; nếu không khai báo thì fallback về tỷ số CPU_paper / CPU_host.
+        self.d_arrival = cpu_resolved.get("D_arrival", self.cpu_paper / self.cpu_host)
 
         # 3. Ngưỡng phân tách luồng
         th_cfg = cfg.get("flow_threshold", {})
@@ -247,11 +350,11 @@ class UnifiedCdfSampler:
         """
         if self.s_threshold is not None and self.s_threshold > 0:
             if s_paper <= self.s_threshold:
-                s_scaled = s_paper
+                s_scaled = s_paper * self.alpha_mice
             else:
-                s_scaled = self.s_threshold + (s_paper - self.s_threshold) * self.alpha
+                s_scaled = (self.s_threshold * self.alpha_mice) + (s_paper - self.s_threshold) * self.alpha_elephant
         else:
-            s_scaled = s_paper
+            s_scaled = s_paper * self.alpha_elephant
         return max(int(round(s_scaled)), MIN_FLOW_SIZE_BYTES)
 
     def sample_flow_size(self):

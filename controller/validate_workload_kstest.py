@@ -378,7 +378,7 @@ def main(argv=None):
 
     ax1.plot(fb_fs_val, fb_fs_cdf, label="Facebook Raw (10 Gbps gốc)",
              color="#7f8c8d", linestyle=":", linewidth=1.8, alpha=0.7)
-    ax1.plot(scaled_fb_fs_val, fb_fs_cdf, label=f"Facebook Target Scaled ({sampler.c_host:.0f} Mbps mục tiêu)",
+    ax1.plot(scaled_fb_fs_val, fb_fs_cdf, label=f"Facebook Target Scaled ({sampler.c_host:.0f} Mbps, α={sampler.alpha:.3f})",
              color="#e74c3c", linestyle="--", linewidth=2.5)
     ax1.plot(sort_exp_l7, ecdf_exp_l7, label=f"Completed Flows - L7 Payload (N={len(sort_exp_l7):,})",
              color="#2980b9", linestyle="-", linewidth=2.4)

@@ -27,12 +27,12 @@
       "dpid_base": "0000000000000020",
       "model": "Facebook 6-pack (FSW)",
       "resources": {
-        "cpus": 1.0,
-        "cpu_quota": 100000,
+        "cpus": 0.5,
+        "cpu_quota": 50000,
         "cpu_period": 100000,
         "cpu_shares": 1024,
         "mem_limit": "1024m",
-        "memswap_limit": "2048m",
+        "memswap_limit": "1024m",
         "hardware_buffer_mb": 12.0
       }
     },
@@ -42,12 +42,12 @@
       "dpid_base": "0000000000000010",
       "model": "Facebook 6-pack (CSW)",
       "resources": {
-        "cpus": 1.0,
-        "cpu_quota": 100000,
+        "cpus": 0.5,
+        "cpu_quota": 50000,
         "cpu_period": 100000,
         "cpu_shares": 1024,
         "mem_limit": "1024m",
-        "memswap_limit": "2048m",
+        "memswap_limit": "1024m",
         "hardware_buffer_mb": 12.0
       }
     },
@@ -57,12 +57,12 @@
       "dpid_base": "0000000000000000",
       "model": "Facebook Wedge 40 (ToR / RSW)",
       "resources": {
-        "cpus": 1.0,
-        "cpu_quota": 100000,
+        "cpus": 0.5,
+        "cpu_quota": 50000,
         "cpu_period": 100000,
         "cpu_shares": 1024,
         "mem_limit": "1024m",
-        "memswap_limit": "2048m",
+        "memswap_limit": "1024m",
         "hardware_buffer_mb": 12.0
       }
     }
@@ -84,10 +84,10 @@
   },
   "links": {
     "bandwidth_mbps": {
-      "core_inet": 200.0,
-      "core_agg": 200.0,
-      "agg_access": 100.0,
-      "access_host": 100.0
+      "core_inet": 40.0,
+      "core_agg": 20.0,
+      "agg_access": 15.0,
+      "access_host": 15.0
     },
     "delay": "1ms",
     "jitter": "0.1ms",
@@ -110,12 +110,12 @@
     "mac_prefix": "00:00:00:00",
     "mtu_bytes": 1500,
     "resources": {
-      "cpus": 1.0,
-      "cpu_quota": 100000,
+      "cpus": 0.5,
+      "cpu_quota": 50000,
       "cpu_period": 100000,
       "cpu_shares": 1024,
       "mem_limit": "1024m",
-      "memswap_limit": "2048m"
+      "memswap_limit": "1024m"
     },
     "inet_node": {
       "name": "inet",
@@ -123,12 +123,12 @@
       "mac": "00:00:00:00:00:99",
       "default_gw_dev": "inet-eth0",
       "resources": {
-        "cpus": 1.0,
-        "cpu_quota": 100000,
+        "cpus": 0.5,
+        "cpu_quota": 50000,
         "cpu_period": 100000,
         "cpu_shares": 1024,
         "mem_limit": "1024m",
-        "memswap_limit": "2048m"
+        "memswap_limit": "1024m"
       }
     }
   },

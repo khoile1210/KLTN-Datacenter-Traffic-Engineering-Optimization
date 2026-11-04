@@ -7,16 +7,21 @@
   "bandwidth_scaling": {
     "C_host_mbps": "ref:topology_config.json#/links/bandwidth_mbps/access_host",
     "C_paper_mbps": "ref:topology_config.json#/system_info/hardware_reference/server_nic_speed_mbps",
-    "note": "Tỷ số co giãn alpha = C_host / C_paper (tự động tính dựa trên giá trị tham chiếu từ topology_config.json)."
+    "elephant_scale_factor": 16.0,
+    "alpha_mice": "expr:C_host_mbps / C_host_mbps",
+    "alpha_elephant": "expr:(C_host_mbps / C_paper_mbps) * elephant_scale_factor",
+    "note": "Tỷ số 1-1 trên từng đường host-access (C_host_mbps / C_paper_mbps = 15 / 10000 = 0.0015) nhân với biến điều chỉnh biên độ luồng Voi (elephant_scale_factor = 16.0) để bù hiệu ứng nén quá mức khi hạ băng thông cổng xuống 15 Mbps => alpha_elephant = 0.024. Luồng Mice (<= 64KB) giữ nguyên 100% (alpha_mice = 1.0)."
   },
   "cpu_time_dilation": {
     "CPU_host_cores": "ref:topology_config.json#/hosts/resources/cpus",
     "CPU_paper_cores": "ref:topology_config.json#/system_info/hardware_reference/server_physical_cores",
-    "note": "Hệ số giãn nhịp D_arrival = CPU_paper / CPU_host (tự động đồng bộ số core cấp cho host từ topology_config.json)."
+    "arrival_scale_factor": 0.25,
+    "D_arrival": "expr:(CPU_paper_cores / CPU_host_cores) * arrival_scale_factor",
+    "note": "Tỷ số năng lực CPU 1-1 của từng máy chủ (CPU_paper_cores / CPU_host_cores = 16.0 / 0.5 = 32.0) nhân với biến điều chỉnh giãn nhịp (arrival_scale_factor = 0.25) => D_arrival = 8.0, vừa khóa trần an toàn 0.5 vCPU/container cho máy ảo 32 vCPU, vừa giữ nguyên nhịp phát luồng."
   },
   "flow_threshold": {
     "S_threshold_bytes": 65536,
-    "note": "Ngưỡng phân tách luồng Voi/Chuột chuẩn Presto (64 KB). Luồng <= 64KB giữ nguyên 100%, luồng > 64KB co giãn liên tục theo alpha = 0.01."
+    "note": "Ngưỡng phân tách luồng Voi/Chuột chuẩn Presto (64 KB). Luồng <= 64KB giữ nguyên 100%, luồng > 64KB co giãn liên tục theo biểu thức alpha_elephant."
   },
   "destination_locality": {
     "clustered": {
