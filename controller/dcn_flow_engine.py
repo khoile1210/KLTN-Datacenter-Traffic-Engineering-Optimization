@@ -87,25 +87,51 @@ def run_server(ports_str):
 
     def handle_incoming(conn):
         """
-        Tác dụng  : Tiếp nhận toàn bộ byte truyền qua socket TCP và gửi ACK.
-        Mô tả     : Đọc từng khối CHUNK_SIZE đến khi hết stream và gửi 1 byte ACK.
+        Tác dụng  : Tiếp nhận hoặc truyền phát dữ liệu qua socket TCP (hỗ trợ Push và Pull).
+        Mô tả     : Đọc phần đầu của luồng để phát hiện giao thức PULL (Server xả dữ liệu)
+                    hoặc PUSH thông thường (Server hứng dữ liệu và gửi 1-byte ACK).
         Gọi bởi   : serve_port() cho mỗi kết nối client mới.
         Đầu vào   : conn (socket.socket) — Socket kết nối từ client.
         Đầu ra    : None.
         """
         try:
-            total_rcv = 0
-            while True:
-                data = conn.recv(CHUNK_SIZE)
-                if not data:
-                    break
-                total_rcv += len(data)
-            # Gửi 1-byte ACK xác nhận đã nhận trọn vẹn luồng trước khi đóng
-            try:
-                conn.sendall(b"K")
-            except Exception:
-                # [CHANGED] Bỏ qua lỗi gửi byte ACK nếu client đã đóng socket trước
-                pass
+            first_chunk = conn.recv(CHUNK_SIZE)
+            if not first_chunk:
+                return
+
+            if first_chunk.startswith(b"PULL:"):
+                # Chế độ CLIENT-PULL: Client gửi yêu cầu kích thước, Server xả dữ liệu ngược lại
+                line, _, _ = first_chunk.partition(b"\n")
+                try:
+                    requested_bytes = int(line.split(b":")[1].strip())
+                except Exception:
+                    requested_bytes = 0
+
+                if requested_bytes > 0:
+                    dummy_chunk = b"Y" * min(CHUNK_SIZE, requested_bytes)
+                    rem = requested_bytes
+                    while rem > 0:
+                        send_size = min(len(dummy_chunk), rem)
+                        conn.sendall(dummy_chunk[:send_size])
+                        rem -= send_size
+                try:
+                    conn.shutdown(socket.SHUT_WR)
+                except Exception:
+                    pass
+            else:
+                # Chế độ CLIENT-PUSH thông thường: Client đẩy data sang, Server hứng
+                total_rcv = len(first_chunk)
+                while True:
+                    data = conn.recv(CHUNK_SIZE)
+                    if not data:
+                        break
+                    total_rcv += len(data)
+                # Gửi 1-byte ACK xác nhận đã nhận trọn vẹn luồng trước khi đóng
+                try:
+                    conn.sendall(b"K")
+                except Exception:
+                    # [CHANGED] Bỏ qua lỗi gửi byte ACK nếu client đã đóng socket trước
+                    pass
         except Exception:
             # [CHANGED] Bỏ qua lỗi stream dữ liệu socket bị gián đoạn giữa chừng
             pass
@@ -153,16 +179,18 @@ def run_server(ports_str):
         t.join()
 
 
-def run_client_tcp(dst_ip, dst_port, total_bytes, bind_ip=None):
+def run_client_tcp(dst_ip, dst_port, total_bytes, bind_ip=None, mode="push"):
     """
-    Tác dụng  : Kết nối TCP và gửi chính xác số byte yêu cầu tới server.
-    Mô tả     : Bật TCP_NODELAY, bind IP nguồn tùy chọn, gửi theo chunk
-                và đợi nhận byte ACK trước khi đóng socket hoàn tất.
+    Tác dụng  : Kết nối TCP và thực thi truyền tải chính xác số byte yêu cầu (hỗ trợ Push và Pull).
+    Mô tả     : Bật TCP_NODELAY, bind IP nguồn tùy chọn.
+                - Ở chế độ 'push': Client gửi total_bytes sang server và đợi 1-byte ACK.
+                - Ở chế độ 'pull': Client gửi bản tin yêu cầu PULL:{total_bytes}\n và hứng toàn bộ byte server xả về.
     Gọi bởi   : run_client().
     Đầu vào   : dst_ip (str) — Địa chỉ IP đích.
                 dst_port (int) — Cổng TCP đích.
-                total_bytes (int) — Tổng số byte cần gửi.
+                total_bytes (int) — Tổng số byte cần gửi/nhận.
                 bind_ip (str/None) — IP nguồn cần bind (nếu có).
+                mode (str) — Chế độ truyền ("push" hoặc "pull").
     Đầu ra    : None.
     """
     total_bytes = int(total_bytes)
@@ -184,24 +212,40 @@ def run_client_tcp(dst_ip, dst_port, total_bytes, bind_ip=None):
         s.connect((dst_ip, int(dst_port)))
         s.settimeout(TCP_TRANSFER_TIMEOUT_SEC)
 
-        dummy_chunk = b"X" * min(CHUNK_SIZE, total_bytes)
-        rem = total_bytes
+        if str(mode).lower() == "pull":
+            # [CHANGED] Cố định độ dài bản tin yêu cầu PULL đúng 16 bytes (PULL:0000000000\n)
+            # cho mọi quy mô luồng từ 1B đến 9GB để triệt tiêu 100% rò rỉ nhãn (Zero Target Leakage)
+            # trên đặc trưng sbytes/smeansz ở cửa sổ bắt sớm Sub-10ms, đồng thời không gọi
+            # shutdown(SHUT_WR) sớm nhằm tránh sinh gói FIN thứ 4 làm kích hoạt nhầm has_payload trước khi Server trả dữ liệu.
+            req_msg = f"PULL:{int(total_bytes):010d}\n".encode("utf-8")
+            s.sendall(req_msg)
+            # Hứng toàn bộ dữ liệu server xả về
+            total_rcv = 0
+            while True:
+                data = s.recv(CHUNK_SIZE)
+                if not data:
+                    break
+                total_rcv += len(data)
+        else:
+            # Chế độ PUSH thông thường: Client bơm dữ liệu sang Server
+            dummy_chunk = b"X" * min(CHUNK_SIZE, total_bytes)
+            rem = total_bytes
 
-        while rem > 0:
-            send_size = min(len(dummy_chunk), rem)
-            s.sendall(dummy_chunk[:send_size])
-            rem -= send_size
+            while rem > 0:
+                send_size = min(len(dummy_chunk), rem)
+                s.sendall(dummy_chunk[:send_size])
+                rem -= send_size
 
-        # Thông báo đóng chiều gửi để server gửi ACK
-        s.shutdown(socket.SHUT_WR)
+            # Thông báo đóng chiều gửi để server gửi ACK
+            s.shutdown(socket.SHUT_WR)
 
-        # Đợi ACK xác nhận
-        try:
-            s.settimeout(TCP_ACK_TIMEOUT_SEC)
-            s.recv(1)
-        except Exception:
-            # [CHANGED] Bỏ qua lỗi timeout chờ ACK nếu server không gửi phản hồi
-            pass
+            # Đợi ACK xác nhận
+            try:
+                s.settimeout(TCP_ACK_TIMEOUT_SEC)
+                s.recv(1)
+            except Exception:
+                # [CHANGED] Bỏ qua lỗi timeout chờ ACK nếu server không gửi phản hồi
+                pass
     except Exception:
         # [CHANGED] Bỏ qua lỗi kết nối socket hoặc gián đoạn truyền TCP phía client
         pass
@@ -262,9 +306,9 @@ def run_client_udp(dst_ip, dst_port, total_bytes, bind_ip=None):
             pass
 
 
-def run_client(dst_ip, dst_port, total_bytes, bind_ip=None, proto="tcp"):
+def run_client(dst_ip, dst_port, total_bytes, bind_ip=None, proto="tcp", mode="push"):
     """
-    Tác dụng  : Điều phối gửi luồng client theo giao thức TCP hoặc UDP.
+    Tác dụng  : Điều phối gửi luồng client theo giao thức TCP hoặc UDP (hỗ trợ Push và Pull).
     Mô tả     : Kiểm tra giao thức proto để ủy quyền cho hàm chuyên biệt.
     Gọi bởi   : main() khi cờ --client được chỉ định.
     Đầu vào   : dst_ip (str) — Địa chỉ IP máy đích.
@@ -272,12 +316,13 @@ def run_client(dst_ip, dst_port, total_bytes, bind_ip=None, proto="tcp"):
                 total_bytes (int) — Dung lượng byte cần truyền.
                 bind_ip (str/None) — Địa chỉ IP giao diện nguồn.
                 proto (str) — Giao thức ("tcp" hoặc "udp").
+                mode (str) — Chế độ truyền ("push" hoặc "pull").
     Đầu ra    : None.
     """
     if str(proto).lower() == "udp":
         run_client_udp(dst_ip, dst_port, total_bytes, bind_ip=bind_ip)
     else:
-        run_client_tcp(dst_ip, dst_port, total_bytes, bind_ip=bind_ip)
+        run_client_tcp(dst_ip, dst_port, total_bytes, bind_ip=bind_ip, mode=mode)
 
 
 def main():
@@ -296,6 +341,7 @@ def main():
     parser.add_argument("-b", "--bytes", type=int, default=DEFAULT_FLOW_BYTES, help="Kích thước luồng cần truyền (Bytes)")
     parser.add_argument("-B", "--bind", default=None, help="Địa chỉ IP nguồn bind")
     parser.add_argument("--proto", choices=["tcp", "udp"], default="tcp", help="Giao thức truyền (tcp hoặc udp)")
+    parser.add_argument("--mode", choices=["push", "pull"], default="push", help="Chế độ truyền luồng: push (mặc định) hoặc pull")
 
     args = parser.parse_args()
 
@@ -306,7 +352,7 @@ def main():
             print("[!] Thiếu tham số --dest cho client!")
             sys.exit(1)
         port = int(args.ports.split(",")[0])
-        run_client(args.dest, port, args.bytes, bind_ip=args.bind, proto=args.proto)
+        run_client(args.dest, port, args.bytes, bind_ip=args.bind, proto=args.proto, mode=args.mode)
     else:
         parser.print_help()
 

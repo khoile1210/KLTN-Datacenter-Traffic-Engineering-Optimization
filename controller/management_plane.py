@@ -29,12 +29,14 @@ Chạy    : python controller/management_plane.py
 # 1. Standard library
 import json
 import os
+import queue
 import re
 import socket
 import subprocess
 import sys
 import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
@@ -44,6 +46,11 @@ import numpy as np
 import pandas as pd
 import psutil
 import requests
+
+try:
+    import zmq
+except ImportError:
+    zmq = None
 
 # 3. Project-local
 # Tích hợp hạ tầng eBPF / XDP High-Resolution Telemetry Engine
@@ -78,6 +85,7 @@ os.makedirs(RESULTS_DIR, exist_ok=True)
 # 1. Các tệp tin kết quả xuất ra (Phân tách Luồng Hoàn tất và Dữ liệu Viễn trắc)
 OUTPUT_FLOW_CSV = os.path.join(RESULTS_DIR, "traffic_flow_dataset_with_paths.csv")
 OUTPUT_COMPLETED_FLOW_CSV = os.path.join(RESULTS_DIR, "completed_flows_dataset.csv")
+OUTPUT_EARLY_LABELED_CSV = os.path.join(RESULTS_DIR, "early_8ms_labeled_dataset.csv")
 OUTPUT_RUN_MANIFEST = os.path.join(RESULTS_DIR, "run_manifest.json")
 OUTPUT_DEVICE_CSV = os.path.join(RESULTS_DIR, "device_resource_utilization.csv")
 OUTPUT_HEALTH_CSV = os.path.join(RESULTS_DIR, "system_and_network_health.csv")
@@ -95,7 +103,31 @@ FLOW_CSV_HEADERS = [
     "Sload", "Dload", "smeansz", "dmeansz", "Ratio",
     "hop_count", "path", "label",
     "src_host", "dst_host", "locality", "pkt_rate", "byte_rate",
-    "timestamp_epoch_ms", "record_source", "duration_source", "is_completed"
+    "timestamp_epoch_ms", "record_source", "duration_source", "is_completed",
+    "start_time_epoch"
+]
+
+# Danh sách 21 trường viễn trắc vi mô (0-8ms) & tăng trưởng đuôi (~23ms) cho Kiến trúc Dual-Scale
+DUAL_SCALE_TELEMETRY_COLS = [
+    "iat_mean_us", "iat_std_us", "iat_max_us", "syn_ack_rtt_ms",
+    "bytes_w1_4ms", "bytes_w2_4ms", "pkts_w1_4ms", "pkts_w2_4ms",
+    "psh_count", "fin_rst_seen", "tcp_rwnd_init", "pkt_size_std", "non_mss_data_pkts",
+    "delta_bytes_tail", "delta_pkts_tail", "tail_dur",
+    "tail_byte_rate", "tail_pkt_rate", "acc_beat2_vs_beat1",
+    "is_stalled_tail", "tail_finished_early"
+]
+
+# Bộ 1c: Dataset huấn luyện AI Classifier (Đặc trưng Dual-Scale 0-8ms + ~23ms & Gán nhãn Ground-Truth)
+EARLY_LABELED_CSV_HEADERS = [
+    "timestamp", "flow_instance_id", "src_ip", "dst_ip", "src_port", "dst_port", "protocol",
+    "dur", "sbytes", "dbytes", "Spkts", "Dpkts",
+    "Sload", "Dload", "smeansz", "dmeansz", "Ratio",
+    "pkt_rate", "byte_rate",
+] + DUAL_SCALE_TELEMETRY_COLS + [
+    "hop_count", "path", "src_host", "dst_host", "locality",
+    "label", "final_sbytes", "final_dbytes", "final_dur",
+    "timestamp_epoch_ms", "record_source",
+    "start_time_epoch"
 ]
 
 # Bộ 2: Giám sát tài nguyên thiết bị (Switch & Host Containers)
@@ -139,7 +171,9 @@ def parse_action_helper(act):
     """
     Tác dụng  : Bóc tách loại hành động (Action Type) và giá trị tương ứng.
     Mô tả     : Hỗ trợ bóc tách linh hoạt Action cả dạng Dict lẫn dạng String
-                như 'OUTPUT:port' hoặc 'GROUP:group_id'.
+                như 'OUTPUT:port' hoặc 'GROUP:group_id'. Phòng thủ triệt để với
+                cổng logic ảo OpenFlow (CONTROLLER, LOCAL, IN_PORT, etc.) để không
+                bao giờ ném lỗi ValueError int() làm crash tiến trình Management Plane.
     Gọi bởi   : determine_active_out_port(), trace_full_path().
     Đầu vào   : act (dict | str) — Cấu trúc dữ liệu action của OpenFlow rule.
     Đầu ra    : tuple (str | None, int | None) — (action_type, port_hoặc_group_id).
@@ -147,14 +181,42 @@ def parse_action_helper(act):
     if isinstance(act, dict):
         act_type = str(act.get("type", "")).upper()
         if act_type == "OUTPUT":
-            return "OUTPUT", int(act.get("port", 0))
+            port_raw = act.get("port")
+            try:
+                p_val = int(port_raw)
+                # Chỉ coi là cổng chuyển tiếp hợp lệ nếu < 0xFFFFFF00 (loại trừ OFPP_CONTROLLER = 0xfffffffd)
+                if 0 < p_val < 0xFFFFFF00:
+                    return "OUTPUT", p_val
+                return "OUTPUT", None
+            except (ValueError, TypeError):
+                # port là 'CONTROLLER', 'LOCAL', None, v.v.
+                return "OUTPUT", None
         elif act_type == "GROUP":
-            return "GROUP", int(act.get("group_id", 0))
+            gid_raw = act.get("group_id")
+            try:
+                return "GROUP", int(gid_raw)
+            except (ValueError, TypeError):
+                return "GROUP", None
     elif isinstance(act, str):
-        if "OUTPUT:" in act:
-            return "OUTPUT", int(act.split(":")[1])
-        elif "GROUP:" in act:
-            return "GROUP", int(act.split(":")[1])
+        act_clean = act.strip().upper()
+        if act_clean.startswith("OUTPUT:"):
+            parts = act.split(":")
+            if len(parts) >= 2:
+                try:
+                    p_val = int(parts[1].strip())
+                    if 0 < p_val < 0xFFFFFF00:
+                        return "OUTPUT", p_val
+                    return "OUTPUT", None
+                except (ValueError, TypeError):
+                    # Cổng là 'CONTROLLER', 'LOCAL', 'IN_PORT', v.v.
+                    return "OUTPUT", None
+        elif act_clean.startswith("GROUP:"):
+            parts = act.split(":")
+            if len(parts) >= 2:
+                try:
+                    return "GROUP", int(parts[1].strip())
+                except (ValueError, TypeError):
+                    return "GROUP", None
     return None, None
 
 
@@ -349,16 +411,28 @@ class OVSQueueTelemetryCollectorThread(threading.Thread):
                     if not dev or dev == "lo":
                         continue
                     kind = entry.get("kind", "")
-                    backlog_b = entry.get("backlog", 0)
-                    qlen = entry.get("qlen", 0)
-                    drops = entry.get("drops", 0)
-                    overlimits = entry.get("overlimits", 0)
+                    backlog_b = int(entry.get("backlog", 0) or 0)
+                    qlen = int(entry.get("qlen", 0) or 0)
+                    drops = int(entry.get("drops", 0) or 0)
+                    overlimits = int(entry.get("overlimits", 0) or 0)
 
-                    # Trích xuất số gói ECN marked từ RED / ECN options nếu có
-                    ecn_marked = 0
+                    # [CHANGED] Trích xuất đầy đủ số gói ECN marked từ cả cấp root của entry lẫn options của qdisc RED
                     options = entry.get("options", {})
+                    opt_marked = 0
                     if isinstance(options, dict):
-                        ecn_marked = options.get("marked", 0)
+                        opt_marked = (
+                            options.get("marked")
+                            or options.get("early")
+                            or options.get("ecn_mark")
+                            or 0
+                        )
+                    ecn_marked = int(
+                        opt_marked
+                        or entry.get("marked")
+                        or entry.get("early")
+                        or entry.get("ecn_mark")
+                        or 0
+                    )
 
                     rec = {
                         "timestamp": now_str,
@@ -372,7 +446,21 @@ class OVSQueueTelemetryCollectorThread(threading.Thread):
                         "overlimits": overlimits
                     }
                     records.append(rec)
-                    parsed_stats[dev] = rec
+
+                    # [CHANGED] Gộp thông minh các tầng qdisc (htb -> netem -> red) trên cùng một cổng dev
+                    # để bảo toàn đồng thời cả ecn_marked của RED và backlog_bytes/overlimits của HTB/netem
+                    prev_dev = parsed_stats.get(dev)
+                    if prev_dev is None:
+                        parsed_stats[dev] = dict(rec)
+                    else:
+                        if kind == "red":
+                            prev_dev["qdisc_kind"] = "red"
+                        prev_dev["backlog_bytes"] = max(int(prev_dev.get("backlog_bytes", 0)), backlog_b)
+                        prev_dev["backlog_packets"] = max(int(prev_dev.get("backlog_packets", 0)), qlen)
+                        prev_dev["qlen"] = max(int(prev_dev.get("qlen", 0)), qlen)
+                        prev_dev["drops"] = max(int(prev_dev.get("drops", 0)), drops)
+                        prev_dev["ecn_marked"] = max(int(prev_dev.get("ecn_marked", 0)), ecn_marked)
+                        prev_dev["overlimits"] = max(int(prev_dev.get("overlimits", 0)), overlimits)
 
                 if records:
                     with self.lock:
@@ -420,23 +508,106 @@ class BiFlowStitcher:
     - Xuất bản ghi 1-1 ghép sẵn cho mô hình AI Bắt sớm (Zero Target Leakage).
     - TTL Sweeper: Tự động dọn dẹp các luồng đơn chiều (UDP) sau 3.0 giây, triệt tiêu 100% rò rỉ bộ nhớ.
     """
-    def __init__(self, ttl_sec=3.0, s_threshold_bytes=65536):
+    def __init__(self, ttl_sec=3.0, s_threshold_bytes=65536, min_elephant_dur_sec=0.020):
         """
         Tác dụng  : Khởi tạo cỗ máy ghép cặp luồng hai chiều bất đồng bộ.
         Mô tả     : Thiết lập TTL dọn luồng đơn hướng, ngưỡng byte Voi/Chuột,
+                    ngưỡng thời lượng tối thiểu luồng Voi (chống Microburst),
                     các cấu trúc dữ liệu hàng đợi và khóa threading Lock.
         Gọi bởi   : ComprehensiveManagementPlane.__init__().
         Đầu vào   : ttl_sec (float) — Thời hạn lưu giữ luồng đơn hướng (giây).
                     s_threshold_bytes (int) — Ngưỡng byte phân loại luồng Voi.
+                    min_elephant_dur_sec (float) — Ngưỡng thời lượng tối thiểu luồng Voi (giây, mặc định 0.020s).
         Đầu ra    : None.
         """
         self.ttl_sec = ttl_sec
         self.s_threshold_bytes = s_threshold_bytes
+        self.min_elephant_dur_sec = float(min_elephant_dur_sec)
         self.pending = {}  # canonical_key -> (event_dict, timestamp)
         self.committed = []
+        self.early_snapshots = {}  # canonical_key -> dict(early_dict)
+        self.committed_early_labeled = []
         self.known_initiators = {}  # canonical_key -> dict(flow_instance_id, src_ip, dst_ip, src_port, dst_port, proto, t_birth)
         self.early_counters = {}    # canonical_key -> (sbytes, dbytes, Spkts, Dpkts)
         self.lock = threading.Lock()
+
+    def drain_early_labeled(self):
+        """
+        Tác dụng  : Rút toàn bộ bản ghi luồng 8ms đã được gán nhãn Ground-Truth ra khỏi bộ đệm.
+        Mô tả     : Trả về các mẫu huấn luyện cho AI Classifier (đặc trưng đo tại 8ms, nhãn gán khi kết thúc luồng).
+        Gọi bởi   : ComprehensiveManagementPlane.collect_and_save_all().
+        Đầu vào   : Không có.
+        Đầu ra    : list[dict] — Danh sách bản ghi 8ms đã có nhãn.
+        """
+        with self.lock:
+            recs = self.committed_early_labeled
+            self.committed_early_labeled = []
+            return recs
+
+    def _create_early_labeled_record(self, early_snap, flow_id, final_sbytes, final_dbytes, final_dur):
+        """Tạo bản ghi đặc trưng 8ms kèm nhãn Ground-Truth để huấn luyện AI Classifier."""
+        if not early_snap:
+            return None
+        dur_e = max(float(early_snap.get("dur", 0.008)), 1e-6)
+        sb_e = int(early_snap.get("sbytes", 0))
+        db_e = int(early_snap.get("dbytes", 0))
+        sp_e = max(int(early_snap.get("Spkts", 1)), 1 if sb_e > 0 else 0)
+        dp_e = int(early_snap.get("Dpkts", 0))
+        eps = 1e-6
+
+        sload = round(sb_e / dur_e, 2)
+        dload = round(db_e / dur_e, 2)
+        smeansz = round(sb_e / max(sp_e, 1), 2)
+        dmeansz = round(db_e / max(dp_e, 1), 2)
+        ratio = round(sb_e / (db_e + eps), 4)
+        pkt_rate = round((sp_e + dp_e) / dur_e, 2)
+        byte_rate = round((sb_e + db_e) / dur_e, 2)
+
+        # Gán nhãn Ground-Truth: 0 nếu max(final_sbytes, final_dbytes) >= S_threshold_bytes (64KB) VÀ final_dur > min_elephant_dur_sec (0.020s), ngược lại 1
+        # Hỗ trợ cả Client-Push (Upload: final_sbytes lớn) và Client-Pull (Download: final_dbytes lớn)
+        # Các luồng >= 64KB nhưng hoàn thành trong <= 20ms là Microburst (ChameleMon SIGCOMM 2023 / RFC 8257) được phân loại là Chuột (MiceFlow nhãn 1)
+        s_th = int(self.s_threshold_bytes or 65536)
+        min_dur = float(getattr(self, "min_elephant_dur_sec", 0.020) or 0.020)
+        sb_final = int(final_sbytes or 0)
+        db_final = int(final_dbytes or 0)
+        is_ele = 0 if (max(sb_final, db_final) >= s_th and float(final_dur or 0.0) > min_dur) else 1
+
+        rec = {
+            "timestamp": early_snap.get("timestamp_str"),
+            "flow_instance_id": flow_id,
+            "src_ip": early_snap.get("src_ip"),
+            "dst_ip": early_snap.get("dst_ip"),
+            "src_port": early_snap.get("src_port"),
+            "dst_port": early_snap.get("dst_port"),
+            "protocol": early_snap.get("protocol"),
+            "dur": round(dur_e, 6),
+            "sbytes": sb_e,
+            "dbytes": db_e,
+            "Spkts": sp_e,
+            "Dpkts": dp_e,
+            "Sload": sload,
+            "Dload": dload,
+            "smeansz": smeansz,
+            "dmeansz": dmeansz,
+            "Ratio": ratio,
+            "pkt_rate": pkt_rate,
+            "byte_rate": byte_rate,
+            "hop_count": 0,
+            "path": "",
+            "src_host": "",
+            "dst_host": "",
+            "locality": "",
+            "label": is_ele,
+            "final_sbytes": int(final_sbytes),
+            "final_dbytes": int(final_dbytes),
+            "final_dur": round(float(final_dur), 4),
+            "timestamp_epoch_ms": early_snap.get("timestamp_epoch_ms"),
+            "record_source": early_snap.get("record_source", "early_probe_sub10ms"),
+            "start_time_epoch": round(float(early_snap.get("start_time_epoch") or early_snap.get("t_birth") or (float(early_snap.get("timestamp_epoch_ms", 0))/1000.0)), 6)
+        }
+        for col in DUAL_SCALE_TELEMETRY_COLS:
+            rec[col] = early_snap.get(col, 0)
+        return rec
 
     def make_canonical_key(self, s_ip, s_pt, d_ip, d_pt, proto):
         """
@@ -506,12 +677,20 @@ class BiFlowStitcher:
             t_str = event.get("timestamp_str") or datetime.fromtimestamp(e_ms / 1000.0).strftime("%Y-%m-%d %H:%M:%S.%f")
 
             flow_id = event.get("flow_instance_id") or f"flow_{s_ip}_{s_pt}_{d_ip}_{d_pt}_{proto}_{e_ms}"
-            dur_early = max(float(event.get("dur", 0.008)), 0.001)
+            dur_early = max(float(event.get("dur", 0.008)), 1e-5)
             Spkts = max(int(event.get("Spkts", 1)), 1 if sbytes > 0 else 0)
             Dpkts = int(event.get("Dpkts", 0))
 
             tot_pkts = Spkts + Dpkts
             rec_source = event.get("record_source") or ("early_probe_sub10ms" if (dur_early <= 0.010 or tot_pkts <= 10) else "early_probe_extended")
+
+            # [DEFENSIVE] Trích xuất mốc sinh luồng t_birth thực tế ở độ phân giải Microsecond
+            t_birth = float(
+                event.get("start_time_epoch")
+                or event.get("t_birth")
+                or event.get("timestamps_envelope", {}).get("t0_packet_in")
+                or max(0.0, e_ms / 1000.0 - dur_early)
+            )
 
             with self.lock:
                 # Khóa cố định chiều Initiator (Client -> Server)
@@ -522,7 +701,8 @@ class BiFlowStitcher:
                     "src_port": s_pt,
                     "dst_port": d_pt,
                     "proto": proto,
-                    "t_birth": now_ts
+                    "t_birth": t_birth,
+                    "start_time_epoch": t_birth
                 }
                 # Lưu mốc counter cho Poller kẹp đơn điệu chống sụt giảm byte
                 self.early_counters[c_key] = (sbytes, dbytes, Spkts, Dpkts)
@@ -543,9 +723,15 @@ class BiFlowStitcher:
                     "duration_source": "hardware_early_probe",
                     "is_completed": 0,
                     "timestamp_epoch_ms": e_ms,
-                    "timestamp_str": t_str
+                    "timestamp_str": t_str,
+                    "start_time_epoch": round(t_birth, 6)
                 }
+                for col in DUAL_SCALE_TELEMETRY_COLS:
+                    early_dict[col] = event.get(col, 0)
                 self.committed.append(early_dict)
+                # Lưu snapshot đặc trưng viễn trắc đầu tiên có payload để gán nhãn hậu nghiệm khi luồng kết thúc (First-Payload Snapshot Lock)
+                if c_key not in self.early_snapshots:
+                    self.early_snapshots[c_key] = dict(early_dict)
             return
 
         s_ip = event.get("src_ip")
@@ -565,13 +751,14 @@ class BiFlowStitcher:
                 e2 = event
 
                 init_info = self.known_initiators.get(c_key)
+                svc_ports = (5201, 5202, 5203, 5204, 9999)
                 if init_info:
                     fwd_ip = init_info["src_ip"]
                     bwd_ip = init_info["dst_ip"]
                     fwd_pt = init_info["src_port"]
                     bwd_pt = init_info["dst_port"]
                     flow_id = init_info["flow_instance_id"]
-                    if e1["src_ip"] == fwd_ip and e1.get("src_port", 0) == fwd_pt:
+                    if e1["src_ip"] == fwd_ip and int(e1.get("src_port", 0)) == int(fwd_pt):
                         sbytes = e1["bytes"]
                         Spkts = e1["pkts"]
                         dbytes = e2["bytes"]
@@ -582,21 +769,43 @@ class BiFlowStitcher:
                         dbytes = e1["bytes"]
                         Dpkts = e1["pkts"]
                 else:
-                    if e1.get("bytes", 0) >= e2.get("bytes", 0):
-                        fwd_ip, bwd_ip = e1["src_ip"], e1["dst_ip"]
-                        fwd_pt, bwd_pt = e1["src_port"], e1["dst_port"]
-                        sbytes = e1["bytes"]
-                        dbytes = e2["bytes"]
-                        Spkts = e1["pkts"]
-                        Dpkts = e2["pkts"]
+                    # [CHANGED] Khóa chặt chiều Client-Initiator cho cả luồng Push và Pull khi vắng mặt known_initiators:
+                    # Lớp 1: Ưu tiên đọc orig_src_ip / orig_src_port đính kèm trực tiếp từ installed_biflows của Ryu Controller.
+                    # Lớp 2: Đối chiếu cổng dịch vụ DCN (5201..5204, 9999) — đầu có cổng ephemeral là Client (fwd_ip).
+                    # Lớp 3: Chỉ khi cả 2 lớp trên bất phân định mới fallback theo dung lượng bytes.
+                    orig_s_ip = e1.get("orig_src_ip") or e2.get("orig_src_ip")
+                    orig_s_pt = int(e1.get("orig_src_port") or e2.get("orig_src_port") or 0)
+                    e1_s_pt = int(e1.get("src_port", 0))
+                    e1_d_pt = int(e1.get("dst_port", 0))
+
+                    if orig_s_ip and orig_s_pt > 0 and (
+                        (e1["src_ip"] == orig_s_ip and e1_s_pt == orig_s_pt)
+                        or (e2["src_ip"] == orig_s_ip and int(e2.get("src_port", 0)) == orig_s_pt)
+                    ):
+                        if e1["src_ip"] == orig_s_ip and e1_s_pt == orig_s_pt:
+                            fwd_e, bwd_e = e1, e2
+                        else:
+                            fwd_e, bwd_e = e2, e1
+                    elif e1_d_pt in svc_ports and e1_s_pt not in svc_ports:
+                        fwd_e, bwd_e = e1, e2
+                    elif e1_s_pt in svc_ports and e1_d_pt not in svc_ports:
+                        fwd_e, bwd_e = e2, e1
+                    elif e1.get("bytes", 0) >= e2.get("bytes", 0):
+                        fwd_e, bwd_e = e1, e2
                     else:
-                        fwd_ip, bwd_ip = e2["src_ip"], e2["dst_ip"]
-                        fwd_pt, bwd_pt = e2["src_port"], e2["dst_port"]
-                        sbytes = e2["bytes"]
-                        dbytes = e1["bytes"]
-                        Spkts = e2["pkts"]
-                        Dpkts = e1["pkts"]
-                    flow_id = e1.get("flow_instance_id") or e2.get("flow_instance_id") or f"flow_{min(s_ip,d_ip)}_{min(s_pt,d_pt)}_{max(s_ip,d_ip)}_{max(s_pt,d_pt)}_{proto}_{int(now_ts*1000)}"
+                        fwd_e, bwd_e = e2, e1
+
+                    fwd_ip, bwd_ip = fwd_e["src_ip"], fwd_e["dst_ip"]
+                    fwd_pt, bwd_pt = fwd_e["src_port"], fwd_e["dst_port"]
+                    sbytes = fwd_e["bytes"]
+                    dbytes = bwd_e["bytes"]
+                    Spkts = fwd_e["pkts"]
+                    Dpkts = bwd_e["pkts"]
+                    flow_id = (
+                        fwd_e.get("flow_instance_id")
+                        or bwd_e.get("flow_instance_id")
+                        or f"flow_{fwd_ip}_{fwd_pt}_{bwd_ip}_{bwd_pt}_{proto}_{int(now_ts*1000)}"
+                    )
 
                 dur = max(e1.get("dur", 0.0), e2.get("dur", 0.0))
 
@@ -631,6 +840,17 @@ class BiFlowStitcher:
                 if sbytes == 0 and dbytes == 0:
                     return
 
+                # [DEFENSIVE] Trích xuất mốc sinh luồng t_birth thực tế từ Controller (ưu tiên start_time_epoch > t_birth > known_initiators)
+                t_birth_final = float(
+                    e1.get("start_time_epoch")
+                    or e2.get("start_time_epoch")
+                    or e1.get("t_birth")
+                    or e2.get("t_birth")
+                    or (init_info.get("start_time_epoch") if init_info else None)
+                    or (init_info.get("t_birth") if init_info else None)
+                    or max(0.0, timestamp_epoch_ms / 1000.0 - dur)
+                )
+
                 rec_source = "flow_removed_push_unilateral" if dbytes == 0 else "flow_removed_push"
                 self.committed.append({
                     "flow_instance_id": flow_id,
@@ -649,8 +869,16 @@ class BiFlowStitcher:
                     "duration_source": "hardware_flow_removed",
                     "is_completed": 1,
                     "timestamp_epoch_ms": timestamp_epoch_ms,
-                    "timestamp_str": timestamp_str
+                    "timestamp_str": timestamp_str,
+                    "start_time_epoch": round(t_birth_final, 6)
                 })
+
+                # Ghép đặc trưng 8ms đã lưu với kết quả thực tế cuối đời luồng để tạo Dataset huấn luyện AI
+                early_snap = self.early_snapshots.pop(c_key, None)
+                if early_snap:
+                    labeled_rec = self._create_early_labeled_record(early_snap, flow_id, sbytes, dbytes, dur)
+                    if labeled_rec:
+                        self.committed_early_labeled.append(labeled_rec)
             else:
                 self.pending[c_key] = (event, now_ts)
 
@@ -683,6 +911,7 @@ class BiFlowStitcher:
                 proto = e["proto"]
                 c_key = self.make_canonical_key(s_ip, s_pt, d_ip, d_pt, proto)
                 init_info = self.known_initiators.get(c_key)
+                svc_ports = (5201, 5202, 5203, 5204, 9999)
                 if init_info:
                     fwd_ip = init_info["src_ip"]
                     bwd_ip = init_info["dst_ip"]
@@ -690,13 +919,41 @@ class BiFlowStitcher:
                     bwd_pt = init_info["dst_port"]
                     flow_id = init_info["flow_instance_id"]
                 else:
-                    fwd_ip = s_ip
-                    bwd_ip = d_ip
-                    fwd_pt = s_pt
-                    bwd_pt = d_pt
-                    flow_id = e.get("flow_instance_id") or f"flow_{min(s_ip,d_ip)}_{min(s_pt,d_pt)}_{max(s_ip,d_ip)}_{max(s_pt,d_pt)}_{proto}_{e_ms}"
+                    # [CHANGED] Bảo toàn khóa chiều Client-Initiator cho cả luồng đơn hướng quá hạn TTL
+                    orig_s_ip = e.get("orig_src_ip")
+                    orig_s_pt = int(e.get("orig_src_port") or 0)
+                    orig_d_ip = e.get("orig_dst_ip")
+                    orig_d_pt = int(e.get("orig_dst_port") or 0)
+                    if orig_s_ip and orig_d_ip and orig_s_pt > 0 and orig_d_pt > 0:
+                        fwd_ip, bwd_ip = orig_s_ip, orig_d_ip
+                        fwd_pt, bwd_pt = orig_s_pt, orig_d_pt
+                    elif int(s_pt) in svc_ports and int(d_pt) not in svc_ports:
+                        fwd_ip, bwd_ip = d_ip, s_ip
+                        fwd_pt, bwd_pt = d_pt, s_pt
+                    else:
+                        fwd_ip, bwd_ip = s_ip, d_ip
+                        fwd_pt, bwd_pt = s_pt, d_pt
+                    flow_id = e.get("flow_instance_id") or f"flow_{fwd_ip}_{fwd_pt}_{bwd_ip}_{bwd_pt}_{proto}_{e_ms}"
 
-                sbytes = e.get("bytes", 0)
+                if s_ip == fwd_ip and int(s_pt) == int(fwd_pt):
+                    sbytes = int(e.get("bytes", 0))
+                    dbytes = 0
+                    spkts_uni = int(e.get("pkts", 1))
+                    dpkts_uni = 0
+                else:
+                    sbytes = 0
+                    dbytes = int(e.get("bytes", 0))
+                    spkts_uni = 0
+                    dpkts_uni = int(e.get("pkts", 1))
+
+                # [DEFENSIVE] Trích xuất mốc sinh luồng cho luồng đơn hướng kết thúc quá hạn TTL
+                t_birth_uni = float(
+                    e.get("start_time_epoch")
+                    or e.get("t_birth")
+                    or (init_info.get("start_time_epoch") if init_info else None)
+                    or (init_info.get("t_birth") if init_info else None)
+                    or max(0.0, e_ms / 1000.0 - float(e.get("dur", 0.001)))
+                )
 
                 self.committed.append({
                     "flow_instance_id": flow_id,
@@ -707,16 +964,29 @@ class BiFlowStitcher:
                     "protocol": proto,
                     "dur": e.get("dur", 0.001),
                     "sbytes": sbytes,
-                    "dbytes": 0,
-                    "Spkts": e.get("pkts", 1),
-                    "Dpkts": 0,
+                    "dbytes": dbytes,
+                    "Spkts": spkts_uni,
+                    "Dpkts": dpkts_uni,
                     "label": -1,  # Bảo toàn dữ liệu viễn trắc thô (gán nhãn thực hiện ở giai đoạn chuẩn hóa WP09)
                     "record_source": "flow_removed_push_unilateral",
                     "duration_source": "hardware_flow_removed",
                     "is_completed": 1,
                     "timestamp_epoch_ms": e_ms,
-                    "timestamp_str": e.get("timestamp_str") or datetime.fromtimestamp(e_ms / 1000.0).strftime("%Y-%m-%d %H:%M:%S.%f")
+                    "timestamp_str": e.get("timestamp_str") or datetime.fromtimestamp(e_ms / 1000.0).strftime("%Y-%m-%d %H:%M:%S.%f"),
+                    "start_time_epoch": round(t_birth_uni, 6)
                 })
+
+                # Ghép đặc trưng 8ms cho luồng đơn hướng kết thúc quá hạn TTL
+                early_snap = self.early_snapshots.pop(c_key, None)
+                if early_snap:
+                    labeled_rec = self._create_early_labeled_record(early_snap, flow_id, sbytes, dbytes, e.get("dur", 0.001))
+                    if labeled_rec:
+                        self.committed_early_labeled.append(labeled_rec)
+
+            # Dọn dẹp các snapshot 8ms quá hạn 15 phút nếu luồng không bao giờ đóng
+            stale_early = [k for k, v in self.early_snapshots.items() if (now_ts - (v.get("timestamp_epoch_ms", 0) / 1000.0)) > 900]
+            for k in stale_early:
+                self.early_snapshots.pop(k, None)
 
     def drain_committed(self):
         """
@@ -733,37 +1003,497 @@ class BiFlowStitcher:
             return records
 
 
+class ZmqAiBridgeClient:
+    """
+    Cầu nối ZeroMQ tốc độ cao tại Management Plane (Máy A) giao tiếp với AI Server (Máy B).
+    - Hỗ trợ ZeroMQ (pyzmq) chuẩn REQ/REP ở cổng TCP:5555 và tự động fallback sang
+      Persistent TCP NDJSON nếu môi trường chưa cài đặt pyzmq.
+    - Hỗ trợ cơ chế Fail-Open: Nếu Máy B quá tải hoặc đứt kết nối (> timeout_ms),
+      mạng tự động giữ nguyên định tuyến ECMP mặc định tại Data Plane mà không làm gián đoạn luồng.
+    - Kết nối trực tiếp tới cổng nội bộ 6655 của controller.py để đẩy lệnh STEER_DECISION_REP.
+    """
+    def __init__(
+        self,
+        ai_endpoint="tcp://127.0.0.1:5555",
+        ryu_steer_host="127.0.0.1",
+        ryu_steer_port=6655,
+        timeout_ms=50,
+        host_switch_map=None,
+        stage1_pre_filter_enable=True,
+        stage1_min_bytes=1500,
+        stage1_min_pkts=3,
+        stage2_catchup_enable=True,
+        stage2_threshold_bytes=65536,
+        stage2_min_delta_bytes=65536
+    ):
+        self.ai_endpoint = ai_endpoint
+        self.ryu_steer_host = ryu_steer_host
+        self.ryu_steer_port = int(ryu_steer_port)
+        self.timeout_ms = int(timeout_ms)
+        self.host_switch_map = host_switch_map or {}
+
+        # Cấu hình Cổng lọc sơ cấp Lớp 1 (8ms) & Lưới vét Hậu kiểm Lớp 2 (500ms)
+        self.stage1_pre_filter_enable = bool(stage1_pre_filter_enable)
+        self.stage1_min_bytes = int(stage1_min_bytes)
+        self.stage1_min_pkts = int(stage1_min_pkts)
+        self.stage2_catchup_enable = bool(stage2_catchup_enable)
+        self.stage2_threshold_bytes = int(stage2_threshold_bytes)
+        self.stage2_min_delta_bytes = int(stage2_min_delta_bytes)
+        self.steered_flows = set()
+
+        # Phân tách host/port dự phòng cho chế độ TCP fallback khi chưa cài pyzmq
+        ep_clean = ai_endpoint.replace("tcp://", "").strip()
+        if ":" in ep_clean:
+            h_part, p_part = ep_clean.rsplit(":", 1)
+            self.ai_tcp_host = "127.0.0.1" if h_part in ("*", "0.0.0.0") else h_part
+            self.ai_tcp_port = int(p_part)
+        else:
+            self.ai_tcp_host = "127.0.0.1"
+            self.ai_tcp_port = 5555
+
+        self.ctx = zmq.Context() if zmq is not None else None
+        self.zmq_sock = None
+        self.tcp_fallback_sock = None
+        if self.ctx is not None:
+            self._init_zmq_socket()
+
+        # Kết nối TCP nội bộ giữ sống tới controller.py (Cổng 6655) để đẩy lệnh Steer tức thời
+        self.ryu_sock = None
+        self._connect_ryu_steer_socket()
+
+        # Trạng thái đồ thị mạng G_t được cập nhật định kỳ từ Management Plane
+        self._graph_lock = threading.Lock()
+        self._latest_graph_state = {
+            "node_features": [],
+            "edge_index": [[], []],
+            "edge_attr_utilization": []
+        }
+
+        # Hàng đợi bất đồng bộ để không bao giờ làm nghẽn luồng thu thập Telemetry 6654
+        self.infer_queue = queue.Queue(maxsize=5000)
+        self.running = True
+        self.worker_thread = threading.Thread(
+            target=self._infer_worker_loop,
+            daemon=True,
+            name="ZmqAiBridgeWorker"
+        )
+        self.worker_thread.start()
+
+    def _init_zmq_socket(self):
+        if self.ctx is None:
+            return
+        try:
+            if self.zmq_sock is not None:
+                self.zmq_sock.close(linger=0)
+        except Exception:
+            pass
+        try:
+            self.zmq_sock = self.ctx.socket(zmq.REQ)
+            self.zmq_sock.setsockopt(zmq.RCVTIMEO, self.timeout_ms)
+            self.zmq_sock.setsockopt(zmq.SNDTIMEO, self.timeout_ms)
+            self.zmq_sock.setsockopt(zmq.LINGER, 0)
+            self.zmq_sock.connect(self.ai_endpoint)
+        except Exception:
+            self.zmq_sock = None
+
+    def _connect_ryu_steer_socket(self):
+        if self.ctx is not None:
+            try:
+                if self.ryu_sock is not None:
+                    self.ryu_sock.close(linger=0)
+            except Exception:
+                pass
+            try:
+                push_sock = self.ctx.socket(zmq.PUSH)
+                push_sock.setsockopt(zmq.SNDHWM, 10000)
+                push_sock.setsockopt(zmq.SNDTIMEO, 50)
+                push_sock.setsockopt(zmq.LINGER, 0)
+                push_sock.connect(f"tcp://{self.ryu_steer_host}:{self.ryu_steer_port}")
+                self.ryu_sock = push_sock
+            except Exception:
+                self.ryu_sock = None
+            return
+
+        try:
+            if self.ryu_sock is not None:
+                self.ryu_sock.close()
+        except Exception:
+            pass
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(0.2)
+            sock.connect((self.ryu_steer_host, self.ryu_steer_port))
+            self.ryu_sock = sock
+        except Exception:
+            self.ryu_sock = None
+
+    def update_graph_state(self, link_records, health_records):
+        """Cập nhật ảnh chụp ma trận trạng thái đồ thị mạng G_t mới nhất từ chu kỳ Polling."""
+        node_feats = []
+        for h in (health_records or []):
+            if "Switch" in str(h.get("node_type", "")):
+                node_feats.append([
+                    round(float(h.get("cpu_usage_pct", 0.0)) / 100.0, 4),
+                    round(float(h.get("ram_usage_pct", 0.0)) / 100.0, 4),
+                    round(float(h.get("total_tx_dropped", 0)), 1)
+                ])
+        src_nodes, dst_nodes, edge_utils = [], [], []
+        for idx, lrec in enumerate(link_records or []):
+            src_nodes.append(idx)
+            dst_nodes.append(idx + 1)
+            edge_utils.append(round(float(lrec.get("utilization_pct", 0.0)) / 100.0, 4))
+
+        with self._graph_lock:
+            self._latest_graph_state = {
+                "node_features": node_feats,
+                "edge_index": [src_nodes, dst_nodes],
+                "edge_attr_utilization": edge_utils
+            }
+
+    def enqueue_early_flow(self, evt: dict):
+        """Đưa sự kiện EARLY_FLOW_STATS vào hàng đợi suy luận AI không khóa (Zero-blocking)."""
+        if not self.running:
+            return
+        # LỚP 1: CỔNG LỌC SƠ CẤP (Fast Mice & Handshake-Only Bypass Gate)
+        sb = int(evt.get("sbytes", 0))
+        db = int(evt.get("dbytes", 0))
+        sp = int(evt.get("Spkts", 0))
+        dp = int(evt.get("Dpkts", 0))
+        proto = int(evt.get("proto", 6))
+        tot_b = sb + db
+        tot_p = sp + dp
+
+        # [CHANGED] Chốt 1: Phân biệt rõ Handshake thuần túy / PULL Request với gói dữ liệu thực tế
+        # Với TCP: cho phép đi qua nếu sbytes > 230 (Client-Push) HOẶC dbytes > 140 (Client-Pull).
+        if proto == 6 and sb <= 230 and db <= 140:
+            return
+        if proto != 6 and (tot_b <= 214 and tot_p <= 3) and max(sb, db) <= 140:
+            return
+
+        # Chốt 2: Bỏ qua nếu luồng rác siêu nhỏ theo ngưỡng cấu hình người dùng
+        if self.stage1_pre_filter_enable:
+            if tot_b < self.stage1_min_bytes and tot_p < self.stage1_min_pkts:
+                return
+        try:
+            self.infer_queue.put_nowait(evt)
+        except queue.Full:
+            pass
+
+    def enqueue_stage2_catchup(self, flow_rec: dict, src_dpid=1, dst_dpid=1):
+        """Đưa luồng Voi phát hiện ở Lớp 2 (Hậu kiểm 500ms) thẳng vào hàng đợi GAT-PPO (skip_classifier=True)."""
+        if not self.running or not self.stage2_catchup_enable:
+            return
+        s_ip = flow_rec.get("src_ip")
+        d_ip = flow_rec.get("dst_ip")
+        s_pt = int(flow_rec.get("src_port", 0))
+        d_pt = int(flow_rec.get("dst_port", 0))
+        proto = int(flow_rec.get("protocol", 6))
+        pair_key = (
+            min((s_ip, s_pt), (d_ip, d_pt)),
+            max((s_ip, s_pt), (d_ip, d_pt)),
+            proto
+        )
+        if pair_key in self.steered_flows:
+            return
+        self.steered_flows.add(pair_key)
+
+        with self._graph_lock:
+            graph_gt = dict(self._latest_graph_state)
+
+        dur_val = max(float(flow_rec.get("dur", 0.5)), 1e-6)
+        sb_val = int(flow_rec.get("sbytes", 0))
+        db_val = int(flow_rec.get("dbytes", 0))
+        sp_val = int(flow_rec.get("Spkts", 1))
+        dp_val = int(flow_rec.get("Dpkts", 0))
+
+        req = {
+            "msg_type": "STAGE2_CATCHUP_INFER_REQ",
+            "skip_classifier": True,
+            "flow_instance_id": flow_rec.get("flow_instance_id", "unknown"),
+            "five_tuple": {
+                "src_dpid": int(src_dpid),
+                "dst_dpid": int(dst_dpid),
+                "src_ip": s_ip,
+                "dst_ip": d_ip,
+                "src_port": s_pt,
+                "dst_port": d_pt,
+                "proto": proto
+            },
+            "flow_features_10": {
+                "proto": proto,
+                "sbytes": sb_val,
+                "dbytes": db_val,
+                "Spkts": sp_val,
+                "Dpkts": dp_val,
+                "dur": round(dur_val, 6),
+                "Sload": round(sb_val / dur_val, 2),
+                "Dload": round(db_val / dur_val, 2),
+                "Sjit": 0.0,
+                "Djit": 0.0
+            },
+            "graph_state_gt": graph_gt,
+            "timestamps_envelope": {
+                "t5_stage2_detect": time.time(),
+                "t6_mp_zmq_send": 0.0
+            }
+        }
+        try:
+            self.infer_queue.put_nowait(req)
+        except queue.Full:
+            pass
+
+    def _build_infer_request(self, evt: dict) -> dict:
+        s_ip = evt.get("src_ip", "0.0.0.0")
+        d_ip = evt.get("dst_ip", "0.0.0.0")
+        s_pt = int(evt.get("src_port", 0))
+        d_pt = int(evt.get("dst_port", 0))
+        proto = int(evt.get("proto", 6))
+        sbytes = int(evt.get("sbytes", 0))
+        dbytes = int(evt.get("dbytes", 0))
+        Spkts = max(int(evt.get("Spkts", 1)), 1 if sbytes > 0 else 0)
+        Dpkts = int(evt.get("Dpkts", 0))
+        dur = max(float(evt.get("dur", 0.008)), 1e-6)
+
+        Sload = round(sbytes / dur, 2)
+        Dload = round(dbytes / dur, 2)
+        Sjit = round(dur / max(Spkts - 1, 1), 6) if Spkts > 1 else 0.0
+        Djit = round(dur / max(Dpkts - 1, 1), 6) if Dpkts > 1 else 0.0
+
+        src_dpid = int(evt.get("dpid") or self.host_switch_map.get(s_ip, 1))
+        dst_dpid = int(self.host_switch_map.get(d_ip, 1))
+
+        ts_env = dict(evt.get("timestamps_envelope") or {})
+        now_ts = time.time()
+        ts_env.setdefault("t0_packet_in", float(evt.get("timestamp", now_ts)) - dur)
+        ts_env.setdefault("t1_flow_init_done", ts_env["t0_packet_in"] + 0.0003)
+        ts_env.setdefault("t2_probe_req_sent", float(evt.get("timestamp", now_ts)) - 0.0008)
+        ts_env.setdefault("t3_probe_reply_recv", float(evt.get("timestamp", now_ts)))
+        ts_env.setdefault("t4_ryu_ipc_send", float(evt.get("timestamp", now_ts)))
+        ts_env.setdefault("t5_mp_ipc_recv", now_ts)
+
+        with self._graph_lock:
+            graph_gt = dict(self._latest_graph_state)
+
+        flow_features = {
+            "proto": proto,
+            "sbytes": sbytes,
+            "dbytes": dbytes,
+            "Spkts": Spkts,
+            "Dpkts": Dpkts,
+            "dur": round(dur, 6),
+            "Sload": Sload,
+            "Dload": Dload,
+            "Sjit": Sjit,
+            "Djit": Djit
+        }
+        for col in DUAL_SCALE_TELEMETRY_COLS:
+            flow_features[col] = evt.get(col, 0)
+
+        return {
+            "msg_type": "EARLY_FLOW_INFER_REQ",
+            "flow_instance_id": evt.get("flow_instance_id") or f"flow_{s_ip}_{s_pt}_{d_ip}_{d_pt}_{proto}",
+            "five_tuple": {
+                "src_dpid": src_dpid,
+                "dst_dpid": dst_dpid,
+                "src_ip": s_ip,
+                "dst_ip": d_ip,
+                "src_port": s_pt,
+                "dst_port": d_pt,
+                "proto": proto
+            },
+            "flow_features_10": flow_features,
+            "graph_state_gt": graph_gt,
+            "timestamps_envelope": ts_env
+        }
+
+    def request_ai_inference(self, payload_dict: dict):
+        # Chốt mốc T6: Ngay trước khi bắn gói tin qua ZeroMQ sang Máy B
+        payload_dict["timestamps_envelope"]["t6_mp_zmq_send"] = time.time()
+
+        # Ưu tiên 1: Giao thức ZeroMQ (pyzmq)
+        if self.ctx is not None:
+            if self.zmq_sock is None:
+                self._init_zmq_socket()
+            if self.zmq_sock is not None:
+                try:
+                    self.zmq_sock.send_json(payload_dict)
+                    reply = self.zmq_sock.recv_json()
+                    if isinstance(reply, dict) and reply.get("ai_decision", {}).get("is_elephant") == 1:
+                        self._forward_steer_to_ryu(reply)
+                    return reply
+                except Exception:
+                    # Fail-Open: Quá hạn timeout_ms -> tạo lại socket ZMQ REQ và giữ nguyên ECMP
+                    self._init_zmq_socket()
+                    return None
+
+        # Ưu tiên 2: Fallback TCP Socket trực tiếp trên cùng cổng 5555 nếu môi trường chưa cài pyzmq
+        try:
+            if self.tcp_fallback_sock is None:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                s.settimeout(self.timeout_ms / 1000.0)
+                s.connect((self.ai_tcp_host, self.ai_tcp_port))
+                self.tcp_fallback_sock = s
+            raw_line = (json.dumps(payload_dict) + "\n").encode("utf-8")
+            self.tcp_fallback_sock.sendall(raw_line)
+            buf = ""
+            while "\n" not in buf:
+                chunk = self.tcp_fallback_sock.recv(16384)
+                if not chunk:
+                    raise ConnectionError("AI TCP Fallback closed")
+                buf += chunk.decode("utf-8", errors="ignore")
+            reply = json.loads(buf.split("\n", 1)[0].strip())
+            if isinstance(reply, dict) and reply.get("ai_decision", {}).get("is_elephant") == 1:
+                self._forward_steer_to_ryu(reply)
+            return reply
+        except Exception:
+            if self.tcp_fallback_sock is not None:
+                try:
+                    self.tcp_fallback_sock.close()
+                except Exception:
+                    pass
+                self.tcp_fallback_sock = None
+            return None
+
+    def _forward_steer_to_ryu(self, reply_dict: dict):
+        ft = reply_dict.get("five_tuple", {})
+        if ft:
+            pair_key = (
+                min((ft.get("src_ip"), ft.get("src_port")), (ft.get("dst_ip"), ft.get("dst_port"))),
+                max((ft.get("src_ip"), ft.get("src_port")), (ft.get("dst_ip"), ft.get("dst_port"))),
+                int(ft.get("proto", 6))
+            )
+            self.steered_flows.add(pair_key)
+
+        if self.ctx is not None:
+            try:
+                if self.ryu_sock is None:
+                    self._connect_ryu_steer_socket()
+                if self.ryu_sock is not None:
+                    self.ryu_sock.send_json(reply_dict)
+            except Exception:
+                self.ryu_sock = None
+            return
+
+        line = (json.dumps(reply_dict) + "\n").encode("utf-8")
+        try:
+            if self.ryu_sock is None:
+                self._connect_ryu_steer_socket()
+            if self.ryu_sock is not None:
+                self.ryu_sock.sendall(line)
+        except Exception:
+            self.ryu_sock = None
+
+    def _infer_worker_loop(self):
+        while self.running:
+            try:
+                evt = self.infer_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                if isinstance(evt, dict) and evt.get("msg_type") == "STAGE2_CATCHUP_INFER_REQ":
+                    req_payload = evt
+                else:
+                    req_payload = self._build_infer_request(evt)
+                self.request_ai_inference(req_payload)
+            except Exception:
+                pass
+
+    def stop(self):
+        self.running = False
+        try:
+            if self.zmq_sock is not None:
+                self.zmq_sock.close(linger=0)
+        except Exception:
+            pass
+        try:
+            if self.ryu_sock is not None:
+                self.ryu_sock.close()
+        except Exception:
+            pass
+
+
 class TelemetryIPCClientThread(threading.Thread):
     """
-    Luồng nền kết nối tới Ryu IPC Server (127.0.0.1:6654) để nhận stream sự kiện FlowRemoved.
-    Hỗ trợ cơ chế tự động tái kết nối (Auto-Reconnect) và định kỳ chạy TTL Sweeper.
+    Luồng nền kết nối tới Ryu ZeroMQ PUSH Server (tcp://127.0.0.1:6654) bằng giao thức ZeroMQ PULL
+    để nhận stream sự kiện FlowRemoved & EarlyProbe với độ trễ micro-giây (< 0.15ms).
+    Hỗ trợ tự động tái kết nối ở tầng C++ (libzmq), định kỳ chạy TTL Sweeper và tự động fallback
+    về TCP Socket nếu môi trường chưa cài đặt pyzmq.
     """
-    def __init__(self, stitcher, host="127.0.0.1", port=6654):
+    def __init__(self, stitcher, host="127.0.0.1", port=6654, ai_bridge=None):
         """
-        Tác dụng  : Khởi tạo luồng client nhận stream IPC từ Ryu Controller.
-        Mô tả     : Thiết lập đối tượng stitcher, host, port và cờ running.
+        Tác dụng  : Khởi tạo luồng client nhận stream ZeroMQ PULL từ Ryu Controller.
+        Mô tả     : Thiết lập đối tượng stitcher, host, port, ai_bridge và cờ running.
         Gọi bởi   : ComprehensiveManagementPlane.__init__().
         Đầu vào   : stitcher (BiFlowStitcher) — Đối tượng ghép luồng 2 chiều.
                     host (str) — Địa chỉ IP IPC Server (mặc định "127.0.0.1").
                     port (int) — Cổng lắng nghe IPC Stream (mặc định 6654).
+                    ai_bridge (ZmqAiBridgeClient | None) — Cầu nối ZeroMQ sang AI Server (None khi tắt AI).
         Đầu ra    : None.
         """
         super(TelemetryIPCClientThread, self).__init__(daemon=True, name="TelemetryIPCReceiver")
         self.stitcher = stitcher
         self.host = host
         self.port = port
+        self.ai_bridge = ai_bridge
         self.running = True
+
+    def _process_incoming_event(self, evt: dict):
+        if not isinstance(evt, dict):
+            return
+        if evt.get("type") == "EARLY_FLOW_STATS":
+            t5_recv = time.time()
+            evt.setdefault("timestamps_envelope", {})["t5_mp_ipc_recv"] = t5_recv
+            if self.ai_bridge is not None:
+                self.ai_bridge.enqueue_early_flow(evt)
+        self.stitcher.add_event(evt)
 
     def run(self):
         """
-        Tác dụng  : Vòng lặp nhận sự kiện viễn trắc qua socket TCP IPC stream.
-        Mô tả     : Kết nối socket tới Ryu, phân tách các dòng JSON stream để nạp
-                    vào stitcher.add_event(), đồng thời định kỳ gọi sweep_ttl().
+        Tác dụng  : Vòng lặp nhận sự kiện viễn trắc qua ZeroMQ PULL (tcp://127.0.0.1:6654).
+        Mô tả     : Kết nối ZeroMQ PULL tới Ryu Controller (hoặc fallback TCP nếu thiếu pyzmq),
+                    nạp bản ghi vào stitcher.add_event() phục vụ thu thập Dataset và định kỳ sweep_ttl().
         Gọi bởi   : Khởi chạy ngầm khi gọi self.start().
         Đầu vào   : Không có.
         Đầu ra    : None.
         """
         last_sweep = time.time()
+
+        # Ưu tiên 1: Sử dụng ZeroMQ PULL (pyzmq) tốc độ cao cho Management Plane
+        if zmq is not None:
+            ctx = zmq.Context()
+            pull_sock = ctx.socket(zmq.PULL)
+            pull_sock.setsockopt(zmq.RCVHWM, 50000)
+            pull_sock.setsockopt(zmq.RCVTIMEO, 1000)
+            pull_sock.setsockopt(zmq.LINGER, 0)
+            endpoint = f"tcp://{self.host}:{self.port}"
+            try:
+                pull_sock.connect(endpoint)
+            except Exception:
+                pass
+
+            while self.running:
+                now = time.time()
+                if now - last_sweep >= 1.0:
+                    self.stitcher.sweep_ttl()
+                    last_sweep = now
+
+                try:
+                    evt = pull_sock.recv_json()
+                    self._process_incoming_event(evt)
+                except zmq.Again:
+                    continue
+                except Exception:
+                    time.sleep(0.05)
+
+            try:
+                pull_sock.close(linger=0)
+            except Exception:
+                pass
+            return
+
+        # Ưu tiên 2: Fallback tự động về Raw TCP Socket nếu môi trường chưa cài đặt pyzmq
         buf = ""
         while self.running:
             sock = None
@@ -790,7 +1520,7 @@ class TelemetryIPCClientThread(threading.Thread):
                             if line:
                                 try:
                                     evt = json.loads(line)
-                                    self.stitcher.add_event(evt)
+                                    self._process_incoming_event(evt)
                                 except Exception:
                                     # [CHANGED] Bỏ qua gói tin JSON lỗi cú pháp hoặc bị cắt ngắn giữa chừng
                                     pass
@@ -846,6 +1576,7 @@ class ComprehensiveManagementPlane:
         self.rest_url = rest_url
         self.flow_csv = OUTPUT_FLOW_CSV
         self.completed_flow_csv = OUTPUT_COMPLETED_FLOW_CSV
+        self.early_labeled_csv = OUTPUT_EARLY_LABELED_CSV
         self.run_manifest = OUTPUT_RUN_MANIFEST
         self.device_csv = OUTPUT_DEVICE_CSV
         self.health_csv = OUTPUT_HEALTH_CSV
@@ -876,6 +1607,9 @@ class ComprehensiveManagementPlane:
         self.flow_cache = {}
         self.flow_tracker = {}  # pair_id -> {'first_seen', 'last_active', 'bytes', 'pkts', 'committed'}
         self.group_bucket_cache = {}
+        # [CHANGED] Lưu cache đối tượng psutil.Process của ovs-vswitchd theo PID để tính đúng delta cpu_percent
+        self._ovs_proc_cache = {}
+        self.switch_cpu_quota_cores = getattr(self, "switch_cpu_quota_cores", 1.0)
 
         # Khởi tạo CPU tracking
         psutil.cpu_percent(interval=None)
@@ -898,10 +1632,32 @@ class ComprehensiveManagementPlane:
                 pass
 
         # ======================================================================
-        # HẠ TẦNG STREAMING TELEMETRY (RECEIVER & BI-FLOW STITCHER CHỐNG RÒ RỈ RAM)
+        # HẠ TẦNG STREAMING TELEMETRY (RECEIVER, BI-FLOW STITCHER & ZMQ AI BRIDGE)
         # ======================================================================
-        self.biflow_stitcher = BiFlowStitcher(ttl_sec=3.0, s_threshold_bytes=self.s_threshold_bytes or 65536)
-        self.ipc_client = TelemetryIPCClientThread(self.biflow_stitcher, host="127.0.0.1", port=6654)
+        self.biflow_stitcher = BiFlowStitcher(
+            ttl_sec=3.0,
+            s_threshold_bytes=self.s_threshold_bytes or 65536,
+            min_elephant_dur_sec=getattr(self, "min_elephant_dur_sec", 0.020)
+        )
+        if getattr(self, "ai_bridge_enabled", False):
+            self.ai_bridge = ZmqAiBridgeClient(
+                ai_endpoint=self.ai_server_endpoint,
+                ryu_steer_host=self.ryu_steer_ipc_host,
+                ryu_steer_port=self.ryu_steer_ipc_port,
+                timeout_ms=self.zmq_timeout_ms,
+                host_switch_map=self.host_switch_map,
+                stage1_pre_filter_enable=self.stage1_pre_filter_enable,
+                stage1_min_bytes=self.stage1_min_bytes,
+                stage1_min_pkts=self.stage1_min_pkts,
+                stage2_catchup_enable=self.stage2_catchup_enable,
+                stage2_threshold_bytes=self.stage2_threshold_bytes,
+                stage2_min_delta_bytes=self.stage2_min_delta_bytes
+            )
+        else:
+            self.ai_bridge = None
+        self.ipc_client = TelemetryIPCClientThread(
+            self.biflow_stitcher, host="127.0.0.1", port=6654, ai_bridge=self.ai_bridge
+        )
         self.ipc_client.start()
 
         # Khởi tạo luồng giám sát độ sâu hàng đợi OVS & nhãn ECN (Single-Shot Batch TC)
@@ -931,6 +1687,19 @@ class ComprehensiveManagementPlane:
         self.bw_agg_access = 50.0
         self.bw_access_host = 20.0
 
+        # Cấu hình mặc định cho cầu nối ZeroMQ AI Plane (TẮT mặc định trong giai đoạn thu thập Dataset)
+        self.ai_bridge_enabled = False
+        self.ai_server_endpoint = "tcp://127.0.0.1:5555"
+        self.ryu_steer_ipc_host = "127.0.0.1"
+        self.ryu_steer_ipc_port = 6655
+        self.zmq_timeout_ms = 50
+        self.stage1_pre_filter_enable = True
+        self.stage1_min_bytes = 1500
+        self.stage1_min_pkts = 3
+        self.stage2_catchup_enable = True
+        self.stage2_threshold_bytes = 65536
+        self.stage2_min_delta_bytes = 65536
+
         if os.path.exists(config_path):
             try:
                 with open(config_path, "r", encoding="utf-8") as f:
@@ -954,6 +1723,19 @@ class ComprehensiveManagementPlane:
 
                     self.clusters_cfg = cfg_data.get("clusters", {})
                     self.is_clustered = self.clusters_cfg.get("enabled", False)
+
+                    ai_cfg = cfg_data.get("ai_plane_bridge", {})
+                    self.ai_bridge_enabled = bool(ai_cfg.get("enable", False))
+                    self.ai_server_endpoint = str(ai_cfg.get("ai_server_endpoint", "tcp://127.0.0.1:5555"))
+                    self.ryu_steer_ipc_host = str(ai_cfg.get("ryu_steer_ipc_host", "127.0.0.1"))
+                    self.ryu_steer_ipc_port = int(ai_cfg.get("ryu_steer_ipc_port", 6655))
+                    self.zmq_timeout_ms = int(ai_cfg.get("zmq_timeout_ms", 50))
+                    self.stage1_pre_filter_enable = bool(ai_cfg.get("stage1_pre_filter_enable", True))
+                    self.stage1_min_bytes = int(ai_cfg.get("stage1_min_bytes", 1500))
+                    self.stage1_min_pkts = int(ai_cfg.get("stage1_min_pkts", 3))
+                    self.stage2_catchup_enable = bool(ai_cfg.get("stage2_catchup_enable", True))
+                    self.stage2_threshold_bytes = int(ai_cfg.get("stage2_threshold_bytes", 65536))
+                    self.stage2_min_delta_bytes = int(ai_cfg.get("stage2_min_delta_bytes", 65536))
             except Exception as e:
                 # [CHANGED] Thông báo lỗi và sử dụng tham số mặc định khi file cấu hình topo bị lỗi
                 print(f"[!] Cảnh báo nạp cấu hình: {e}. Sử dụng cấu hình mặc định.")
@@ -966,11 +1748,14 @@ class ComprehensiveManagementPlane:
         # Đọc cấu hình ngưỡng từ traffic_config.json
         traffic_cfg_path = os.path.join(os.path.dirname(__file__), "traffic_config.json")
         self.s_threshold_bytes = None
+        self.min_elephant_dur_sec = 0.020
         if os.path.exists(traffic_cfg_path):
             try:
                 with open(traffic_cfg_path, "r", encoding="utf-8") as tf:
                     tcfg = json.load(tf)
-                    self.s_threshold_bytes = tcfg.get("flow_threshold", {}).get("S_threshold_bytes")
+                    flow_th = tcfg.get("flow_threshold", {})
+                    self.s_threshold_bytes = flow_th.get("S_threshold_bytes")
+                    self.min_elephant_dur_sec = float(flow_th.get("min_elephant_duration_sec", 0.020))
             except Exception:
                 # [CHANGED] Bỏ qua lỗi khi traffic_config.json vắng mặt hoặc sai cấu trúc cú pháp
                 pass
@@ -1011,6 +1796,7 @@ class ComprehensiveManagementPlane:
         files_headers = [
             (self.flow_csv, FLOW_CSV_HEADERS, "Dataset luồng thô & viễn trắc (Raw Telemetry Trace)"),
             (self.completed_flow_csv, FLOW_CSV_HEADERS, "Dataset luồng hoàn tất (Completed Flows SSoT)"),
+            (self.early_labeled_csv, EARLY_LABELED_CSV_HEADERS, "Dataset huấn luyện AI Classifier (Đặc trưng 8ms + Gán nhãn Ground-Truth)"),
             (self.device_csv, DEVICE_CSV_HEADERS, "Giám sát tài nguyên thiết bị (CPU/RAM/Net IO)"),
             (self.health_csv, HEALTH_CSV_HEADERS, "Sức khỏe hệ thống và switch OVS"),
             (self.link_csv, LINK_CSV_HEADERS, "Giám sát & Đánh giá băng thông liên kết (Link Telemetry)"),
@@ -1298,9 +2084,13 @@ class ComprehensiveManagementPlane:
             if g_desc.get("group_id") == group_id:
                 for b in g_desc.get("buckets", []):
                     for act in b.get("actions", []):
-                        a_type, a_val = parse_action_helper(act)
-                        if a_type == "OUTPUT":
-                            bucket_ports.append(a_val)
+                        try:
+                            a_type, a_val = parse_action_helper(act)
+                            if a_type == "OUTPUT" and a_val is not None:
+                                bucket_ports.append(a_val)
+                        except Exception:
+                            # [CHANGED] Bỏ qua action bucket không hợp lệ để tránh ngắt quãng giải mã ECMP
+                            pass
                 break
 
         if not bucket_ports:
@@ -1377,11 +2167,15 @@ class ComprehensiveManagementPlane:
                         if isinstance(inst, dict):
                             raw_actions.extend(inst.get("actions", []))
                     for act in raw_actions:
-                        a_type, a_val = parse_action_helper(act)
-                        if a_type == "GROUP":
-                            out_port = self.determine_active_out_port(current_dpid, a_val)
-                        elif a_type == "OUTPUT":
-                            out_port = a_val
+                        try:
+                            a_type, a_val = parse_action_helper(act)
+                            if a_type == "GROUP" and a_val is not None:
+                                out_port = self.determine_active_out_port(current_dpid, a_val)
+                            elif a_type == "OUTPUT" and a_val is not None:
+                                out_port = a_val
+                        except Exception:
+                            # [CHANGED] Bỏ qua action lỗi cú pháp hoặc cổng logic trong quá trình dò vết
+                            pass
                     if out_port:
                         break
 
@@ -1490,6 +2284,7 @@ class ComprehensiveManagementPlane:
             bwd_info = raw_flows.get(bwd_key, {"dur_ovs": 0.0, "pkts": 0, "bytes": 0})
 
             init_info = self.biflow_stitcher.get_initiator(pair_id) if hasattr(self, 'biflow_stitcher') else None
+            svc_ports = (5201, 5202, 5203, 5204, 9999)
             if init_info:
                 src_ip = init_info["src_ip"]
                 dst_ip = init_info["dst_ip"]
@@ -1503,8 +2298,19 @@ class ComprehensiveManagementPlane:
                 Spkts = fwd_flow["pkts"]
                 Dpkts = bwd_flow["pkts"]
             else:
-                flow_instance_id = f"flow_{min(s_ip, d_ip)}_{min(s_pt, d_pt)}_{max(s_ip, d_ip)}_{max(s_pt, d_pt)}_{proto}_{int(now_ts*1000)}"
-                if fwd_info["bytes"] >= bwd_info["bytes"]:
+                # [CHANGED] Ưu tiên nhận diện Client qua cổng ephemeral vs cổng dịch vụ (5201..5204, 9999)
+                # để không bị đảo chiều src_ip <-> dst_ip đối với luồng Client-Pull trên Poller 500ms
+                if int(d_pt) in svc_ports and int(s_pt) not in svc_ports:
+                    src_ip, dst_ip = s_ip, d_ip
+                    src_port, dst_port = s_pt, d_pt
+                    sbytes, dbytes = fwd_info["bytes"], bwd_info["bytes"]
+                    Spkts, Dpkts = fwd_info["pkts"], bwd_info["pkts"]
+                elif int(s_pt) in svc_ports and int(d_pt) not in svc_ports:
+                    src_ip, dst_ip = d_ip, s_ip
+                    src_port, dst_port = d_pt, s_pt
+                    sbytes, dbytes = bwd_info["bytes"], fwd_info["bytes"]
+                    Spkts, Dpkts = bwd_info["pkts"], fwd_info["pkts"]
+                elif fwd_info["bytes"] >= bwd_info["bytes"]:
                     src_ip, dst_ip = s_ip, d_ip
                     src_port, dst_port = s_pt, d_pt
                     sbytes = fwd_info["bytes"]
@@ -1518,6 +2324,7 @@ class ComprehensiveManagementPlane:
                     dbytes = fwd_info["bytes"]
                     Spkts = bwd_info["pkts"]
                     Dpkts = fwd_info["pkts"]
+                flow_instance_id = f"flow_{src_ip}_{src_port}_{dst_ip}_{dst_port}_{proto}_{int(now_ts*1000)}"
 
             # Kẹp đơn điệu bảo toàn (Monotonic Clamping): Kế thừa phần bù PacketIn từ early_probe, chống tụt counter
             if hasattr(self, 'biflow_stitcher'):
@@ -1564,11 +2371,33 @@ class ComprehensiveManagementPlane:
             else:
                 # Luồng đã có trong cache: chỉ khi bytes thực sự tăng mới xác nhận luồng còn đang truyền (không phải đang chờ 2.0s idle_timeout)
                 if tot_bytes > tracker["bytes"]:
+                    delta_bytes = tot_bytes - tracker["bytes"]
                     tracker["last_active"] = now_ts
                     tracker["bytes"] = tot_bytes
                     tracker["pkts"] = tot_pkts
                     tracker["committed"] = False
                     is_actively_growing = True
+
+                    # LỚP 2: HẬU KIỂM SECONDARY ELEPHANT CATCH-UP (Khi AI Bridge được kích hoạt)
+                    if getattr(self, "ai_bridge", None) is not None:
+                        is_elephant_fact = (tot_bytes >= getattr(self.ai_bridge, "stage2_threshold_bytes", 65536)) or \
+                                           (delta_bytes >= getattr(self.ai_bridge, "stage2_min_delta_bytes", 65536))
+                        if is_elephant_fact and pair_id not in self.ai_bridge.steered_flows:
+                            src_dpid = self.host_switch_map.get(src_ip, 1)
+                            dst_dpid = self.host_switch_map.get(dst_ip, 1)
+                            self.ai_bridge.enqueue_stage2_catchup({
+                                "flow_instance_id": flow_instance_id,
+                                "src_ip": src_ip,
+                                "dst_ip": dst_ip,
+                                "src_port": src_port,
+                                "dst_port": dst_port,
+                                "protocol": proto,
+                                "sbytes": sbytes,
+                                "dbytes": dbytes,
+                                "Spkts": Spkts,
+                                "Dpkts": Dpkts,
+                                "dur": fwd_info.get("dur_ovs", 0.5)
+                            }, src_dpid=src_dpid, dst_dpid=dst_dpid)
 
             if not is_actively_growing or tracker["committed"]:
                 continue
@@ -1709,16 +2538,36 @@ class ComprehensiveManagementPlane:
             pass
 
         # 2. Thu thập Telemetry Switch OVS từ Ryu REST API theo Dynamic Resource Attribution Model
+        # [CHANGED] Lưu cache đối tượng psutil.Process của ovs-vswitchd theo PID để proc.cpu_percent(interval=None)
+        # đo chính xác mức sử dụng CPU giữa 2 chu kỳ poll, triệt tiêu hoàn toàn hiện tượng spike ảo >1000%.
         ovs_cpu = 0.0
         ovs_ram_mb = 0.0
-        for proc in psutil.process_iter(['name', 'cpu_percent', 'memory_info']):
+        if not hasattr(self, "_ovs_proc_cache"):
+            self._ovs_proc_cache = {}
+        active_ovs_pids = set()
+        for proc in psutil.process_iter(['pid', 'name', 'memory_info']):
             try:
-                if 'ovs-vswitchd' in proc.info['name']:
-                    ovs_cpu += proc.cpu_percent(interval=None)
-                    ovs_ram_mb += proc.info['memory_info'].rss / (1024 * 1024)
+                p_name = proc.info.get('name') or ''
+                if 'ovs-vswitchd' in p_name:
+                    pid = proc.info['pid']
+                    active_ovs_pids.add(pid)
+                    cached_proc = self._ovs_proc_cache.get(pid)
+                    if cached_proc is None:
+                        self._ovs_proc_cache[pid] = proc
+                        proc.cpu_percent(interval=None)
+                        p_cpu = 0.0
+                    else:
+                        p_cpu = cached_proc.cpu_percent(interval=None)
+                    ovs_cpu += max(0.0, float(p_cpu))
+                    mem_info = proc.info.get('memory_info')
+                    if mem_info is not None:
+                        ovs_ram_mb += mem_info.rss / (1024 * 1024)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 # [CHANGED] Tiến trình ovs-vswitchd đã kết thúc hoặc không có quyền truy cập
                 pass
+        for stale_pid in list(self._ovs_proc_cache.keys()):
+            if stale_pid not in active_ovs_pids:
+                self._ovs_proc_cache.pop(stale_pid, None)
 
         # PHA 1: Trích xuất số liệu mạng & bảng luồng từ dữ liệu thu thập song song
         sw_metrics = {}
@@ -1875,7 +2724,9 @@ class ComprehensiveManagementPlane:
             rx_dropped = m["rx_dropped"]
             errors = m["errors"]
 
-            per_switch_cpu = round(ovs_cpu * w_cpu_map.get(dpid, 1.0 / num_switches), 2)
+            # [CHANGED] Kẹp trần vật lý per_switch_cpu theo hạn ngạch CPU của Switch (100% * switch_cpu_quota_cores)
+            max_sw_cpu = round(100.0 * float(getattr(self, "switch_cpu_quota_cores", 1.0) or 1.0), 2)
+            per_switch_cpu = min(round(ovs_cpu * w_cpu_map.get(dpid, 1.0 / num_switches), 2), max_sw_cpu)
             per_switch_ram = round(ovs_ram_mb * w_ram_map.get(dpid, 1.0 / num_switches), 2)
             per_switch_tcam_pct = round((tcam_count / max(getattr(self, "tcam_capacity_rules", 1000), 1)) * 100.0, 2)
 
@@ -2142,6 +2993,7 @@ class ComprehensiveManagementPlane:
 
             t_epoch_ms = int(f.get("timestamp_epoch_ms") or (time.time() * 1000))
             t_str = f.get("timestamp_str") or datetime.fromtimestamp(t_epoch_ms / 1000.0).strftime("%Y-%m-%d %H:%M:%S.%f")
+            start_time_epoch = float(f.get("start_time_epoch") or f.get("t_birth") or max(0.0, t_epoch_ms / 1000.0 - dur))
 
             flow_records.append({
                 "timestamp": t_str,
@@ -2172,7 +3024,8 @@ class ComprehensiveManagementPlane:
                 "timestamp_epoch_ms": t_epoch_ms,
                 "record_source": f.get("record_source", "polling_snapshot"),
                 "duration_source": f.get("duration_source", "polling_elapsed"),
-                "is_completed": f.get("is_completed", 0)
+                "is_completed": f.get("is_completed", 0),
+                "start_time_epoch": round(start_time_epoch, 6)
             })
 
         # Sắp xếp đơn điệu tuyệt đối theo timestamp_epoch_ms (triệt tiêu 100% hiện tượng out-of-order)
@@ -2196,19 +3049,20 @@ class ComprehensiveManagementPlane:
         Đầu ra    : dict — Từ điển chứa các chỉ số KPI đánh giá mạng.
         """
         active_flows_count = len(flow_records)
+        min_dur_th = float(getattr(self, "min_elephant_dur_sec", 0.020) or 0.020)
         if self.s_threshold_bytes is None or self.s_threshold_bytes <= 0:
             active_elephant = 0
             active_mice = 0
             mice_durs = [f["dur"] for f in flow_records]
         else:
-            active_elephant = sum(1 for f in flow_records if f["sbytes"] >= self.s_threshold_bytes)
-            active_mice = sum(1 for f in flow_records if f["sbytes"] < self.s_threshold_bytes)
-            mice_durs = [f["dur"] for f in flow_records if f["sbytes"] < self.s_threshold_bytes]
+            active_elephant = sum(1 for f in flow_records if max(int(f.get("sbytes", 0)), int(f.get("dbytes", 0))) >= self.s_threshold_bytes and float(f.get("dur", 0.0)) > min_dur_th)
+            active_mice = sum(1 for f in flow_records if max(int(f.get("sbytes", 0)), int(f.get("dbytes", 0))) < self.s_threshold_bytes or float(f.get("dur", 0.0)) <= min_dur_th)
+            mice_durs = [f["dur"] for f in flow_records if max(int(f.get("sbytes", 0)), int(f.get("dbytes", 0))) < self.s_threshold_bytes or float(f.get("dur", 0.0)) <= min_dur_th]
 
         # 1. Tổng thông lượng mạng (Mbps): Tổng thông lượng chuyển giao tại các chặng biên xuống host
         host_links = [l for l in link_records if l["link_type"] in ["Access-Host", "Core-Inet"]]
         link_throughput = round(sum(l["tx_rate_mbps"] for l in host_links), 2) if host_links else 0.0
-        flow_throughput = round(sum(f["Sload"] * 8.0 / 1e6 for f in flow_records), 2) if flow_records else 0.0
+        flow_throughput = round(sum((float(f.get("Sload", 0.0)) + float(f.get("Dload", 0.0))) * 8.0 / 1e6 for f in flow_records), 2) if flow_records else 0.0
         total_throughput = link_throughput if link_throughput > 0.0 else flow_throughput
 
         # 2. Mức độ chiếm dụng đường cắt ngang (Core-Agg bisection links)
@@ -2345,6 +3199,10 @@ class ComprehensiveManagementPlane:
         if link_records:
             pd.DataFrame(link_records).to_csv(self.link_csv, mode="a", header=False, index=False)
 
+        # Cập nhật ma trận đồ thị G_t mới nhất cho ZmqAiBridgeClient
+        if getattr(self, "ai_bridge", None) is not None:
+            self.ai_bridge.update_graph_state(link_records, health_records)
+
         # 5. Ghép cặp Bi-flow & Lần vết đường đi Hop-by-Hop (10 Features cho AI Classifier)
         flow_records = self.collect_flow_dataset(active_dpids, switch_flows_map, now_str)
         if flow_records:
@@ -2355,6 +3213,33 @@ class ComprehensiveManagementPlane:
             completed_records = [r for r in flow_records if r.get("is_completed", 0) == 1]
             if completed_records:
                 pd.DataFrame(completed_records).reindex(columns=FLOW_CSV_HEADERS).to_csv(self.completed_flow_csv, mode="a", header=False, index=False)
+
+        # 5b. Xuất Dataset huấn luyện AI Classifier (Đặc trưng 8ms + Nhãn Ground-Truth sau khi luồng kết thúc)
+        early_labeled_recs = self.biflow_stitcher.drain_early_labeled() if hasattr(self, 'biflow_stitcher') else []
+        if early_labeled_recs:
+            for r in early_labeled_recs:
+                s_ip = r.get("src_ip", "")
+                d_ip = r.get("dst_ip", "")
+                hop_count, path_str = self.trace_full_path(s_ip, d_ip, switch_flows_map)
+                r["hop_count"] = hop_count
+                r["path"] = path_str
+                r["src_host"] = self.ip_to_host_name(s_ip)
+                r["dst_host"] = self.ip_to_host_name(d_ip)
+                if s_ip == self.inet_ip or d_ip == self.inet_ip:
+                    loc = "Extra-DC"
+                elif self.host_switch_map.get(s_ip) == self.host_switch_map.get(d_ip):
+                    loc = "Intra-Rack"
+                elif getattr(self, 'is_clustered', False):
+                    src_rack = self.host_switch_map.get(s_ip, 0)
+                    dst_rack = self.host_switch_map.get(d_ip, 0)
+                    if self.get_cluster_by_rack(src_rack) == self.get_cluster_by_rack(dst_rack):
+                        loc = "Intra-Cluster"
+                    else:
+                        loc = "Intra-DC"
+                else:
+                    loc = "Extra-Rack"
+                r["locality"] = loc
+            pd.DataFrame(early_labeled_recs).reindex(columns=EARLY_LABELED_CSV_HEADERS).to_csv(self.early_labeled_csv, mode="a", header=False, index=False)
 
         # 6. Tính toán và lưu trữ các chỉ số KPI Đánh giá Toàn mạng (Evaluation Benchmarks)
         kpi_record = self.compute_and_save_kpis(flow_records, link_records, health_records, now_str)
@@ -2382,18 +3267,32 @@ def main():
     print(f"    - Chu kỳ Polling    : {POLL_INTERVAL_SEC} giây")
     print(f"    - 1. Dataset AI     : {collector.flow_csv} (10 Features + Hop-by-Hop + Locality)")
     print(f"    - 1b. Luồng Hoàn tất: {collector.completed_flow_csv} (Completed Flows SSoT)")
+    print(f"    - 1c. Dataset AI 8ms: {collector.early_labeled_csv} (Early 8ms Features + Ground-Truth Labeled)")
     print(f"    - 2. Giám sát Node  : {collector.device_csv} (CPU %, RAM MB, Net IO)")
     print(f"    - 3. Giám sát Link  : {collector.link_csv} (Throughput Mbps, Utilization %, Drops)")
     print(f"    - 4. Benchmark KPIs : {collector.kpi_csv} (Total Throughput, Jain's Fairness, Loss %)")
     print(f"    - 5. Giám sát Hàng đợi: {collector.queue_csv} (Queue Depth & ECN Backlog)")
     ebpf_status = collector.ebpf_manager.active_tier if collector.ebpf_manager else "Disabled (No eBPF module)"
     print(f"    - 6. eBPF Engine    : {ebpf_status}")
+    telemetry_bus_mode = "ZeroMQ PULL (tcp://127.0.0.1:6654)" if zmq is not None else "TCP Socket Fallback (127.0.0.1:6654)"
+    print(f"    - 7. Telemetry Bus  : {telemetry_bus_mode} [Active]")
+    ai_bridge_status = (
+        f"Active ({collector.ai_server_endpoint} -> Ryu Steer :{collector.ryu_steer_ipc_port})"
+        if getattr(collector, "ai_bridge", None) is not None
+        else "Standby / Disabled (Dataset Collection Mode - enable=false)"
+    )
+    print(f"    - 8. AI ZMQ Bridge  : {ai_bridge_status}")
     print("=" * 80 + "\n")
 
     try:
         while True:
             cycle_start = time.time()
-            collector.collect_and_save_all()
+            try:
+                collector.collect_and_save_all()
+            except Exception as e:
+                # [CHANGED] Bắt toàn cục ngoại lệ chu kỳ để đảm bảo tiến trình Management Plane luôn sống bền vững
+                print(f"[!] Lỗi trong chu kỳ thu thập Telemetry: {e}")
+                traceback.print_exc()
             elapsed = time.time() - cycle_start
             sleep_time = max(0.05, POLL_INTERVAL_SEC - elapsed)
             time.sleep(sleep_time)
@@ -2409,7 +3308,9 @@ def main():
             collector.queue_collector.stop()
         if hasattr(collector, 'ipc_client'):
             collector.ipc_client.stop()
-        print("\n[+] Đã dừng tầng Management Plane và giải phóng eBPF/Docker/Queue/IPC threads an toàn.")
+        if getattr(collector, 'ai_bridge', None) is not None:
+            collector.ai_bridge.stop()
+        print("\n[+] Đã dừng tầng Management Plane và giải phóng eBPF/Docker/Queue/IPC/AI-Bridge threads an toàn.")
 
 
 if __name__ == "__main__":

@@ -138,6 +138,37 @@
     "subnet_prefix": "10.255.0.",
     "subnet_mask": "/24"
   },
+  "telemetry_ipc_bus": {
+    "enable": true,
+    "protocol": "zeromq",
+    "pattern": "PUSH_PULL",
+    "endpoint": "tcp://127.0.0.1:6654",
+    "high_water_mark": 50000,
+    "note": "Đường ống ZeroMQ PUSH/PULL tốc độ cao truyền sự kiện EARLY_FLOW_STATS và FLOW_REMOVED từ controller.py sang management_plane.py để thu thập Dataset."
+  },
+  "ai_plane_bridge": {
+    "enable": false,
+    "protocol": "zeromq",
+    "ai_server_endpoint": "tcp://127.0.0.1:5555",
+    "ryu_steer_ipc_host": "127.0.0.1",
+    "ryu_steer_ipc_port": 6655,
+    "zmq_timeout_ms": 50,
+    "fail_open_on_timeout": true,
+    "stage1_pre_filter_enable": true,
+    "stage1_min_bytes": 1500,
+    "stage1_min_pkts": 3,
+    "stage2_catchup_enable": true,
+    "stage2_threshold_bytes": 65536,
+    "stage2_min_delta_bytes": 65536,
+    "note": "Đặt enable=false trong giai đoạn thu thập Dataset (chưa train model). Khi enable=true: Lớp 1 (8ms) bỏ qua luồng Chuột siêu nhỏ (<1500B VÀ <3 pkts) trước khi gọi XGBoost+GAT-PPO; Lớp 2 (500ms) bắt luồng Voi khởi động chậm/bị sót (>=64KB hoặc tăng >=64KB/chu kỳ) chuyển thẳng vào GAT-PPO (skip_classifier=true). Việc ghi CSV luôn giữ 100% luồng, không phụ thuộc các bộ lọc này."
+  },
+  "early_labeled_dataset": {
+    "enable": true,
+    "output_csv": "results/early_8ms_labeled_dataset.csv",
+    "label_rule": "label = 0 nếu max(final_sbytes, final_dbytes) >= S_threshold_bytes (traffic_config.json, mặc định 65536) VÀ final_dur > min_elephant_duration_sec (0.020s), ngược lại label = 1 (Mice).",
+    "snapshot_max_age_sec": 900,
+    "note": "Dataset có nhãn dành riêng cho huấn luyện AI Classifier: đặc trưng chụp tại mốc 8ms + nhãn hậu nghiệm gán khi luồng kết thúc. Các tệp viễn trắc thô vẫn giữ label = -1."
+  },
   "device_monitoring_telemetry": {
     "enabled": true,
     "stats_interval_sec": 1.0,

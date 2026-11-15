@@ -306,6 +306,10 @@ class UnifiedCdfSampler:
         self.iperf_ports = net_cfg.get("iperf_ports", DEFAULT_IPERF_PORTS)
         self.min_sleep_sec = float(net_cfg.get("min_sleep_sec", DEFAULT_MIN_SLEEP_SEC))
 
+        # 8. Cấu hình mô hình lưu lượng Push/Pull (Traffic Patterns)
+        tp_cfg = cfg.get("traffic_patterns", {})
+        self.pull_ratio = float(tp_cfg.get("pull_ratio", 0.5))
+
     def _load_cdf_profiles(self):
         """
         Tác dụng  : Nạp 3 file CSV hồ sơ phân phối ECDF vào bộ nhớ.
@@ -410,6 +414,19 @@ class UnifiedCdfSampler:
         Đầu ra    : str — "tcp" hoặc "udp".
         """
         return "udp" if random.random() < self.udp_ratio else "tcp"
+
+    def sample_flow_pattern(self, proto="tcp"):
+        """
+        Tác dụng  : Lấy mẫu mô hình lưu lượng Client-Push (Upload) hoặc Client-Pull (Download).
+        Mô tả     : Phân bổ ngẫu nhiên theo tỷ lệ pull_ratio (mặc định 0.5) cho các luồng TCP.
+                    Luồng UDP luôn hoạt động ở chế độ Push (do UDP là giao thức không kết nối).
+        Gọi bởi   : traffic_generator.py trước khi phát luồng.
+        Đầu vào   : proto (str) — Giao thức truyền ("tcp" hoặc "udp").
+        Đầu ra    : str — "pull" hoặc "push".
+        """
+        if str(proto).lower() == "udp":
+            return "push"
+        return "pull" if random.random() < getattr(self, "pull_ratio", 0.5) else "push"
 
     def sample_destination(self, src_host_name, all_hosts_dict):
         """

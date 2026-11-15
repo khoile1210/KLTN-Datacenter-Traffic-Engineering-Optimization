@@ -320,16 +320,21 @@ def build_docker_dcn():
                 if intf.name != "lo" and PROXY_PORT_NAME not in intf.name:
                     sw.cmd(f"ethtool -K {intf.name} tso off gso off gro off 2>/dev/null || true")
 
-        # Áp dụng hàng đợi RED/ECN (K=30KB) đồng nhất trên cả 3 phân tầng Switch (Core, Aggregation, Access).
-        # Trước đây chỉ gắn trên Access + Aggregation nên khi xảy ra nghẽn cổ chai tại tầng Core-Agg (20 Mbps)
-        # hoặc Core-Inet (40 Mbps), các cổng của Core Switch (c1, c2) không đánh dấu cờ ECN (CE bit) và không
-        # báo cáo số liệu ecn_marked về queue_occupancy_ecn.csv cho tác tử định tuyến GAT+PPO.
+        # [CHANGED] Áp dụng hàng đợi RED/ECN (K=30KB) đồng nhất trên cả 3 phân tầng Switch (Core, Aggregation, Access).
+        # Do TCLink của Mininet gắn HTB tại root 5:0 -> class 5:1 -> netem tại parent 5:1 handle 10:,
+        # ta móc qdisc RED/ECN nối tiếp dưới netem (parent 10:1 handle 20: hoặc parent 10: handle 20:)
+        # kèm fallback về parent 5:1 handle 10: nếu link không bật delay/netem.
         for sw in core_switches + agg_switches + access_switches:
             for intf in sw.intfList():
                 if intf.name != "lo" and PROXY_PORT_NAME not in intf.name:
+                    red_params = (
+                        f"red limit 1500000 min {k_bytes} max {k_bytes + 5000} "
+                        f"avpkt 1500 burst 25 ecn probability 1.0"
+                    )
                     sw.cmd(
-                        f"tc qdisc add dev {intf.name} parent 5:1 handle 10: red limit 1500000 "
-                        f"min {k_bytes} max {k_bytes + 5000} avpkt 1500 burst 25 ecn probability 1.0 2>/dev/null || true"
+                        f"tc qdisc add dev {intf.name} parent 10:1 handle 20: {red_params} 2>/dev/null "
+                        f"|| tc qdisc add dev {intf.name} parent 10: handle 20: {red_params} 2>/dev/null "
+                        f"|| tc qdisc add dev {intf.name} parent 5:1 handle 10: {red_params} 2>/dev/null || true"
                     )
 
     info("[+] Đang đợi 2s để Ryu Controller quét cấu trúc liên kết qua LLDP...\n")

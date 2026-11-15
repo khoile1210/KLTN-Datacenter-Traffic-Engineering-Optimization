@@ -89,9 +89,9 @@ flowchart TD
 
 ---
 
-## 3. DANH MỤC 8 HẠNG MỤC KẾ HOẠCH CHI TIẾT (WORK PACKAGES - WP)
+## 3. DANH MỤC 12 HẠNG MỤC KẾ HOẠCH CHI TIẾT (WORK PACKAGES - WP)
 
-Hệ thống kế hoạch cập nhật được phân chia thành 8 chuyên đề kỹ thuật chuyên sâu nằm trong thư mục [`.Project Plans/Updated_Plan/`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/):
+Hệ thống kế hoạch cập nhật được phân chia thành 12 chuyên đề kỹ thuật chuyên sâu nằm trong thư mục [`.Project Plans/Updated_Plan/`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/):
 
 | STT | Mã Kế Hoạch | Tên Chuyên Đề Kế Hoạch Chi Tiết | Trọng Tâm Công Nghệ & Cơ Sở Khoa Học | Trạng Thái |
 | :---: | :--- | :--- | :--- | :---: |
@@ -103,6 +103,10 @@ Hệ thống kế hoạch cập nhật được phân chia thành 8 chuyên đ�
 | 6 | [`06_INTELLIGENT_ROUTING`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/06_INTELLIGENT_ROUTING_GAT_PPO_DRL_PLAN.md) | **Định tuyến Đa đường Thông minh (GAT + PPO DRL)** | Graph Attention Network nhúng topo, DRL PPO tối ưu tỷ lệ chia tải, Môi trường Gymnasium DCN, Hàm phần thưởng Bisection BW & Link Fairness. | **Sẵn sàng triển khai** |
 | 7 | [`07_NFV_PROXY`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/07_IN_NETWORK_NFV_PROXY_PACKET_REASSEMBLY_PLAN.md) | **Ứng dụng Nhúng NFV Proxy: Phân mảnh & Tái hợp TCP** | Access switch proxy-int, Flowcell Slicing 64KB theo tỷ lệ PPO, Egress Buffer tái tổ hợp theo TCP Seq Num, Triệt tiêu rủi ro Out-of-Order ($0\%$). | **Thiết kế chi tiết** |
 | 8 | [`08_BENCHMARK_EVAL`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/08_PERFORMANCE_EVALUATION_ACADEMIC_BENCHMARK_PLAN.md) | **Thực nghiệm Đối sánh Học thuật & Tiêu chí Đánh giá** | True FCT, Tail Latency ($p95, p99$), Goodput, Bisection Bandwidth, Jain's Index, 5 kịch bản khắc nghiệt (Saturation, Failure Fail-open, Incast, Data Shift). | **Thiết kế chi tiết** |
+| 9 | [`09_DATA_NORMALIZATION`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/09_DATA_NORMALIZATION_AND_FEATURE_ENGINEERING_PLAN.md) | **Chuẩn hóa Dữ liệu & Kỹ thuật Đặc trưng Học máy** | Gán nhãn Ground-Truth $64\text{ KB}$, Lọc nhiễu, Chuẩn hóa Log-MinMax / RobustScaler cho 10 Features Bi-flow. | **Thiết kế chi tiết** |
+| 10 | [`10_TERMINOLOGY_MANUAL`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/10_SCIENTIFIC_TERMINOLOGY_AND_REFERENCE_MANUAL.md) | **Sổ tay Thuật ngữ Khoa học & Tài liệu Tham chiếu** | Giải thích toàn diện thuật ngữ SDN, Clos, ECN, eBPF, GAT-PPO và ý nghĩa từng cột CSV. | **Đã hoàn thành 100%** |
+| 11 | [`11_INTER_PLANE_ZMQ`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/11_INTER_PLANE_ZMQ_DISTRIBUTED_AI_BRIDGE_PLAN.md) | **Giao thức Liên tầng & Cầu nối ZeroMQ Phân tán cho Máy chủ AI** | Giữ nguyên ngăn xếp mạng (`OVS` $\leftrightarrow$ `Ryu` $\leftrightarrow$ `MP`), cầu nối ZeroMQ (`pyzmq`) `TCP:5555` hỗ trợ chạy AI cùng máy hoặc khác máy (qua LAN / SSH Tunnel) + Socket điều hướng nội bộ `6655`. | **Đã hoàn thành 100%** |
+| 12 | [`12_TIME_TO_STEER_11_STAGE`](file:///c:/Users/USER/Desktop/SDN%20KLTN/.Project%20Plans/Updated_Plan/12_TIME_TO_STEER_11_STAGE_TELEMETRY_BREAKDOWN_PLAN.md) | **Giải phẫu 12 Mốc Thời gian (`T0` $\rightarrow$ `T11`) & 11 Giai đoạn Time-to-Steer** | Đồng hồ bấm giờ Máy B (`dt_cls`, `dt_gat_ppo`), công thức đối xứng chia đôi đường truyền mạng `((T10 - T6) - dt_ai) / 2`, xác nhận phần cứng `EventOFPBarrierReply` và xuất 33 cột `time_to_steer_breakdown.csv`. | **Thiết kế chi tiết** |
 
 ---
 
@@ -123,7 +127,9 @@ c:\Users\USER\Desktop\SDN KLTN\
 │   ├── 07_IN_NETWORK_NFV_PROXY_PACKET_REASSEMBLY_PLAN.md
 │   ├── 08_PERFORMANCE_EVALUATION_ACADEMIC_BENCHMARK_PLAN.md
 │   ├── 09_DATA_NORMALIZATION_AND_FEATURE_ENGINEERING_PLAN.md
-│   └── 10_SCIENTIFIC_TERMINOLOGY_AND_REFERENCE_MANUAL.md
+│   ├── 10_SCIENTIFIC_TERMINOLOGY_AND_REFERENCE_MANUAL.md
+│   ├── 11_INTER_PLANE_ZMQ_DISTRIBUTED_AI_BRIDGE_PLAN.md
+│   └── 12_TIME_TO_STEER_11_STAGE_TELEMETRY_BREAKDOWN_PLAN.md
 │
 ├── controller/                                 [MẶT PHẲNG ĐIỀU KHIỂN & TELEMETRY ĐÃ HOÀN THIỆN]
 │   ├── controller.py                           <── WP2 (Ryu OpenFlow 1.3 Multi-Table Pipeline & IPC Push)

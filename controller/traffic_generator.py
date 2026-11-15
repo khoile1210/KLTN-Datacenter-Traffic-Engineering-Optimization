@@ -306,6 +306,10 @@ def parse_arguments():
         "--config", type=str, default=None,
         help="Đường dẫn file cấu hình traffic_config.json"
     )
+    parser.add_argument(
+        "--pull-ratio", type=float, default=None,
+        help="Tỷ lệ luồng Client-Pull (Download). Mặc định lấy từ traffic_config.json (0.5 = 50%% Pull, 50%% Push)"
+    )
     return parser.parse_args()
 
 
@@ -326,6 +330,8 @@ def main():
         sys.exit(1)
 
     sampler = UnifiedCdfSampler(config_path=args.config)
+    if args.pull_ratio is not None:
+        sampler.pull_ratio = max(0.0, min(1.0, float(args.pull_ratio)))
     start_flow_servers(hosts, sampler.iperf_ports)
 
     # Danh sách các host nội bộ tham gia phát sinh luồng
@@ -374,9 +380,9 @@ def main():
     last_log_time = time.time()
     last_log_flows = 0
 
-    def send_single_flow(src_cname, src_ip, dst_ip, port, s_bytes, protocol):
+    def send_single_flow(src_cname, src_ip, dst_ip, port, s_bytes, protocol, mode="push"):
         """
-        Tác dụng  : Gửi 1 luồng lưu lượng đơn lẻ từ container nguồn tới đích.
+        Tác dụng  : Gửi 1 luồng lưu lượng đơn lẻ từ container nguồn tới đích (hỗ trợ Push và Pull).
         Mô tả     : Kích hoạt client dcn_flow_engine.py bên trong container
                     nguồn với timeout xác định để tránh treo worker.
         Gọi bởi   : executor.submit() trong vòng lặp phát luồng chính.
@@ -386,9 +392,10 @@ def main():
                     port (int) — Cổng dịch vụ đích.
                     s_bytes (int) — Kích thước dữ liệu cần truyền (Bytes).
                     protocol (str) — Giao thức ("tcp" hoặc "udp").
+                    mode (str) — Chế độ truyền ("push" hoặc "pull").
         Đầu ra    : None.
         """
-        flow_cmd = f"python3 /tmp/dcn_flow_engine.py --client -d {dst_ip} -p {port} -b {s_bytes} -B {src_ip} --proto {protocol}"
+        flow_cmd = f"python3 /tmp/dcn_flow_engine.py --client -d {dst_ip} -p {port} -b {s_bytes} -B {src_ip} --proto {protocol} --mode {mode}"
         exec_in_container(
             src_cname,
             flow_cmd,
@@ -427,6 +434,7 @@ def main():
             s_raw, s_scaled = sampler.sample_flow_size()
             proto = sampler.sample_protocol()
             port = random.choice(sampler.iperf_ports)
+            mode = sampler.sample_flow_pattern(proto)
 
             # 4. Kiểm soát Backpressure trượt: Dọn dẹp futures đã hoàn tất
             active_futures = {f for f in active_futures if not f.done()}
@@ -442,7 +450,8 @@ def main():
                 dst_info["ip"],
                 port,
                 s_scaled,
-                proto
+                proto,
+                mode
             )
             active_futures.add(fut)
             flow_count += 1

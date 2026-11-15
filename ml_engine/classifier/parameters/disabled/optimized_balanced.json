@@ -1,0 +1,36 @@
+{
+  "parameter_set_id": "OPTIMIZED_BALANCED_V2",
+  "description": "Cấu hình tối ưu cân bằng toàn diện: 12 đặc trưng hành vi TCP tinh gọn, Train Undersampling (tỷ lệ 2:1) và Tinh chỉnh Ngưỡng Quyết định Youden tau* triệt tiêu False Positives",
+  "data_preprocessing": {
+    "test_size": 0.2,
+    "random_state": 42,
+    "balance_strategy": "undersample_train",
+    "undersample_ratio": 2.0
+  },
+  "shared_macro_params": {
+    "learning_rate": 0.05,
+    "n_estimators": 200,
+    "subsample": 0.8,
+    "colsample_bytree": 0.8,
+    "random_state": 42,
+    "n_jobs": -1
+  },
+  "xgboost_specific_params": {
+    "tree_method": "hist",
+    "max_depth": 6,
+    "min_child_weight": 3.0,
+    "gamma": 0.2,
+    "reg_alpha": 0.1,
+    "reg_lambda": 1.0
+  },
+  "lightgbm_specific_params": {
+    "boosting_type": "gbdt",
+    "max_depth": 6,
+    "num_leaves": 31,
+    "min_child_samples": 20,
+    "bagging_freq": 1,
+    "reg_alpha": 0.1,
+    "reg_lambda": 1.0,
+    "verbose": -1
+  }
+}

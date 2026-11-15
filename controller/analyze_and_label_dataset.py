@@ -351,18 +351,23 @@ def main():
     print(f"    - sbytes_threshold : {chosen_sb:,.0f} Bytes ({chosen_sb/1024:.1f} KB)")
     print(f"    - Sload_threshold  : {chosen_sl:,.0f} Bytes/s ({chosen_sl/1024:.1f} KB/s)")
 
-    # 5. Gán nhãn Ground-Truth chuẩn
-    is_elephant = (df["sbytes"] >= chosen_sb) | (df["Sload"] >= chosen_sl)
-    df["label"] = is_elephant.astype(int)
+    # 5. Gán nhãn Ground-Truth chuẩn (tích hợp loại trừ Microburst <= 20ms theo ChameleMon SIGCOMM 2023)
+    min_dur_th = 0.020
+    if "dur" in df.columns:
+        is_elephant = ((df["sbytes"] >= chosen_sb) | (df["Sload"] >= chosen_sl)) & (df["dur"] > min_dur_th)
+    else:
+        is_elephant = (df["sbytes"] >= chosen_sb) | (df["Sload"] >= chosen_sl)
+    # Quy ước cố định toàn hệ thống: 0 = Elephant, 1 = Mice
+    df["label"] = (~is_elephant).astype(int)
 
-    ele_count = sum(df["label"] == 1)
-    mice_count = sum(df["label"] == 0)
+    ele_count = sum(df["label"] == 0)
+    mice_count = sum(df["label"] == 1)
 
     print("\n" + "-" * 80)
     print(" KẾT QUẢ GÁN NHÃN DATASET GROUND-TRUTH")
     print("-" * 80)
-    print(f"[*] Luồng Chuột (Mice - Label 0)   : {mice_count:,} flows ({mice_count/total_flows*100:.2f}%)")
-    print(f"[*] Luồng Voi (Elephant - Label 1) : {ele_count:,} flows ({ele_count/total_flows*100:.2f}%)")
+    print(f"[*] Luồng Voi (Elephant - Label 0) : {ele_count:,} flows ({ele_count/total_flows*100:.2f}%)")
+    print(f"[*] Luồng Chuột (Mice - Label 1)   : {mice_count:,} flows ({mice_count/total_flows*100:.2f}%)")
     print("-" * 80)
 
     # 6. Xuất dataset đã gán nhãn

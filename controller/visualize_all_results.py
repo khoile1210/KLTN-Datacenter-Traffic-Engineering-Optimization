@@ -45,6 +45,7 @@ if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
 # [CHANGED] Khai báo tập trung cấu hình thư mục kết quả và tham số hiển thị
 parser = argparse.ArgumentParser(description="SDN DCN Academic Results Visualizer")
 parser.add_argument("-o", "--output-dir", default=None, help="Thư mục lưu biểu đồ kết quả")
+parser.add_argument("--no-trim", action="store_true", help="Không cắt bỏ phần đuôi idle toàn 0 ở cuối các tệp CSV")
 cli_args, _ = parser.parse_known_args()
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -155,6 +156,234 @@ def resolve_csv_path(filename):
     return direct_path
 
 
+POLLING_IDLE_TAIL_CSVS = (
+    "network_evaluation_kpis.csv",
+    "link_utilization_telemetry.csv",
+    "device_resource_utilization.csv",
+    "system_and_network_health.csv",
+    "queue_occupancy_ecn.csv",
+)
+
+FLOW_BOUNDARY_CSVS = (
+    "completed_flows_dataset.csv",
+    "traffic_flow_dataset_with_paths.csv",
+    "early_8ms_labeled_dataset.csv",
+    "microburst_client_ground_truth.csv",
+)
+
+
+def _parse_timestamp_fast(ts_str):
+    """
+    Tác dụng  : Chuyển chuỗi timestamp ISO thành đối tượng datetime nhanh và an toàn.
+    Mô tả     : Ưu tiên datetime.fromisoformat để tối ưu tốc độ khi quét file hàng triệu dòng,
+                dự phòng bằng pandas.to_datetime nếu định dạng lạ.
+    Gọi bởi   : _detect_active_cutoff_timestamp(), _read_last_csv_timestamp(), _trim_csv_after_timestamp().
+    Đầu vào   : ts_str (str) — Chuỗi thời gian cần phân tích.
+    Đầu ra    : datetime | None — Đối tượng datetime tương ứng hoặc None nếu không hợp lệ.
+    """
+    s = (ts_str or "").strip().strip('"').strip("'")
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(s)
+    except ValueError:
+        ts = pd.to_datetime(s, errors="coerce")
+        if pd.isna(ts):
+            return None
+        return ts.to_pydatetime()
+
+
+def _read_last_csv_timestamp(csv_path, ts_col=0):
+    """
+    Tác dụng  : Đọc timestamp của dòng dữ liệu cuối cùng trong tệp CSV mà không nạp cả tệp.
+    Mô tả     : Đọc khối 16KB cuối tệp theo kiểu nhị phân để kiểm tra nhanh ngưỡng thời gian cuối.
+    Gọi bởi   : _detect_active_cutoff_timestamp() và _trim_csv_after_timestamp().
+    Đầu vào   : csv_path (str) — Đường dẫn tệp CSV; ts_col (int) — Chỉ số cột timestamp.
+    Đầu ra    : datetime | None — Timestamp cuối cùng trong tệp.
+    """
+    try:
+        file_size = os.path.getsize(csv_path)
+        if file_size <= 0:
+            return None
+        with open(csv_path, "rb") as fh:
+            if file_size > 16384:
+                fh.seek(-16384, os.SEEK_END)
+            tail_lines = [ln for ln in fh.read().splitlines() if ln.strip()]
+        if not tail_lines:
+            return None
+        last_line = tail_lines[-1].decode("utf-8", errors="ignore")
+        parts = last_line.split(",")
+        if len(parts) <= ts_col:
+            return None
+        if parts[ts_col].strip().lower() == "timestamp":
+            return None
+        return _parse_timestamp_fast(parts[ts_col])
+    except Exception:
+        return None
+
+
+def _detect_active_cutoff_timestamp():
+    """
+    Tác dụng  : Xác định mốc thời gian cuối cùng có lưu lượng thực nghiệm hoạt động.
+    Mô tả     : Kết hợp mốc cuối cùng có active_flows_count > 0 trong network_evaluation_kpis.csv
+                với timestamp tối đa của các tệp luồng thực tế để không cắt nhầm luồng hợp lệ.
+    Gọi bởi   : trim_idle_csv_tails(), plot_network_kpis(), plot_jains_fairness_analysis().
+    Đầu vào   : None.
+    Đầu ra    : datetime | None — Mốc thời gian kết thúc pha chạy traffic (cutoff).
+    """
+    candidates = []
+
+    kpi_path = resolve_csv_path("network_evaluation_kpis.csv")
+    if os.path.exists(kpi_path):
+        try:
+            df_kpi = pd.read_csv(kpi_path)
+            if len(df_kpi) > 0 and "timestamp" in df_kpi.columns:
+                if "active_flows_count" in df_kpi.columns:
+                    act_mask = pd.to_numeric(df_kpi["active_flows_count"], errors="coerce").fillna(0) > 0
+                elif "total_network_throughput_mbps" in df_kpi.columns:
+                    # Fallback tránh nhiễu ARP/LLDP nền ~0.01 Mbps
+                    act_mask = pd.to_numeric(df_kpi["total_network_throughput_mbps"], errors="coerce").fillna(0) > 0.1
+                else:
+                    act_mask = pd.Series(False, index=df_kpi.index)
+
+                if act_mask.any():
+                    last_ts = _parse_timestamp_fast(str(df_kpi.loc[act_mask, "timestamp"].iloc[-1]))
+                    if last_ts is not None:
+                        candidates.append(last_ts)
+        except Exception:
+            pass
+
+    for fname in FLOW_BOUNDARY_CSVS:
+        fpath = resolve_csv_path(fname)
+        if os.path.exists(fpath):
+            last_ts = _read_last_csv_timestamp(fpath, ts_col=0)
+            if last_ts is not None:
+                candidates.append(last_ts)
+
+    return max(candidates) if candidates else None
+
+
+def _trim_csv_after_timestamp(csv_path, cutoff_dt):
+    """
+    Tác dụng  : Cắt bỏ các dòng có timestamp > cutoff_dt ở phần cuối tệp CSV (streaming in-place).
+    Mô tả     : Đọc từng dòng ở chế độ nhị phân để bảo toàn nguyên vẹn định dạng gốc của các dòng giữ lại,
+                ghi ra tệp tạm rồi thay thế nguyên tử khi thực sự có dòng bị cắt bỏ.
+    Gọi bởi   : trim_idle_csv_tails().
+    Đầu vào   : csv_path (str) — Đường dẫn CSV cần cắt; cutoff_dt (datetime) — Ngưỡng thời gian giữ lại.
+    Đầu ra    : tuple[int, int, int] — (total_data_rows, kept_rows, trimmed_rows).
+    """
+    with open(csv_path, "rb") as fin:
+        header = fin.readline()
+    if not header:
+        return (0, 0, 0)
+
+    header_cols = [c.strip().lower() for c in header.decode("utf-8", errors="ignore").split(",")]
+    if "timestamp" not in header_cols:
+        return (0, 0, 0)
+    ts_col = header_cols.index("timestamp")
+
+    # Nếu dòng cuối đã nằm trước hoặc tại cutoff_dt thì không cần ghi lại tệp
+    last_dt = _read_last_csv_timestamp(csv_path, ts_col=ts_col)
+    if last_dt is not None and last_dt <= cutoff_dt:
+        return (0, 0, 0)
+
+    tmp_path = csv_path + ".trim_tmp"
+    total_rows = 0
+    kept_rows = 0
+    trimmed_rows = 0
+
+    try:
+        with open(csv_path, "rb") as fin, open(tmp_path, "wb") as fout:
+            hdr_line = fin.readline()
+            fout.write(hdr_line)
+            for raw_line in fin:
+                if not raw_line.strip():
+                    continue
+                total_rows += 1
+                if ts_col == 0:
+                    ts_bytes = raw_line.split(b",", 1)[0]
+                else:
+                    parts = raw_line.split(b",")
+                    ts_bytes = parts[ts_col] if len(parts) > ts_col else b""
+                row_dt = _parse_timestamp_fast(ts_bytes.decode("ascii", errors="ignore"))
+                if row_dt is None or row_dt <= cutoff_dt:
+                    fout.write(raw_line)
+                    kept_rows += 1
+                else:
+                    trimmed_rows += 1
+
+        if trimmed_rows > 0:
+            os.replace(tmp_path, csv_path)
+        else:
+            os.remove(tmp_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+        raise
+
+    return (total_rows, kept_rows, trimmed_rows)
+
+
+def trim_idle_csv_tails():
+    """
+    Tác dụng  : Tự động dọn bỏ phần dữ liệu idle ở cuối các tệp CSV polling trước khi vẽ biểu đồ.
+    Mô tả     : Chỉ áp dụng cho các tệp nằm trong TARGET_DIR hoặc RESULTS_DIR hiện hành nhằm đảm bảo an toàn,
+                giữ nguyên toàn bộ pha chạy traffic thực tế và loại bỏ các dòng 0 sau khi traffic đã dừng.
+    Gọi bởi   : main() trước bước vẽ toàn bộ biểu đồ.
+    Đầu vào   : None.
+    Đầu ra    : datetime | None — Mốc cutoff đã dùng (hoặc None nếu không cần/không cắt được).
+    """
+    cutoff_dt = _detect_active_cutoff_timestamp()
+    if cutoff_dt is None:
+        return None
+
+    allowed_dirs = {os.path.abspath(TARGET_DIR), os.path.abspath(RESULTS_DIR)}
+    trimmed_any = False
+
+    print(f"[*] Kiểm tra & cắt đuôi dữ liệu idle sau mốc traffic cuối ({cutoff_dt.strftime('%Y-%m-%d %H:%M:%S.%f')})...")
+    for fname in POLLING_IDLE_TAIL_CSVS:
+        csv_path = resolve_csv_path(fname)
+        if not os.path.exists(csv_path):
+            continue
+        if os.path.dirname(os.path.abspath(csv_path)) not in allowed_dirs:
+            continue
+        try:
+            total, kept, trimmed = _trim_csv_after_timestamp(csv_path, cutoff_dt)
+            if trimmed > 0:
+                trimmed_any = True
+                print(f"    [-] {fname}: cắt {trimmed:,}/{total:,} dòng idle cuối -> còn {kept:,} dòng")
+        except Exception as e:
+            print(f"    [!] Không thể cắt {fname}: {e}")
+
+    if not trimmed_any:
+        print("    [=] Không có dữ liệu idle dư thừa ở cuối các tệp CSV.")
+    return cutoff_dt
+
+
+def _slice_active_window(df):
+    """
+    Tác dụng  : Cắt bỏ phần đuôi idle trong DataFrame KPI trước khi tính toán và vẽ biểu đồ.
+    Mô tả     : Giữ dữ liệu đến thời điểm cuối cùng còn active_flows_count > 0 (hoặc mốc cutoff chung)
+                nhằm tránh kéo dài trục thời gian sang pha rỗi ngay cả khi bật --no-trim.
+    Gọi bởi   : plot_network_kpis(), plot_jains_fairness_analysis().
+    Đầu vào   : df (pd.DataFrame) — DataFrame đã có cột timestamp dạng datetime.
+    Đầu ra    : pd.DataFrame — DataFrame đã loại bỏ phần đuôi idle.
+    """
+    if len(df) == 0 or "timestamp" not in df.columns:
+        return df
+    last_ts = None
+    if "active_flows_count" in df.columns:
+        act = pd.to_numeric(df["active_flows_count"], errors="coerce").fillna(0) > 0
+        if act.any():
+            last_ts = df.loc[act, "timestamp"].iloc[-1]
+    if last_ts is not None:
+        return df[df["timestamp"] <= last_ts].copy()
+    return df
+
+
 def plot_traffic_flows():
     """
     Tác dụng  : Vẽ biểu đồ 01_traffic_flows_characteristics.png.
@@ -175,6 +404,9 @@ def plot_traffic_flows():
     print("[*] Đang vẽ 01_traffic_flows_characteristics.png...")
     df = pd.read_csv(csv_path)
     total_records = len(df)
+    if total_records == 0:
+        print(f"[!] Tệp {csv_path} rỗng (0 bản ghi). Bỏ qua vẽ traffic flows.")
+        return
 
     # Thích ứng tự động: nếu có cờ is_completed thì lọc trực tiếp, ngược lại fallback group-by 5-tuple
     if "is_completed" in df.columns and (df["is_completed"] == 1).any():
@@ -186,6 +418,9 @@ def plot_traffic_flows():
         else:
             df_completed = df
     num_completed = len(df_completed)
+    if num_completed == 0:
+        print(f"[!] Tệp {csv_path} không có luồng hoàn tất hợp lệ (0 bản ghi). Bỏ qua vẽ traffic flows.")
+        return
 
     # Tìm tệp viễn trắc thô (traffic_flow_dataset_with_paths.csv) để vẽ đường nét đứt mờ đối sánh (nếu có)
     trace_path = resolve_csv_path("traffic_flow_dataset_with_paths.csv")
@@ -305,6 +540,10 @@ def plot_device_resources():
     
     print("[*] Đang vẽ 02_device_resource_utilization.png...")
     df = pd.read_csv(csv_path)
+    # [CHANGED] Kiểm tra phòng thủ: bỏ qua nếu file rỗng (0 bản ghi)
+    if len(df) == 0:
+        print(f"[!] Bỏ qua device resources vì file rỗng: {csv_path}")
+        return
     for col in ['cpu_percent', 'memory_usage_mb', 'tcam_entries']:
         df[col] = pd.to_numeric(df[col], errors='coerce')
         
@@ -416,6 +655,10 @@ def plot_link_utilization():
         
     print("[*] Đang vẽ 03_link_utilization_telemetry.png...")
     df = pd.read_csv(csv_path)
+    # [CHANGED] Kiểm tra phòng thủ: bỏ qua nếu file rỗng (0 bản ghi)
+    if len(df) == 0:
+        print(f"[!] Bỏ qua link utilization vì file rỗng: {csv_path}")
+        return
     for col in ['tx_rate_mbps', 'utilization_pct']:
         df[col] = pd.to_numeric(df[col], errors='coerce')
         
@@ -471,7 +714,12 @@ def plot_network_kpis():
         
     print("[*] Đang vẽ 04_network_evaluation_kpis.png...")
     df = pd.read_csv(csv_path)
+    # [CHANGED] Kiểm tra phòng thủ: bỏ qua nếu file rỗng (0 bản ghi)
+    if len(df) == 0:
+        print(f"[!] Bỏ qua KPI vì file rỗng: {csv_path}")
+        return
     df['timestamp'] = pd.to_datetime(df['timestamp'])
+    df = _slice_active_window(df)
     # Lấy trục thời gian tính bằng phút từ bắt đầu
     df['time_min'] = (df['timestamp'] - df['timestamp'].iloc[0]).dt.total_seconds() / 60.0
     
@@ -583,6 +831,10 @@ def plot_microbursts():
         
     print("[*] Đang vẽ 05_microburst_ground_truth.png...")
     df = pd.read_csv(csv_path)
+    # [CHANGED] Kiểm tra phòng thủ: bỏ qua nếu file rỗng (0 bản ghi)
+    if len(df) == 0:
+        print(f"[!] Bỏ qua microburst vì file rỗng: {csv_path}")
+        return
     for col in ['burst_bytes', 'duration_ms', 'rate_mbps']:
         df[col] = pd.to_numeric(df[col], errors='coerce')
         
@@ -640,7 +892,12 @@ def plot_jains_fairness_analysis():
         return
     print("[*] Đang vẽ 06_jains_fairness_comprehensive_analysis.png...")
     df_kpi = pd.read_csv(kpi_path)
+    # [CHANGED] Kiểm tra phòng thủ: bỏ qua nếu file rỗng (0 bản ghi)
+    if len(df_kpi) == 0:
+        print(f"[!] Bỏ qua jains fairness vì file rỗng: {kpi_path}")
+        return
     df_kpi['timestamp'] = pd.to_datetime(df_kpi['timestamp'])
+    df_kpi = _slice_active_window(df_kpi)
     df_kpi['time_min'] = (df_kpi['timestamp'] - df_kpi['timestamp'].iloc[0]).dt.total_seconds() / 60.0
 
     # 1. Method A: Link-level Fairness (Active Core Links)
@@ -770,6 +1027,127 @@ def plot_jains_fairness_analysis():
     print(f"  [+] Đã lưu: {out_file}")
 
 
+def plot_early_8ms_classifier_dataset():
+    """
+    Tác dụng  : Vẽ biểu đồ 07_early_8ms_classifier_dataset.png.
+    Mô tả     : Phân tích toàn diện Dataset huấn luyện AI Classifier thu thập tại mốc 8ms:
+                1. Tỷ lệ mất cân bằng lớp (Class Balance: Elephant vs Mice).
+                2. Hàm phân phối tích lũy ECDF sbytes sớm lúc 8ms so sánh giữa 2 lớp.
+                3. Không gian phân tách đặc trưng: Kích thước gói TB (smeansz) vs Tốc độ gói (pkt_rate).
+                4. Tương quan giữa Tải sớm Sload (Mbps) và Dung lượng cả đời luồng (final_sbytes).
+    Gọi bởi   : main() trong chu trình trực quan hóa kết quả.
+    Đầu vào   : None (đọc từ early_8ms_labeled_dataset.csv).
+    Đầu ra    : None. Tệp ảnh 300 DPI được lưu vào TARGET_DIR.
+    """
+    csv_path = resolve_csv_path("early_8ms_labeled_dataset.csv")
+    if not os.path.exists(csv_path):
+        print(f"[!] Bỏ qua biểu đồ Dataset AI 8ms vì chưa tìm thấy: {csv_path}")
+        return
+
+    try:
+        df = pd.read_csv(csv_path)
+    except Exception as e:
+        print(f"[!] Lỗi đọc {csv_path}: {e}")
+        return
+
+    if df.empty or "label" not in df.columns or len(df) < 5:
+        print(f"[!] Dataset {csv_path} chưa đủ số lượng bản ghi để vẽ biểu đồ (N={len(df)}).")
+        return
+
+    print("[*] Đang vẽ 07_early_8ms_classifier_dataset.png...")
+    total_n = len(df)
+    n_eleph = int((df["label"] == 0).sum())
+    n_mice = int((df["label"] == 1).sum())
+
+    fig, axes = plt.subplots(2, 2, figsize=(15, 12))
+
+    # 1. Phân bố nhãn Ground-Truth (Class Balance)
+    ax1 = axes[0, 0]
+    labels_pie = [f"Luồng Chuột (Mice)\nN={n_mice:,} ({n_mice/total_n*100:.1f}%)",
+                  f"Luồng Voi (Elephant)\nN={n_eleph:,} ({n_eleph/total_n*100:.1f}%)"]
+    colors_pie = ["#2ecc71", "#e74c3c"]
+    counts_pie = [n_mice, n_eleph]
+    wedges, texts, autotexts = ax1.pie(
+        counts_pie,
+        labels=labels_pie,
+        autopct="%1.1f%%",
+        startangle=140,
+        colors=colors_pie,
+        explode=[0.0, 0.08] if n_eleph > 0 else [0.0, 0.0],
+        textprops=dict(fontweight="bold", fontsize=10)
+    )
+    for at in autotexts:
+        at.set_color("white")
+        at.set_fontweight("bold")
+    imbalance_ratio = round(n_mice / max(n_eleph, 1), 2)
+    ax1.set_title(f"Tỷ lệ Cân bằng Lớp Huấn luyện (Tổng N={total_n:,})\nTỷ lệ Chuột : Voi = {imbalance_ratio}:1 (scale_pos_weight = {imbalance_ratio})",
+                  fontsize=11, fontweight="bold")
+
+    # 2. ECDF Dung lượng sớm sbytes tại mốc 8ms (Voi vs Chuột)
+    ax2 = axes[0, 1]
+    df_m = df[df["label"] == 1]["sbytes"].dropna()
+    df_e = df[df["label"] == 0]["sbytes"].dropna()
+
+    if len(df_m) > 0:
+        sort_m = np.sort(df_m)
+        ecdf_m = np.arange(1, len(sort_m) + 1) / len(sort_m)
+        ax2.plot(sort_m, ecdf_m, color="#2ecc71", linewidth=2.4, label=f"Mice at 8ms (P50={df_m.median():,.0f} B)")
+    if len(df_e) > 0:
+        sort_e = np.sort(df_e)
+        ecdf_e = np.arange(1, len(sort_e) + 1) / len(sort_e)
+        ax2.plot(sort_e, ecdf_e, color="#e74c3c", linewidth=2.4, label=f"Elephant at 8ms (P50={df_e.median():,.0f} B)")
+
+    ax2.set_xscale("log")
+    ax2.set_title("Hàm Phân phối Tích lũy (ECDF) Dung lượng sớm sbytes tại 8ms", fontsize=11, fontweight="bold")
+    ax2.set_xlabel("Early Flow Size - sbytes lúc 8ms (Bytes) [Thang Log]", fontsize=10)
+    ax2.set_ylabel("F(x) - Xác suất tích lũy", fontsize=10)
+    ax2.legend(loc="lower right", frameon=True)
+    ax2.grid(True, which="both", ls=":", alpha=0.6)
+
+    # 3. Phân tách đặc trưng: smeansz vs pkt_rate tại 8ms
+    ax3 = axes[1, 0]
+    sample_df = df.sample(min(len(df), 2000), random_state=42) if len(df) > 2000 else df
+    sample_m = sample_df[sample_df["label"] == 1]
+    sample_e = sample_df[sample_df["label"] == 0]
+
+    if len(sample_m) > 0:
+        ax3.scatter(sample_m["smeansz"], sample_m["pkt_rate"], color="#2ecc71", alpha=0.4, s=25, label=f"Mice (N={len(sample_m):,})")
+    if len(sample_e) > 0:
+        ax3.scatter(sample_e["smeansz"], sample_e["pkt_rate"], color="#e74c3c", alpha=0.7, s=35, edgecolors="#900", label=f"Elephant (N={len(sample_e):,})")
+
+    ax3.axvline(x=1500, color="#2980b9", linestyle="--", linewidth=1.2, alpha=0.7, label="Ethernet MTU (1500B)")
+    ax3.set_title("Không gian Đặc trưng: Kích thước Gói TB (smeansz) vs Tốc độ Gói (pkt_rate)", fontsize=11, fontweight="bold")
+    ax3.set_xlabel("Mean Packet Size - smeansz (Bytes/Packet)", fontsize=10)
+    ax3.set_ylabel("Packet Rate - pkt_rate (Gói/giây)", fontsize=10)
+    ax3.legend(loc="upper left", frameon=True)
+    ax3.grid(True, ls=":", alpha=0.6)
+
+    # 4. Tương quan Tải sớm Sload (Mbps) vs Tổng dung lượng cả đời (final_sbytes)
+    ax4 = axes[1, 1]
+    sload_mbps = (sample_df["Sload"] * 8.0) / 1e6
+    final_kb = sample_df["final_sbytes"] / 1024.0
+
+    ax4.scatter(sload_mbps[sample_df["label"] == 1], final_kb[sample_df["label"] == 1],
+                color="#2ecc71", alpha=0.4, s=25, label="Mice")
+    ax4.scatter(sload_mbps[sample_df["label"] == 0], final_kb[sample_df["label"] == 0],
+                color="#e74c3c", alpha=0.7, s=35, edgecolors="#900", label="Elephant")
+
+    ax4.axhline(y=64, color="#d35400", linestyle="--", linewidth=1.8, label="Ngưỡng Elephant SSoT (64 KB)")
+    ax4.set_yscale("log")
+    ax4.set_title("Tương quan: Tốc độ Bơm sớm Sload (8ms) vs Tổng Dung lượng Cả đời", fontsize=11, fontweight="bold")
+    ax4.set_xlabel("Early Send Load lúc 8ms - Sload (Mbps)", fontsize=10)
+    ax4.set_ylabel("Final Total Flow Size - final_sbytes (KB) [Thang Log]", fontsize=10)
+    ax4.legend(loc="upper left", frameon=True)
+    ax4.grid(True, which="both", ls=":", alpha=0.6)
+
+    plt.suptitle("PHÂN TÍCH ĐẶC THÙ DATASET HUẤN LUYỆN AI CLASSIFIER (EARLY 8MS + GROUND-TRUTH)", fontsize=14, fontweight="bold", y=0.99)
+    plt.tight_layout()
+    out_file = os.path.join(TARGET_DIR, "07_early_8ms_classifier_dataset.png")
+    safe_savefig(out_file, dpi=300, bbox_inches="tight")
+    plt.close()
+    print(f"  [+] Đã lưu: {out_file}")
+
+
 def create_summary_report():
     """
     Tác dụng  : Sinh tệp báo cáo tổng kết SUMMARY_REPORT.md bằng Markdown.
@@ -820,7 +1198,14 @@ def create_summary_report():
    - Tỷ lệ phân bổ lưu lượng ECMP giữa 2 Core switch (c1 vs c2).
    - Hàm phân phối tích lũy ECDF so sánh độ công bằng của 2 phương án.
 
-7. **`chart_facebook_workload_validation.png` & `ks_test_results.txt`**:
+7. **`07_early_8ms_classifier_dataset.png`**:
+   - Phân tích đặc thù Dataset huấn luyện AI Classifier (Early 8ms Features + Ground-Truth Label).
+   - Tỷ lệ mất cân bằng nhãn (Class Balance: Elephant vs Mice) phục vụ cấu hình `scale_pos_weight` cho XGBoost/LightGBM.
+   - Hàm ECDF so sánh dung lượng sớm `sbytes` lúc 8ms giữa Voi và Chuột.
+   - Không gian đặc trưng phân tách `smeansz` (Mean Packet Size) vs `pkt_rate` (Packet Rate).
+   - Tương quan giữa tốc độ bơm sớm `Sload` (Mbps) và tổng dung lượng thực tế cả đời luồng (`final_sbytes`).
+
+8. **`chart_facebook_workload_validation.png` & `ks_test_results.txt`**:
    - Biểu đồ đối soát chồng hình 3 thành phần (Overlay Plot) thực nghiệm vs lý thuyết Facebook (ACM SIGCOMM 2015): Flow Size, Flow Duration, và Inter-arrival Time (IAT).
    - Kết quả kiểm định thống kê 2 mẫu Kolmogorov-Smirnov (KS-Test) trên cả 3 chỉ số then chốt.
 """
@@ -832,7 +1217,7 @@ def create_summary_report():
 def main():
     """
     Tác dụng  : Điều khiển toàn bộ quy trình trực quan hóa kết quả thực nghiệm DCN.
-    Mô tả     : Tuần tự gọi các hàm vẽ biểu đồ 01-06, kích hoạt validate_workload_kstest.py,
+    Mô tả     : Tuần tự gọi các hàm vẽ biểu đồ 01-07, kích hoạt validate_workload_kstest.py,
                 xuất báo cáo tóm tắt Markdown và di chuyển tệp dữ liệu vào thư mục snapshot.
     Gọi bởi   : Khối __main__ khi thực thi script trực tiếp.
     Đầu vào   : None.
@@ -843,6 +1228,10 @@ def main():
     print(f" Thư mục đích: {TARGET_DIR}")
     print("=" * 80)
 
+    # 0. Cắt bỏ dữ liệu idle toàn 0 ở phần cuối các file CSV polling (nếu không truyền --no-trim)
+    if not getattr(cli_args, "no_trim", False):
+        trim_idle_csv_tails()
+
     # 1. Sinh toàn bộ hệ thống biểu đồ từ nguồn CSV (trong results/ hoặc TARGET_DIR)
     plot_traffic_flows()
     plot_device_resources()
@@ -850,6 +1239,7 @@ def main():
     plot_network_kpis()
     plot_microbursts()
     plot_jains_fairness_analysis()
+    plot_early_8ms_classifier_dataset()
 
     # 2. Chạy kiểm định thống kê học thuật KS-Test và lưu biểu đồ vào TARGET_DIR
     kstest_script = os.path.join(os.path.dirname(__file__), "validate_workload_kstest.py")

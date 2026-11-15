@@ -7,10 +7,10 @@
   "bandwidth_scaling": {
     "C_host_mbps": "ref:topology_config.json#/links/bandwidth_mbps/access_host",
     "C_paper_mbps": "ref:topology_config.json#/system_info/hardware_reference/server_nic_speed_mbps",
-    "elephant_scale_factor": 16.0,
+    "elephant_scale_factor": 48.0,
     "alpha_mice": "expr:C_host_mbps / C_host_mbps",
     "alpha_elephant": "expr:(C_host_mbps / C_paper_mbps) * elephant_scale_factor",
-    "note": "Tỷ số 1-1 trên từng đường host-access (C_host_mbps / C_paper_mbps = 15 / 10000 = 0.0015) nhân với biến điều chỉnh biên độ luồng Voi (elephant_scale_factor = 16.0) để bù hiệu ứng nén quá mức khi hạ băng thông cổng xuống 15 Mbps => alpha_elephant = 0.024. Luồng Mice (<= 64KB) giữ nguyên 100% (alpha_mice = 1.0)."
+    "note": "Tỷ số 1-1 trên từng đường host-access (C_host_mbps / C_paper_mbps = 15 / 10000 = 0.0015) nhân với biến điều chỉnh biên độ luồng Voi (elephant_scale_factor = 48.0, Đề xuất B) => alpha_elephant = 0.072 nhằm tách hẳn phân phối True Elephant khỏi vùng nén sát 64KB. Luồng Mice (<= 64KB) giữ nguyên 100% (alpha_mice = 1.0)."
   },
   "cpu_time_dilation": {
     "CPU_host_cores": "ref:topology_config.json#/hosts/resources/cpus",
@@ -21,7 +21,8 @@
   },
   "flow_threshold": {
     "S_threshold_bytes": 65536,
-    "note": "Ngưỡng phân tách luồng Voi/Chuột chuẩn Presto (64 KB). Luồng <= 64KB giữ nguyên 100%, luồng > 64KB co giãn liên tục theo biểu thức alpha_elephant."
+    "min_elephant_duration_sec": 0.020,
+    "note": "Ngưỡng phân tách luồng Voi/Chuột chuẩn Presto (64 KB). Luồng >= 64KB nhưng thời lượng <= 20ms được phân loại là Microburst (MiceFlow nhãn 1) theo tiêu chuẩn vòng điều khiển SDN-AI và ChameleMon SIGCOMM 2023. Luồng <= 64KB giữ nguyên 100%, luồng > 64KB co giãn liên tục theo biểu thức alpha_elephant."
   },
   "destination_locality": {
     "clustered": {
@@ -70,5 +71,39 @@
     ],
     "min_sleep_sec": 0.0001,
     "max_concurrency_per_host": 20
+  },
+  "traffic_patterns": {
+    "pull_ratio": 0.5,
+    "pattern_mode": "mix",
+    "client_request_bytes": 200,
+    "note": "Tỷ lệ luồng Client-Pull (Download). Mặc định 0.5 (50% Pull, 50% Push). Luồng Pull: Client gửi request ngắn 200B, Server xả dữ liệu ngược về theo phân phối Facebook ECDF."
+  },
+  "early_telemetry": {
+    "probe_cadence_sec": 0.008,
+    "max_stagnant_rounds": 6,
+    "max_probe_rounds": 12,
+    "handshake_single_dir_bytes": 140,
+    "handshake_bidir_bytes": 214,
+    "pull_request_wire_bytes": 230,
+    "awakened_window_sec": 0.008,
+    "burst_packet_ceiling": 64,
+    "burst_bytes_ceiling": 65536,
+    "max_dormant_idle_sec": 5.0,
+    "note": "Viễn trắc vi mô 2 chiều: Kiến trúc Payload-Awakened 8ms Tap Window kết hợp Dual-Instruction Tap & Instant Cut-Through. Ngay khi gói payload đầu tiên xuất hiện, mở cửa sổ Tap 8ms (awakened_window_sec = 0.008) để thu trọn vi mô gói tin và đóng Tap dứt khoát tại 8ms (Cut-Through). Van an toàn burst_packet_ceiling = 64 gói / burst_bytes_ceiling = 65536B chỉ dùng chống lũ đột biến, không cắt non pha Slow Start 12 gói."
+  },
+  "dual_scale_telemetry": {
+    "enabled": true,
+    "tap_window_sec": 0.008,
+    "tail_stats_delay_sec": 0.008,
+    "sub_window_split_sec": 0.004,
+    "note": "Viễn trắc Hợp nhất Đa thời gian (Dual-Scale Temporal Fusion): Đóng Tap Packet-In tại 8ms, giữ snapshot 8ms và hẹn +8ms (mốc ~16ms) bắn 1 OFPFlowStatsRequest gom cụm theo Switch để đọc bộ đếm phần cứng OVS (0 Packet-In), hợp nhất thành 1 bản tin duy nhất cho 1 Model 3-Class."
+  },
+  "gated_steering": {
+    "enabled": true,
+    "stage1_candidate_prob_threshold": 0.50,
+    "stage2_byte_gate_threshold_bytes": 32768,
+    "flowmod_priority": 1000,
+    "flowmod_idle_timeout_sec": 60,
+    "note": "Cơ chế điều hướng 2 giai đoạn (Two-Stage Gated Steering): Stage 1 đánh dấu mềm Elephant Candidate trong bộ nhớ RAM tại mốc quan sát sớm 8ms (chưa cài đặt luật vào TCAM switch). Stage 2 kiểm tra ngưỡng byte tích lũy (stage2_byte_gate_threshold_bytes = 32KB). Chỉ khi luồng thực sự vượt ngưỡng 32KB mới nạp FlowMod Priority 1000 bẻ lái sang đường High-Bandwidth. Các luồng Microburst ngắn tự kết thúc trước 32KB trên đường ECMP mặc định, giúp triệt tiêu 100% Ghost Rules và bảo vệ tuyệt đối dung lượng TCAM."
   }
 }

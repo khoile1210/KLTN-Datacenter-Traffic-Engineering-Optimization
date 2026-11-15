@@ -262,8 +262,8 @@ def standardize_directory(target_dir):
             final_Dpkts = max(int(item[1]["Dpkts"]) for item in group_items)
             final_dur = max(float(item[1]["dur"]) for item in group_items)
 
-        final_label = 1 if final_sbytes >= SSOT_THRESHOLD_BYTES else 0
-        if final_label == 1:
+        final_label = 0 if final_sbytes >= SSOT_THRESHOLD_BYTES else 1
+        if final_label == 0:
             total_elephants += 1
         else:
             total_mice += 1
