@@ -18,6 +18,7 @@ Chạy    : sudo python3 controller/spine_leaf_topo.py
 # 1. Standard library
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -148,6 +149,8 @@ INET_RES = INET_NODE.get("resources", HOST_RES)
 proxy_cfg = cfg.get("nfv_proxy", {})
 ENABLE_PROXY_INT = proxy_cfg.get("enable", True)
 PROXY_PORT_NAME = proxy_cfg.get("port_name", "proxy-int")
+PROXY_AUTO_START = bool(proxy_cfg.get("auto_start_daemon", True))
+PROXY_CTRL_PORT = int(proxy_cfg.get("control_udp_port", 6656))
 PROXY_SUBNET_PREFIX = proxy_cfg.get("subnet_prefix", "10.255.0.")
 PROXY_SUBNET_MASK = proxy_cfg.get("subnet_mask", "/24")
 
@@ -289,16 +292,35 @@ def build_docker_dcn():
     inet_gw_dev = INET_NODE.get("default_gw_dev", "inet-eth0")
     inet_host.cmd(f"ip route add default dev {inet_gw_dev}")
 
-    # Bước 5.1: Thiết lập cổng nội bộ NFV Proxy (proxy-int) trên Access Leaf Switches
+    # Bước 5.1: Thiết lập cổng nội bộ NFV Proxy ({sw_name}-proxy-int) trên Access Leaf Switches
+    proxy_ifaces = []
+    proxy_proc = None
     if ENABLE_PROXY_INT:
         info("[*] Bước 5.1: Thiết lập cổng nội bộ NFV Proxy trên Access Leaf Switches...\n")
         for i, a_sw in enumerate(access_switches):
             sw_name = a_sw.name
+            sw_proxy_iface = f"{sw_name}-{PROXY_PORT_NAME}"
             proxy_ip = f"{PROXY_SUBNET_PREFIX}{i+1}{PROXY_SUBNET_MASK}"
-            a_sw.cmd(f"ovs-vsctl add-port {sw_name} {PROXY_PORT_NAME} -- set Interface {PROXY_PORT_NAME} type=internal")
-            a_sw.cmd(f"ip addr add {proxy_ip} dev {PROXY_PORT_NAME}")
-            a_sw.cmd(f"ip link set dev {PROXY_PORT_NAME} up")
-            info(f"    - Switch {sw_name}: Cổng '{PROXY_PORT_NAME}' sẵn sàng (IP: {proxy_ip})\n")
+            a_sw.cmd(f"ovs-vsctl --if-exists del-port {sw_name} {PROXY_PORT_NAME} 2>/dev/null || true")
+            a_sw.cmd(f"ovs-vsctl --if-exists del-port {sw_name} {sw_proxy_iface} 2>/dev/null || true")
+            a_sw.cmd(f"ovs-vsctl add-port {sw_name} {sw_proxy_iface} -- set Interface {sw_proxy_iface} type=internal")
+            a_sw.cmd(f"ip addr add {proxy_ip} dev {sw_proxy_iface}")
+            a_sw.cmd(f"ip link set dev {sw_proxy_iface} mtu 1600 up")
+            proxy_ifaces.append(sw_proxy_iface)
+            info(f"    - Switch {sw_name}: Cổng '{sw_proxy_iface}' sẵn sàng (IP: {proxy_ip})\n")
+
+        if PROXY_AUTO_START and proxy_ifaces:
+            proxy_script = os.path.abspath(
+                os.path.join(os.path.dirname(__file__), "..", "nfv_proxy", "proxy_daemon.py")
+            )
+            if os.path.exists(proxy_script):
+                try:
+                    proxy_proc = subprocess.Popen(
+                        [sys.executable, proxy_script, "--ctrl-port", str(PROXY_CTRL_PORT), "--interfaces", *proxy_ifaces]
+                    )
+                    info(f"[+] Đã khởi chạy NFV Proxy Daemon (PID={proxy_proc.pid}) trên {len(proxy_ifaces)} cổng.\n")
+                except Exception as pe:
+                    info(f"[!] Cảnh báo không thể khởi động tự động NFV Proxy Daemon: {pe}\n")
 
     # Bước 5.2: Kích hoạt ECN (Explicit Congestion Notification) & Ngưỡng đánh dấu K
     ecn_cfg = load_ecn_settings()
@@ -344,6 +366,15 @@ def build_docker_dcn():
     CLI(net)
 
     info("[*] Đang dừng hạ tầng mạng Mininet...\n")
+    if proxy_proc is not None:
+        try:
+            proxy_proc.terminate()
+            proxy_proc.wait(timeout=3)
+        except Exception:
+            try:
+                proxy_proc.kill()
+            except Exception:
+                pass
     net.stop()
 
 

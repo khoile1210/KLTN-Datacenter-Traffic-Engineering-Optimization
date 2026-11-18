@@ -1,0 +1,4 @@
+architecture,snapshot_dir,total_flows,mice_count,elephant_count,mice_fct_p50_ms,mice_fct_p95_ms,mice_fct_p99_ms,mice_norm_fct_mean,elephant_goodput_mbps,jains_fairness_link,jains_fairness_flow,max_link_util_pct,drop_rate_pct,tcam_peak_rules,tts_total_mean_ms,tts_total_p95_ms,proxy_reordered_pkts,proxy_tx_flowcells,tcam_saved_vs_base_pct
+Pure ECMP (Offline Sim),DCNGymEnv,384,384,384,47.0,47.0,47.0,18.805,8.072,0.7122,0.7122,170.42,7.2982,240,0.0,0.0,0,0,0.0
+Inverse-Util Heuristic (Offline Sim),DCNGymEnv,384,384,384,13.531,47.0,47.0,11.333,8.594,0.7958,0.7958,130.99,1.0917,48,19.5,24.0,0,0,80.0
+GAT+PPO Trained (Offline Sim),DCNGymEnv,384,384,384,14.325,47.0,47.0,11.705,8.592,0.7957,0.7957,131.53,1.1174,48,19.5,24.0,0,0,80.0

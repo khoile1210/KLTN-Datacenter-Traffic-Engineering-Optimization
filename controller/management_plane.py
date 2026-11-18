@@ -92,6 +92,7 @@ OUTPUT_HEALTH_CSV = os.path.join(RESULTS_DIR, "system_and_network_health.csv")
 OUTPUT_LINK_CSV = os.path.join(RESULTS_DIR, "link_utilization_telemetry.csv")
 OUTPUT_KPI_CSV = os.path.join(RESULTS_DIR, "network_evaluation_kpis.csv")
 OUTPUT_QUEUE_CSV = os.path.join(RESULTS_DIR, "queue_occupancy_ecn.csv")
+OUTPUT_TTS_CSV = os.path.join(RESULTS_DIR, "time_to_steer_11_stages.csv")
 
 # ==============================================================================
 # ĐỊNH NGHĨA CẤU TRÚC TIÊU ĐỀ CSV CHO CÁC BỘ METRICS
@@ -164,6 +165,15 @@ KPI_CSV_HEADERS = [
 QUEUE_CSV_HEADERS = [
     "timestamp", "interface", "qdisc_kind", "backlog_bytes", "backlog_packets",
     "qlen", "drops", "ecn_marked", "overlimits"
+]
+
+# Bộ 6: Phân rã 11 giai đoạn Time-to-Steer (WP12)
+TTS_CSV_HEADERS = [
+    "timestamp", "flow_instance_id", "src_dpid", "src_ip", "dst_ip",
+    "src_port", "dst_port", "proto", "selected_uplink_port",
+    "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11",
+    "stage1_ms", "stage2_ms", "stage3_ms", "stage4_ms", "stage5_ms", "stage6_ms",
+    "stage7_ms", "stage8_ms", "stage9_ms", "stage10_ms", "stage11_ms", "total_tts_ms"
 ]
 
 
@@ -1128,27 +1138,80 @@ class ZmqAiBridgeClient:
         except Exception:
             self.ryu_sock = None
 
+    def _infer_switch_tier_norm(self, sw_name: str) -> float:
+        """Chuẩn hóa cấp phân tầng switch bất biến theo kích thước topo (Access=0.0, Agg=0.5, Core=1.0)."""
+        name = str(sw_name).lower()
+        if name.startswith("c"):
+            return 1.0
+        if name.startswith("ag"):
+            return 0.5
+        return 0.0
+
     def update_graph_state(self, link_records, health_records):
-        """Cập nhật ảnh chụp ma trận trạng thái đồ thị mạng G_t mới nhất từ chu kỳ Polling."""
-        node_feats = []
+        """
+        Cập nhật ma trận trạng thái đồ thị mạng G_t từ Telemetry thực tế (đọc động từ topo switch-to-switch,
+        không dùng raw DPID và không nối cạnh tuần tự giả idx -> idx+1).
+        """
+        sw_health_map = {}
         for h in (health_records or []):
             if "Switch" in str(h.get("node_type", "")):
-                node_feats.append([
-                    round(float(h.get("cpu_usage_pct", 0.0)) / 100.0, 4),
-                    round(float(h.get("ram_usage_pct", 0.0)) / 100.0, 4),
-                    round(float(h.get("total_tx_dropped", 0)), 1)
-                ])
-        src_nodes, dst_nodes, edge_utils = [], [], []
-        for idx, lrec in enumerate(link_records or []):
-            src_nodes.append(idx)
-            dst_nodes.append(idx + 1)
-            edge_utils.append(round(float(lrec.get("utilization_pct", 0.0)) / 100.0, 4))
+                sw_name = str(h.get("node_name", "")).strip()
+                if sw_name:
+                    sw_health_map[sw_name] = h
+
+        # Gom danh sách các cạnh liên kết Switch <-> Switch có hướng thực tế
+        inter_sw_links = []
+        sw_names_from_links = set()
+        for lrec in (link_records or []):
+            s_node = str(lrec.get("src_node", "")).strip()
+            d_node = str(lrec.get("dst_node", "")).strip()
+            l_type = str(lrec.get("link_type", ""))
+            # Chỉ lấy cạnh giữa các Switch (bỏ qua Access-Host / Core-Inet để đồng nhất đồ thị chuyển mạch)
+            if l_type in ("Access-Host", "Core-Inet") or d_node.startswith("h") or d_node == "inet":
+                continue
+            if s_node and d_node:
+                inter_sw_links.append((s_node, d_node, lrec))
+                sw_names_from_links.add(s_node)
+                sw_names_from_links.add(d_node)
+
+        all_sw_names = sorted(sw_health_map.keys() | sw_names_from_links)
+        name_to_idx = {name: i for i, name in enumerate(all_sw_names)}
+
+        # Đặc trưng node chuẩn hóa (5 chiều, bất biến DPID): [tier_norm, cpu_0_1, ram_0_1, tcam_0_1, drop_norm]
+        node_feats = []
+        for sw_name in all_sw_names:
+            h = sw_health_map.get(sw_name, {})
+            drops = float(h.get("total_tx_dropped", 0.0)) + float(h.get("total_rx_dropped", 0.0))
+            node_feats.append([
+                self._infer_switch_tier_norm(sw_name),
+                round(min(float(h.get("cpu_usage_pct", 0.0)) / 100.0, 1.0), 4),
+                round(min(float(h.get("ram_usage_pct", 0.0)) / 100.0, 1.0), 4),
+                round(min(float(h.get("tcam_usage_pct", 0.0)) / 100.0, 1.0), 4),
+                round(min(drops / 1000.0, 1.0), 4),
+            ])
+
+        src_nodes, dst_nodes, edge_utils, edge_attrs = [], [], [], []
+        for s_node, d_node, lrec in inter_sw_links:
+            u_idx = name_to_idx.get(s_node)
+            v_idx = name_to_idx.get(d_node)
+            if u_idx is None or v_idx is None:
+                continue
+            util_0_1 = round(min(max(float(lrec.get("utilization_pct", 0.0)) / 100.0, 0.0), 1.0), 4)
+            cap_norm = round(min(float(lrec.get("capacity_mbps", 20.0)) / 100.0, 1.0), 4)
+            drop_norm = round(min(float(lrec.get("tx_dropped_delta", 0.0)) / 100.0, 1.0), 4)
+            err_norm = round(min(float(lrec.get("tx_errors_delta", 0.0)) / 100.0, 1.0), 4)
+            src_nodes.append(u_idx)
+            dst_nodes.append(v_idx)
+            edge_utils.append(util_0_1)
+            edge_attrs.append([util_0_1, cap_norm, drop_norm, err_norm])
 
         with self._graph_lock:
             self._latest_graph_state = {
+                "node_names": all_sw_names,
                 "node_features": node_feats,
                 "edge_index": [src_nodes, dst_nodes],
-                "edge_attr_utilization": edge_utils
+                "edge_attr": edge_attrs,
+                "edge_attr_utilization": edge_utils,
             }
 
     def enqueue_early_flow(self, evt: dict):
@@ -1235,6 +1298,7 @@ class ZmqAiBridgeClient:
             "graph_state_gt": graph_gt,
             "timestamps_envelope": {
                 "t5_stage2_detect": time.time(),
+                "t5_mp_ipc_recv": time.time(),
                 "t6_mp_zmq_send": 0.0
             }
         }
@@ -1421,15 +1485,16 @@ class TelemetryIPCClientThread(threading.Thread):
     Hỗ trợ tự động tái kết nối ở tầng C++ (libzmq), định kỳ chạy TTL Sweeper và tự động fallback
     về TCP Socket nếu môi trường chưa cài đặt pyzmq.
     """
-    def __init__(self, stitcher, host="127.0.0.1", port=6654, ai_bridge=None):
+    def __init__(self, stitcher, host="127.0.0.1", port=6654, ai_bridge=None, tts_csv=None):
         """
         Tác dụng  : Khởi tạo luồng client nhận stream ZeroMQ PULL từ Ryu Controller.
-        Mô tả     : Thiết lập đối tượng stitcher, host, port, ai_bridge và cờ running.
+        Mô tả     : Thiết lập đối tượng stitcher, host, port, ai_bridge, tts_csv và cờ running.
         Gọi bởi   : ComprehensiveManagementPlane.__init__().
         Đầu vào   : stitcher (BiFlowStitcher) — Đối tượng ghép luồng 2 chiều.
                     host (str) — Địa chỉ IP IPC Server (mặc định "127.0.0.1").
                     port (int) — Cổng lắng nghe IPC Stream (mặc định 6654).
                     ai_bridge (ZmqAiBridgeClient | None) — Cầu nối ZeroMQ sang AI Server (None khi tắt AI).
+                    tts_csv (str | None) — Đường dẫn CSV ghi log 11 giai đoạn Time-to-Steer (WP12).
         Đầu ra    : None.
         """
         super(TelemetryIPCClientThread, self).__init__(daemon=True, name="TelemetryIPCReceiver")
@@ -1437,12 +1502,26 @@ class TelemetryIPCClientThread(threading.Thread):
         self.host = host
         self.port = port
         self.ai_bridge = ai_bridge
+        self.tts_csv = tts_csv
+        self._tts_lock = threading.Lock()
         self.running = True
 
     def _process_incoming_event(self, evt: dict):
         if not isinstance(evt, dict):
             return
-        if evt.get("type") == "EARLY_FLOW_STATS":
+        ev_type = evt.get("type")
+        if ev_type == "TIME_TO_STEER_COMPLETED":
+            if self.tts_csv:
+                row = {col: evt.get(col, "") for col in TTS_CSV_HEADERS}
+                with self._tts_lock:
+                    try:
+                        pd.DataFrame([row]).reindex(columns=TTS_CSV_HEADERS).to_csv(
+                            self.tts_csv, mode="a", header=False, index=False
+                        )
+                    except Exception:
+                        pass
+            return
+        if ev_type == "EARLY_FLOW_STATS":
             t5_recv = time.time()
             evt.setdefault("timestamps_envelope", {})["t5_mp_ipc_recv"] = t5_recv
             if self.ai_bridge is not None:
@@ -1583,6 +1662,7 @@ class ComprehensiveManagementPlane:
         self.link_csv = OUTPUT_LINK_CSV
         self.kpi_csv = OUTPUT_KPI_CSV
         self.queue_csv = OUTPUT_QUEUE_CSV
+        self.tts_csv = OUTPUT_TTS_CSV
 
         self.topo_graph = nx.DiGraph()
 
@@ -1656,7 +1736,7 @@ class ComprehensiveManagementPlane:
         else:
             self.ai_bridge = None
         self.ipc_client = TelemetryIPCClientThread(
-            self.biflow_stitcher, host="127.0.0.1", port=6654, ai_bridge=self.ai_bridge
+            self.biflow_stitcher, host="127.0.0.1", port=6654, ai_bridge=self.ai_bridge, tts_csv=self.tts_csv
         )
         self.ipc_client.start()
 
@@ -1801,7 +1881,8 @@ class ComprehensiveManagementPlane:
             (self.health_csv, HEALTH_CSV_HEADERS, "Sức khỏe hệ thống và switch OVS"),
             (self.link_csv, LINK_CSV_HEADERS, "Giám sát & Đánh giá băng thông liên kết (Link Telemetry)"),
             (self.kpi_csv, KPI_CSV_HEADERS, "Chỉ số KPI đánh giá toàn mạng (Benchmark KPIs)"),
-            (self.queue_csv, QUEUE_CSV_HEADERS, "Giám sát độ sâu hàng đợi OVS & nhãn ECN (Queue Occupancy & ECN Backlog)")
+            (self.queue_csv, QUEUE_CSV_HEADERS, "Giám sát độ sâu hàng đợi OVS & nhãn ECN (Queue Occupancy & ECN Backlog)"),
+            (self.tts_csv, TTS_CSV_HEADERS, "Đo lường phân rã 11 giai đoạn Time-to-Steer (WP12)")
         ]
         for path, headers, desc in files_headers:
             if not os.path.exists(path):
@@ -1846,10 +1927,11 @@ class ComprehensiveManagementPlane:
                 "bandwidth_access_host_mbps": self.bw_access_host
             },
             "labeling_policy": {
-                "raw_telemetry_label": "Strictly label = -1 (Unlabeled raw telemetry preserved; ground-truth labeling is executed during Data Normalization WP09 via prepare_dataset.py)",
+                "raw_telemetry_label": "Strictly label = -1 (Unlabeled raw telemetry preserved; ground-truth labeling is executed during Data Normalization WP09 via standardize_dataset_v2.py / preprocess.py)",
                 "ssot_threshold_bytes": self.s_threshold_bytes or 65536,
-                "definition": "Elephant: final_sbytes >= 65536 bytes (64 KB); Mice: final_sbytes < 65536 bytes",
-                "early_budget": "WP05: dur <= 0.010s OR (Spkts + Dpkts) <= 10 packets",
+                "min_elephant_duration_sec": getattr(self, "min_elephant_dur_sec", 0.020),
+                "definition": "Class 0 = Elephant: total_bytes >= 65536 bytes (64 KB) AND final_dur > 0.020s; Class 1 = Med/Burst (16-64KB or <=20ms); Class 2 = Small Mice (<16KB)",
+                "early_budget": "WP05 Dual-Scale 16ms: 8ms Awakened Tap Window + 8ms OVS Hardware Tail Stats (LightGBM 13f, tau*=0.40)",
                 "direction_policy": "Client-Initiator Direction Lock (src_ip = Client, dst_ip = Server invariant)"
             },
             "csv_files": {
@@ -1857,7 +1939,8 @@ class ComprehensiveManagementPlane:
                 "completed_flows_dataset.csv": "SSoT completed flow records emitted upon rule expiry",
                 "link_utilization_telemetry.csv": "Hardware link utilization and loss telemetry",
                 "network_evaluation_kpis.csv": "Aggregate network KPIs, throughput, and Jain's Fairness Index",
-                "queue_occupancy_ecn.csv": "OVS TC queue depth and ECN backlog telemetry"
+                "queue_occupancy_ecn.csv": "OVS TC queue depth and ECN backlog telemetry",
+                "time_to_steer_11_stages.csv": "WP12 11-stage Time-to-Steer latency breakdown with OpenFlow Barrier ACK"
             }
         }
         try:

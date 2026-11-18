@@ -136,7 +136,12 @@
     "enable": true,
     "port_name": "proxy-int",
     "subnet_prefix": "10.255.0.",
-    "subnet_mask": "/24"
+    "subnet_mask": "/24",
+    "control_host": "127.0.0.1",
+    "control_udp_port": 6656,
+    "auto_start_daemon": true,
+    "cell_size_bytes": 65536,
+    "reorder_timeout_ms": 4.0
   },
   "telemetry_ipc_bus": {
     "enable": true,
@@ -147,7 +152,7 @@
     "note": "Đường ống ZeroMQ PUSH/PULL tốc độ cao truyền sự kiện EARLY_FLOW_STATS và FLOW_REMOVED từ controller.py sang management_plane.py để thu thập Dataset."
   },
   "ai_plane_bridge": {
-    "enable": false,
+    "enable": true,
     "protocol": "zeromq",
     "ai_server_endpoint": "tcp://127.0.0.1:5555",
     "ryu_steer_ipc_host": "127.0.0.1",
@@ -160,7 +165,7 @@
     "stage2_catchup_enable": true,
     "stage2_threshold_bytes": 65536,
     "stage2_min_delta_bytes": 65536,
-    "note": "Đặt enable=false trong giai đoạn thu thập Dataset (chưa train model). Khi enable=true: Lớp 1 (8ms) bỏ qua luồng Chuột siêu nhỏ (<1500B VÀ <3 pkts) trước khi gọi XGBoost+GAT-PPO; Lớp 2 (500ms) bắt luồng Voi khởi động chậm/bị sót (>=64KB hoặc tăng >=64KB/chu kỳ) chuyển thẳng vào GAT-PPO (skip_classifier=true). Việc ghi CSV luôn giữ 100% luồng, không phụ thuộc các bộ lọc này."
+    "note": "Closed-Loop AI Plane đã BẬT (enable=true) sử dụng LightGBM 16ms 13f + Pure-PyTorch GAT+PPO + Cổng 2 tầng 48KB + NFV Proxy 64KB Flowcell. Đặt false nếu muốn thu thập Dataset thuần."
   },
   "early_labeled_dataset": {
     "enable": true,

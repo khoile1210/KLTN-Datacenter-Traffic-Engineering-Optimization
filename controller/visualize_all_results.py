@@ -112,7 +112,10 @@ def move_csv_files_to_target():
         return moved_files
     for fname in os.listdir(RESULTS_DIR):
         src_path = os.path.join(RESULTS_DIR, fname)
-        if os.path.isfile(src_path) and (fname.lower().endswith(".csv") or fname.lower() == "run_manifest.json"):
+        if os.path.isfile(src_path) and (
+            fname.lower().endswith(".csv")
+            or fname.lower() in ("run_manifest.json", "nfv_proxy_stats.json")
+        ):
             dst_path = os.path.join(TARGET_DIR, fname)
             if os.path.abspath(src_path) != os.path.abspath(dst_path):
                 shutil.move(src_path, dst_path)
@@ -1030,18 +1033,13 @@ def plot_jains_fairness_analysis():
 def plot_early_8ms_classifier_dataset():
     """
     Tác dụng  : Vẽ biểu đồ 07_early_8ms_classifier_dataset.png.
-    Mô tả     : Phân tích toàn diện Dataset huấn luyện AI Classifier thu thập tại mốc 8ms:
-                1. Tỷ lệ mất cân bằng lớp (Class Balance: Elephant vs Mice).
-                2. Hàm phân phối tích lũy ECDF sbytes sớm lúc 8ms so sánh giữa 2 lớp.
-                3. Không gian phân tách đặc trưng: Kích thước gói TB (smeansz) vs Tốc độ gói (pkt_rate).
-                4. Tương quan giữa Tải sớm Sload (Mbps) và Dung lượng cả đời luồng (final_sbytes).
-    Gọi bởi   : main() trong chu trình trực quan hóa kết quả.
-    Đầu vào   : None (đọc từ early_8ms_labeled_dataset.csv).
-    Đầu ra    : None. Tệp ảnh 300 DPI được lưu vào TARGET_DIR.
+    Mô tả     : Phân tích toàn diện Dataset Dual-Scale (8ms + 8ms ~16ms) phục vụ AI Classifier:
+                Hỗ trợ đồng thời định dạng chuẩn 3 lớp (0=Elephant, 1=Med/Burst, 2=Small Mice)
+                và định dạng 2 lớp cũ (0=Elephant, 1=Mice).
     """
     csv_path = resolve_csv_path("early_8ms_labeled_dataset.csv")
     if not os.path.exists(csv_path):
-        print(f"[!] Bỏ qua biểu đồ Dataset AI 8ms vì chưa tìm thấy: {csv_path}")
+        print(f"[!] Bỏ qua biểu đồ Dataset AI 16ms vì chưa tìm thấy: {csv_path}")
         return
 
     try:
@@ -1055,94 +1053,192 @@ def plot_early_8ms_classifier_dataset():
         return
 
     print("[*] Đang vẽ 07_early_8ms_classifier_dataset.png...")
+    df = df.copy()
+    has_fin_pair = "final_sbytes" in df.columns and "final_dbytes" in df.columns
+    fin_tot = (df["final_sbytes"].fillna(0) + df["final_dbytes"].fillna(0)) if has_fin_pair else df["sbytes"].fillna(0)
+    obs_tot = df["sbytes"].fillna(0) + df["dbytes"].fillna(0)
+
+    # Phân tầng 3 lớp theo chuẩn SSoT (0=Elephant >=64KB & dur>20ms; 1=Med/Burst; 2=Small <16KB)
+    is_3class = (df["label"] == 2).any()
+    if is_3class:
+        tier_label = df["label"]
+    elif has_fin_pair and "final_dur" in df.columns:
+        tier_label = np.where(
+            (fin_tot >= 65536) & (df["final_dur"] > 0.020),
+            0,
+            np.where(fin_tot >= 16384, 1, 2)
+        )
+    else:
+        tier_label = np.where(df["label"] == 0, 0, 2)
+    df["_tier"] = tier_label
+
     total_n = len(df)
-    n_eleph = int((df["label"] == 0).sum())
-    n_mice = int((df["label"] == 1).sum())
+    n_eleph = int((df["_tier"] == 0).sum())
+    n_med = int((df["_tier"] == 1).sum())
+    n_small = int((df["_tier"] == 2).sum())
 
     fig, axes = plt.subplots(2, 2, figsize=(15, 12))
 
-    # 1. Phân bố nhãn Ground-Truth (Class Balance)
+    # 1. Phân bố nhãn Ground-Truth (3 lớp hoặc 2 lớp)
     ax1 = axes[0, 0]
-    labels_pie = [f"Luồng Chuột (Mice)\nN={n_mice:,} ({n_mice/total_n*100:.1f}%)",
-                  f"Luồng Voi (Elephant)\nN={n_eleph:,} ({n_eleph/total_n*100:.1f}%)"]
-    colors_pie = ["#2ecc71", "#e74c3c"]
-    counts_pie = [n_mice, n_eleph]
-    wedges, texts, autotexts = ax1.pie(
+    if n_med > 0:
+        labels_pie = [
+            f"Small Mice (<16KB)\nN={n_small:,} ({n_small/total_n*100:.1f}%)",
+            f"Med / Burst (16-64KB / <=20ms)\nN={n_med:,} ({n_med/total_n*100:.1f}%)",
+            f"Elephant (>=64KB & >20ms)\nN={n_eleph:,} ({n_eleph/total_n*100:.1f}%)"
+        ]
+        counts_pie = [n_small, n_med, n_eleph]
+        colors_pie = ["#2ecc71", "#f39c12", "#e74c3c"]
+        explode_pie = [0.0, 0.03, 0.08] if n_eleph > 0 else [0.0, 0.0, 0.0]
+    else:
+        labels_pie = [
+            f"Luồng Chuột (Mice)\nN={n_small:,} ({n_small/total_n*100:.1f}%)",
+            f"Luồng Voi (Elephant)\nN={n_eleph:,} ({n_eleph/total_n*100:.1f}%)"
+        ]
+        counts_pie = [n_small, n_eleph]
+        colors_pie = ["#2ecc71", "#e74c3c"]
+        explode_pie = [0.0, 0.08] if n_eleph > 0 else [0.0, 0.0]
+
+    _, _, autotexts = ax1.pie(
         counts_pie,
         labels=labels_pie,
         autopct="%1.1f%%",
         startangle=140,
         colors=colors_pie,
-        explode=[0.0, 0.08] if n_eleph > 0 else [0.0, 0.0],
-        textprops=dict(fontweight="bold", fontsize=10)
+        explode=explode_pie,
+        textprops=dict(fontweight="bold", fontsize=9.5)
     )
     for at in autotexts:
         at.set_color("white")
         at.set_fontweight("bold")
-    imbalance_ratio = round(n_mice / max(n_eleph, 1), 2)
-    ax1.set_title(f"Tỷ lệ Cân bằng Lớp Huấn luyện (Tổng N={total_n:,})\nTỷ lệ Chuột : Voi = {imbalance_ratio}:1 (scale_pos_weight = {imbalance_ratio})",
+    imbalance_ratio = round((n_small + n_med) / max(n_eleph, 1), 2)
+    ax1.set_title(f"Phân bố 3 Tầng Lưu lượng Dual-Scale 16ms (Tổng N={total_n:,})\nTỷ lệ Non-Elephant : Elephant = {imbalance_ratio}:1",
                   fontsize=11, fontweight="bold")
 
-    # 2. ECDF Dung lượng sớm sbytes tại mốc 8ms (Voi vs Chuột)
+    # 2. ECDF Tổng dung lượng quan sát sớm (~16ms)
     ax2 = axes[0, 1]
-    df_m = df[df["label"] == 1]["sbytes"].dropna()
-    df_e = df[df["label"] == 0]["sbytes"].dropna()
+    for tid, tname, tcol in [(2, "Small Mice", "#2ecc71"), (1, "Med/Burst", "#f39c12"), (0, "Elephant", "#e74c3c")]:
+        vals = obs_tot[df["_tier"] == tid].dropna()
+        vals = vals[vals > 0]
+        if len(vals) > 0:
+            sv = np.sort(vals)
+            ecdf = np.arange(1, len(sv) + 1) / len(sv)
+            ax2.plot(sv, ecdf, color=tcol, linewidth=2.3, label=f"{tname} (P50={vals.median():,.0f} B)")
 
-    if len(df_m) > 0:
-        sort_m = np.sort(df_m)
-        ecdf_m = np.arange(1, len(sort_m) + 1) / len(sort_m)
-        ax2.plot(sort_m, ecdf_m, color="#2ecc71", linewidth=2.4, label=f"Mice at 8ms (P50={df_m.median():,.0f} B)")
-    if len(df_e) > 0:
-        sort_e = np.sort(df_e)
-        ecdf_e = np.arange(1, len(sort_e) + 1) / len(sort_e)
-        ax2.plot(sort_e, ecdf_e, color="#e74c3c", linewidth=2.4, label=f"Elephant at 8ms (P50={df_e.median():,.0f} B)")
-
+    ax2.axvline(x=49152, color="#8e44ad", linestyle="--", linewidth=1.6, label="Stage 2 Gate (48 KB)")
     ax2.set_xscale("log")
-    ax2.set_title("Hàm Phân phối Tích lũy (ECDF) Dung lượng sớm sbytes tại 8ms", fontsize=11, fontweight="bold")
-    ax2.set_xlabel("Early Flow Size - sbytes lúc 8ms (Bytes) [Thang Log]", fontsize=10)
+    ax2.set_title("ECDF Dung lượng Tích lũy Sớm (~16ms Bi-flow)", fontsize=11, fontweight="bold")
+    ax2.set_xlabel("Early Observed Bytes (sbytes + dbytes) [Thang Log]", fontsize=10)
     ax2.set_ylabel("F(x) - Xác suất tích lũy", fontsize=10)
     ax2.legend(loc="lower right", frameon=True)
     ax2.grid(True, which="both", ls=":", alpha=0.6)
 
-    # 3. Phân tách đặc trưng: smeansz vs pkt_rate tại 8ms
+    # 3. Phân tách đặc trưng: tail_byte_rate (hoặc pkt_rate) vs smeansz
     ax3 = axes[1, 0]
-    sample_df = df.sample(min(len(df), 2000), random_state=42) if len(df) > 2000 else df
-    sample_m = sample_df[sample_df["label"] == 1]
-    sample_e = sample_df[sample_df["label"] == 0]
-
-    if len(sample_m) > 0:
-        ax3.scatter(sample_m["smeansz"], sample_m["pkt_rate"], color="#2ecc71", alpha=0.4, s=25, label=f"Mice (N={len(sample_m):,})")
-    if len(sample_e) > 0:
-        ax3.scatter(sample_e["smeansz"], sample_e["pkt_rate"], color="#e74c3c", alpha=0.7, s=35, edgecolors="#900", label=f"Elephant (N={len(sample_e):,})")
+    sample_df = df.sample(min(len(df), 2500), random_state=42) if len(df) > 2500 else df
+    y_col = "tail_byte_rate" if "tail_byte_rate" in sample_df.columns else "pkt_rate"
+    for tid, tname, tcol, alp in [(2, "Small", "#2ecc71", 0.35), (1, "Med/Burst", "#f39c12", 0.5), (0, "Elephant", "#e74c3c", 0.7)]:
+        sub = sample_df[sample_df["_tier"] == tid]
+        if len(sub) > 0 and "smeansz" in sub.columns:
+            ax3.scatter(sub["smeansz"], sub[y_col], color=tcol, alpha=alp, s=28, label=f"{tname} (N={len(sub):,})")
 
     ax3.axvline(x=1500, color="#2980b9", linestyle="--", linewidth=1.2, alpha=0.7, label="Ethernet MTU (1500B)")
-    ax3.set_title("Không gian Đặc trưng: Kích thước Gói TB (smeansz) vs Tốc độ Gói (pkt_rate)", fontsize=11, fontweight="bold")
+    ax3.set_title(f"Không gian Đặc trưng: smeansz vs {y_col}", fontsize=11, fontweight="bold")
     ax3.set_xlabel("Mean Packet Size - smeansz (Bytes/Packet)", fontsize=10)
-    ax3.set_ylabel("Packet Rate - pkt_rate (Gói/giây)", fontsize=10)
+    ax3.set_ylabel(f"{y_col}", fontsize=10)
     ax3.legend(loc="upper left", frameon=True)
     ax3.grid(True, ls=":", alpha=0.6)
 
-    # 4. Tương quan Tải sớm Sload (Mbps) vs Tổng dung lượng cả đời (final_sbytes)
+    # 4. Tương quan Tải sớm Sload (Mbps) vs Tổng dung lượng cả đời (KB)
     ax4 = axes[1, 1]
     sload_mbps = (sample_df["Sload"] * 8.0) / 1e6
-    final_kb = sample_df["final_sbytes"] / 1024.0
+    sample_fin_tot = (sample_df["final_sbytes"] + sample_df["final_dbytes"]) if has_fin_pair else sample_df["sbytes"]
+    final_kb = np.maximum(sample_fin_tot / 1024.0, 0.05)
 
-    ax4.scatter(sload_mbps[sample_df["label"] == 1], final_kb[sample_df["label"] == 1],
-                color="#2ecc71", alpha=0.4, s=25, label="Mice")
-    ax4.scatter(sload_mbps[sample_df["label"] == 0], final_kb[sample_df["label"] == 0],
-                color="#e74c3c", alpha=0.7, s=35, edgecolors="#900", label="Elephant")
+    for tid, tname, tcol in [(2, "Small", "#2ecc71"), (1, "Med/Burst", "#f39c12"), (0, "Elephant", "#e74c3c")]:
+        mask = sample_df["_tier"] == tid
+        if mask.any():
+            ax4.scatter(sload_mbps[mask], final_kb[mask], color=tcol, alpha=0.55, s=28, label=tname)
 
     ax4.axhline(y=64, color="#d35400", linestyle="--", linewidth=1.8, label="Ngưỡng Elephant SSoT (64 KB)")
     ax4.set_yscale("log")
-    ax4.set_title("Tương quan: Tốc độ Bơm sớm Sload (8ms) vs Tổng Dung lượng Cả đời", fontsize=11, fontweight="bold")
-    ax4.set_xlabel("Early Send Load lúc 8ms - Sload (Mbps)", fontsize=10)
-    ax4.set_ylabel("Final Total Flow Size - final_sbytes (KB) [Thang Log]", fontsize=10)
+    ax4.set_title("Tương quan: Tốc độ Sớm Sload vs Dung lượng Tổng Cả đời", fontsize=11, fontweight="bold")
+    ax4.set_xlabel("Early Send Load - Sload (Mbps)", fontsize=10)
+    ax4.set_ylabel("Final Total Bytes (KB) [Thang Log]", fontsize=10)
     ax4.legend(loc="upper left", frameon=True)
     ax4.grid(True, which="both", ls=":", alpha=0.6)
 
-    plt.suptitle("PHÂN TÍCH ĐẶC THÙ DATASET HUẤN LUYỆN AI CLASSIFIER (EARLY 8MS + GROUND-TRUTH)", fontsize=14, fontweight="bold", y=0.99)
+    plt.suptitle("PHÂN TÍCH ĐẶC THÙ DATASET DUAL-SCALE 16MS & GROUND-TRUTH 3 PHÂN TẦNG", fontsize=14, fontweight="bold", y=0.99)
     plt.tight_layout()
     out_file = os.path.join(TARGET_DIR, "07_early_8ms_classifier_dataset.png")
+    safe_savefig(out_file, dpi=300, bbox_inches="tight")
+    plt.close()
+    print(f"  [+] Đã lưu: {out_file}")
+
+
+def plot_time_to_steer_11_stages():
+    """
+    Vẽ biểu đồ chart_10_time_to_steer_11_stage_breakdown.png (WP12) từ time_to_steer_11_stages.csv.
+    """
+    csv_path = resolve_csv_path("time_to_steer_11_stages.csv")
+    if not os.path.exists(csv_path):
+        print(f"[!] Bỏ qua chart_10 Time-to-Steer vì chưa tìm thấy: {csv_path}")
+        return
+    try:
+        df = pd.read_csv(csv_path)
+    except Exception as e:
+        print(f"[!] Lỗi đọc {csv_path}: {e}")
+        return
+    if df.empty or len(df) < 1:
+        print(f"[!] Dataset {csv_path} chưa có dữ liệu Time-to-Steer.")
+        return
+
+    print("[*] Đang vẽ chart_10_time_to_steer_11_stage_breakdown.png...")
+    stage_cols = [f"stage{i}_ms" for i in range(1, 12)]
+    stage_labels = [
+        "1. Packet-In -> Init",
+        "2. 8ms Wait -> Probe",
+        "3. OVS Stats Reply",
+        "4. Queue/IPC Put",
+        "5. IPC 6654 Recv",
+        "6. Pre-filter -> ZMQ",
+        "7. ZMQ Net -> AI",
+        "8. LightGBM 13f",
+        "9. GAT+PPO Infer",
+        "10. AI Reply -> FlowMod",
+        "11. Switch Barrier ACK"
+    ]
+    means = [float(pd.to_numeric(df[c], errors="coerce").dropna().mean() or 0.0) for c in stage_cols if c in df.columns]
+    p95s = [float(pd.to_numeric(df[c], errors="coerce").dropna().quantile(0.95) or 0.0) for c in stage_cols if c in df.columns]
+
+    fig, axes = plt.subplots(1, 2, figsize=(16, 6.5))
+    ax1, ax2 = axes
+    y_pos = np.arange(len(means))
+    ax1.barh(y_pos - 0.18, means, height=0.35, color="#3498db", label="Mean (ms)")
+    ax1.barh(y_pos + 0.18, p95s, height=0.35, color="#e67e22", label="P95 (ms)")
+    ax1.set_yticks(y_pos)
+    ax1.set_yticklabels(stage_labels[:len(means)], fontsize=9.5)
+    ax1.invert_yaxis()
+    ax1.set_xlabel("Độ trễ (ms)", fontsize=10)
+    ax1.set_title("Phân rã 11 Giai đoạn Time-to-Steer (Mean vs P95)", fontsize=11, fontweight="bold")
+    ax1.legend(loc="lower right")
+    ax1.grid(True, axis="x", ls=":", alpha=0.6)
+
+    tot_tts = pd.to_numeric(df.get("total_tts_ms", pd.Series(dtype=float)), errors="coerce").dropna()
+    if len(tot_tts) > 0:
+        sv = np.sort(tot_tts)
+        ecdf = np.arange(1, len(sv) + 1) / len(sv)
+        ax2.plot(sv, ecdf, color="#8e44ad", linewidth=2.4, label=f"Total TTS (Mean={tot_tts.mean():.2f}ms, P99={tot_tts.quantile(0.99):.2f}ms)")
+        ax2.axvline(x=tot_tts.median(), color="#2ecc71", ls="--", lw=1.5, label=f"Median={tot_tts.median():.2f}ms")
+        ax2.legend(loc="lower right")
+    ax2.set_title(f"ECDF Tổng Độ trễ Điều hướng Đầu-Cuối (N={len(df):,})", fontsize=11, fontweight="bold")
+    ax2.set_xlabel("Total Time-to-Steer (ms)", fontsize=10)
+    ax2.set_ylabel("F(x) - Xác suất tích lũy", fontsize=10)
+    ax2.grid(True, ls=":", alpha=0.6)
+
+    plt.suptitle("WP12: TIME-TO-STEER 11-STAGE TELEMETRY BREAKDOWN", fontsize=13.5, fontweight="bold", y=0.99)
+    plt.tight_layout()
+    out_file = os.path.join(TARGET_DIR, "chart_10_time_to_steer_11_stage_breakdown.png")
     safe_savefig(out_file, dpi=300, bbox_inches="tight")
     plt.close()
     print(f"  [+] Đã lưu: {out_file}")
@@ -1208,6 +1304,10 @@ def create_summary_report():
 8. **`chart_facebook_workload_validation.png` & `ks_test_results.txt`**:
    - Biểu đồ đối soát chồng hình 3 thành phần (Overlay Plot) thực nghiệm vs lý thuyết Facebook (ACM SIGCOMM 2015): Flow Size, Flow Duration, và Inter-arrival Time (IAT).
    - Kết quả kiểm định thống kê 2 mẫu Kolmogorov-Smirnov (KS-Test) trên cả 3 chỉ số then chốt.
+
+9. **`chart_10_time_to_steer_11_stage_breakdown.png` & `nfv_proxy_stats.json`**:
+   - Phân rã độ trễ điều hướng 11 giai đoạn End-to-End (WP12: Packet-In -> OVS Probe -> IPC -> LightGBM 16ms 13f -> GAT+PPO -> FlowMod -> Barrier ACK).
+   - Thống kê cắt/tái hợp gói Flowcell 64KB từ `nfv_proxy` (khi chạy Closed-loop).
 """
     with open(report_file, "w", encoding="utf-8") as f:
         f.write(content)
@@ -1240,6 +1340,7 @@ def main():
     plot_microbursts()
     plot_jains_fairness_analysis()
     plot_early_8ms_classifier_dataset()
+    plot_time_to_steer_11_stages()
 
     # 2. Chạy kiểm định thống kê học thuật KS-Test và lưu biểu đồ vào TARGET_DIR
     kstest_script = os.path.join(os.path.dirname(__file__), "validate_workload_kstest.py")

@@ -44,10 +44,14 @@ class DistributedAiInferenceServer:
         bind_addr="tcp://0.0.0.0:5555",
         classifier_model_path=None,
         gat_ppo_model_path=None,
+        use_gat_ppo=True,
+        online_finetune=False,
         sbytes_threshold=8192,
         sload_threshold=1000000.0
     ):
         self.bind_addr = bind_addr
+        self.use_gat_ppo = bool(use_gat_ppo)
+        self.online_finetune = bool(online_finetune)
         self.sbytes_threshold = int(sbytes_threshold)
         self.sload_threshold = float(sload_threshold)
 
@@ -70,13 +74,48 @@ class DistributedAiInferenceServer:
                     classifier_model_path = candidate_path
                     break
 
+        if self.use_gat_ppo and not gat_ppo_model_path:
+            default_pt = os.path.join(
+                os.path.dirname(__file__), "routing", "saved_checkpoints", "best_gat_ppo_policy.pt"
+            )
+            if os.path.exists(default_pt):
+                gat_ppo_model_path = default_pt
+
         self.classifier = self._load_optional_model(classifier_model_path, "Classifier")
-        self.gat_ppo = self._load_optional_model(gat_ppo_model_path, "GAT+PPO")
+        self._exp_feature_cols = self._get_expected_feature_cols()
+        self.gat_ppo = self._load_gat_ppo_model(gat_ppo_model_path) if self.use_gat_ppo else None
+        self._last_online_transition = None
+        self._online_ft_steps = 0
+
+        try:
+            import torch
+            torch.set_num_threads(1)
+        except Exception:
+            pass
 
         self.ctx = zmq.Context() if zmq is not None else None
         self.sock = None
         self.total_requests = 0
         self.total_elephants = 0
+
+    def _load_gat_ppo_model(self, model_path):
+        if not model_path or not os.path.exists(model_path):
+            print("[AI-SERVER] Chưa có checkpoint GAT+PPO (.pt); dùng fallback Inverse-Util.")
+            return None
+        try:
+            try:
+                from ml_engine.routing.ppo_agent import PPOAgent
+            except ImportError:
+                repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                if repo_root not in sys.path:
+                    sys.path.insert(0, repo_root)
+                from ml_engine.routing.ppo_agent import PPOAgent
+            agent = PPOAgent.load_checkpoint(model_path)
+            print(f"[AI-SERVER] Đã nạp mô hình GAT+PPO (Pure PyTorch) từ: {model_path}")
+            return agent
+        except Exception as e:
+            print(f"[!] Không thể nạp GAT+PPO ({model_path}): {e}. Dùng fallback Inverse-Util.")
+            return None
 
     def _load_optional_model(self, model_path, label):
         if not model_path or not os.path.exists(model_path):
@@ -112,6 +151,14 @@ class DistributedAiInferenceServer:
             from classifier.preprocess import extract_features_from_dict
         return extract_features_from_dict(flow_features, feature_cols=exp_cols)
 
+    @staticmethod
+    def _extract_feature_array(flow_features: dict, exp_cols):
+        try:
+            from ml_engine.classifier.preprocess import extract_features_array_from_dict
+        except ImportError:
+            from classifier.preprocess import extract_features_array_from_dict
+        return extract_features_array_from_dict(flow_features, feature_cols=exp_cols)
+
     def _run_elephant_classifier(self, flow_features_10: dict):
         """
         Bước 1 (Giai đoạn 8): Phân loại sớm Luồng Voi (hỗ trợ cả Binary 2 lớp và Dual-Scale 3 phân tầng).
@@ -122,9 +169,13 @@ class DistributedAiInferenceServer:
 
         if self.classifier is not None and hasattr(self.classifier, "predict_proba"):
             try:
-                exp_cols = self._get_expected_feature_cols()
-                feat_df = self._extract_feature_df(flow_features_10, exp_cols)
-                probs = self.classifier.predict_proba(feat_df)[0]
+                exp_cols = self._exp_feature_cols
+                if hasattr(self.classifier, "booster_"):
+                    feat_arr = self._extract_feature_array(flow_features_10, exp_cols)
+                    probs = self.classifier.booster_.predict(feat_arr, num_threads=1)[0]
+                else:
+                    feat_df = self._extract_feature_df(flow_features_10, exp_cols)
+                    probs = self.classifier.predict_proba(feat_df)[0]
                 classes = list(getattr(self.classifier, "classes_", []))
                 ele_class_id = int(getattr(self.classifier, "elephant_class_id_", 0))
                 ele_idx = classes.index(ele_class_id) if ele_class_id in classes else 0
@@ -145,11 +196,47 @@ class DistributedAiInferenceServer:
     def _run_gat_ppo_routing(self, five_tuple: dict, graph_state_gt: dict):
         """
         Bước 2 (Giai đoạn 9): Tính toán trọng số phân tải đa đường GAT+PPO và chọn cổng Uplink tối ưu.
+        Hỗ trợ Pha 2 Online Fine-Tuning nhẹ khi bật `--online-finetune`.
         Trả về: (path_weights: dict, selected_uplink_port: int)
         """
+        if self.gat_ppo is not None and graph_state_gt:
+            try:
+                # Nếu bật Online Fine-Tuning: cập nhật 1 bước dựa trên phản hồi đồ thị thực tế vừa tới
+                if self.online_finetune and self._last_online_transition is not None:
+                    try:
+                        try:
+                            from ml_engine.routing.reward_functions import compute_multi_objective_reward
+                        except ImportError:
+                            from routing.reward_functions import compute_multi_objective_reward
+
+                        ea_now = graph_state_gt.get("edge_attr") or []
+                        utils_now = graph_state_gt.get("edge_attr_utilization") or [float(e[0]) for e in ea_now]
+                        if utils_now:
+                            max_u = float(max(utils_now))
+                            mean_drop = float(sum(float(e[2]) for e in ea_now) / max(len(ea_now), 1)) if ea_now else 0.0
+                            tp_proxy = float(max(0.0, 1.0 - max(0.0, max_u - 0.85)))
+                            rew, _ = compute_multi_objective_reward(tp_proxy, max_u, mean_drop, utils_now)
+                            tr = self._last_online_transition
+                            self.gat_ppo.online_fine_tune_step(
+                                tr["obs"], tr["action"], tr["log_prob"], tr["value"], rew
+                            )
+                            self._online_ft_steps += 1
+                    except Exception:
+                        pass
+
+                path_weights, uplink_port, meta = self.gat_ppo.infer_path_weights(
+                    graph_state_gt, five_tuple, return_meta=self.online_finetune
+                )
+                if path_weights and uplink_port:
+                    if self.online_finetune and meta is not None:
+                        self._last_online_transition = meta
+                    return path_weights, int(uplink_port)
+            except Exception as e:
+                print(f"[!] Lỗi suy luận GAT+PPO ({e}), chuyển sang Heuristic Fallback.")
+
         edge_utils = (graph_state_gt or {}).get("edge_attr_utilization") or []
         if len(edge_utils) >= 2:
-            # Ưu tiên tỷ lệ nghịch với mức độ chiếm dụng trên 2 nhánh Spine c1 / c2
+            # Fallback: Ưu tiên tỷ lệ nghịch với mức độ chiếm dụng trên 2 nhánh Spine c1 / c2
             u1 = max(float(edge_utils[0]), 0.01)
             u2 = max(float(edge_utils[1]), 0.01)
             inv1 = 1.0 / u1
@@ -274,6 +361,8 @@ def main():
     parser.add_argument("--bind", default="tcp://0.0.0.0:5555", help="Địa chỉ bind ZeroMQ (mặc định: tcp://0.0.0.0:5555)")
     parser.add_argument("--classifier-model", default=None, help="Đường dẫn file model phân loại Luồng Voi (.pkl)")
     parser.add_argument("--routing-model", default=None, help="Đường dẫn file model định tuyến GAT+PPO (.pt/.pkl)")
+    parser.add_argument("--no-gat-ppo", action="store_true", help="Tắt GAT+PPO, chạy Heuristic 1/u phục vụ benchmark đối chiếu")
+    parser.add_argument("--online-finetune", action="store_true", help="Bật Online Fine-Tuning nhẹ trên Telemetry thực tế")
     parser.add_argument("--force-enable", action="store_true", help="Bắt buộc bật AI Server kể cả khi enable=false trong config")
     args = parser.parse_args()
 
@@ -289,7 +378,9 @@ def main():
     server = DistributedAiInferenceServer(
         bind_addr=args.bind,
         classifier_model_path=args.classifier_model,
-        gat_ppo_model_path=args.routing_model
+        gat_ppo_model_path=args.routing_model,
+        use_gat_ppo=not args.no_gat_ppo,
+        online_finetune=args.online_finetune,
     )
     try:
         server.serve_forever()

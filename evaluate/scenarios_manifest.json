@@ -1,0 +1,126 @@
+{
+  "generated_at": "2026-11-16 03:51:54",
+  "architectures": [
+    {
+      "key": "ecmp_baseline",
+      "label": "1. Pure ECMP Baseline",
+      "controller_cmd": "ryu-manager controller/controller_ecmp_baseline.py --observe-links",
+      "ai_server_cmd": "(Không cần chạy AI Inference Server)",
+      "topology_note": "Đặt ai_plane_bridge.enable = false, nfv_proxy.auto_start_daemon = false"
+    },
+    {
+      "key": "classifier_heuristic",
+      "label": "2. Early Classifier + Inverse-Util Heuristic (No-Proxy)",
+      "controller_cmd": "ryu-manager controller/controller.py --observe-links",
+      "ai_server_cmd": "python ml_engine/ai_inference_server.py --bind tcp://0.0.0.0:5555 --no-gat-ppo --force-enable",
+      "topology_note": "Đặt nfv_proxy.auto_start_daemon = false trong topology_config.json"
+    },
+    {
+      "key": "gat_ppo_no_proxy",
+      "label": "3. Full AI (GAT+PPO) Single-Path Steering (No-Proxy)",
+      "controller_cmd": "ryu-manager controller/controller.py --observe-links",
+      "ai_server_cmd": "python ml_engine/ai_inference_server.py --bind tcp://0.0.0.0:5555 --force-enable",
+      "topology_note": "Đặt nfv_proxy.auto_start_daemon = false trong topology_config.json"
+    },
+    {
+      "key": "full_system",
+      "label": "4. Full Proposed System (48KB Gate + LightGBM + GAT+PPO + 64KB NFV Proxy)",
+      "controller_cmd": "ryu-manager controller/controller.py --observe-links",
+      "ai_server_cmd": "python ml_engine/ai_inference_server.py --bind tcp://0.0.0.0:5555",
+      "topology_note": "Cấu hình mặc định hiện tại: ai_plane_bridge.enable = true, nfv_proxy.auto_start_daemon = true"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "S1_saturation",
+      "name": "Saturation & ECMP Hash Collision Sweep",
+      "duration_sec": 90,
+      "load_levels": [
+        0.3,
+        0.5,
+        0.7,
+        0.85,
+        0.95
+      ],
+      "description": "Tăng dần mật độ tải từ 30% đến 95% trên topo 3 tầng để lộ điểm sụp đổ Jain Index của ECMP và ngưỡng bão hòa Queue.",
+      "linux_fault_cmd": null,
+      "target_kpis": [
+        "Mice NormFCT P95/P99",
+        "Elephant Goodput",
+        "Jain Fairness Index",
+        "Peak Queue/Drop"
+      ]
+    },
+    {
+      "id": "S2_workload_drift",
+      "name": "Non-Stationary Workload Drift",
+      "duration_sec": 120,
+      "phases": [
+        {
+          "t_range": "0-60s",
+          "profile": "Facebook_SIGCOMM_2015_WebSearch"
+        },
+        {
+          "t_range": "60-120s",
+          "profile": "Heavy_Elephant_Plus_Burst_Shift"
+        }
+      ],
+      "description": "Đổi phân phối lưu lượng giữa chừng để kiểm chứng GAT+PPO thích nghi trọng số và Online Fine-Tuning.",
+      "linux_fault_cmd": null,
+      "target_kpis": [
+        "Transient Recovery Time (s)",
+        "KS-Test Drift Resilience",
+        "Drop Rate %"
+      ]
+    },
+    {
+      "id": "S3_link_failure",
+      "name": "Asymmetric Link Failure & Convergence",
+      "duration_sec": 90,
+      "fault_inject_sec": 30,
+      "fault_restore_sec": 60,
+      "description": "Ngắt kết nối vật lý nhánh ag1-c1 bằng `ip link set dev ag1-eth1 down` tại t=30s và khôi phục tại t=60s.",
+      "linux_fault_cmd": "sudo ip link set dev ag1-eth1 down && sleep 30 && sudo ip link set dev ag1-eth1 up",
+      "target_kpis": [
+        "Packet Loss during Blackhole",
+        "Jain Recovery",
+        "AI Weight Shift Speed"
+      ]
+    },
+    {
+      "id": "S4_tcp_incast",
+      "name": "Many-to-One TCP Incast Microburst",
+      "duration_sec": 60,
+      "fan_in_senders": [
+        8,
+        16,
+        24
+      ],
+      "description": "Đồng bộ nhiều Worker Container gửi burst đồng thời về 1 Host đích, kiểm chứng khả năng bảo vệ Mice Tail FCT & NFV Egress Reorder.",
+      "linux_fault_cmd": null,
+      "target_kpis": [
+        "Mice P99 Tail Latency",
+        "TCP DupACK / Reordered Packets",
+        "ECN Mark Ratio"
+      ]
+    },
+    {
+      "id": "S5_scalability",
+      "name": "Control Plane & AI Inference Scalability",
+      "duration_sec": 60,
+      "burst_rates_fps": [
+        500,
+        1000,
+        2500,
+        5000
+      ],
+      "description": "Kiểm chứng sức chịu tải của Cổng 48KB Gate (tiết kiệm TCAM Switch) và thông lượng suy luận `ai_inference_server.py`.",
+      "linux_fault_cmd": null,
+      "target_kpis": [
+        "TCAM Rules Saved (%)",
+        "11-Stage Time-to-Steer (ms)",
+        "AI Inference Throughput (req/s)"
+      ]
+    }
+  ]
+}
