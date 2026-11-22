@@ -61,8 +61,6 @@ else:
         TARGET_DIR = os.path.join(RESULTS_DIR, NOW_STR)
     TARGET_DIR = os.path.abspath(TARGET_DIR)
 
-os.makedirs(TARGET_DIR, exist_ok=True)
-
 # Cấu hình Seaborn & Matplotlib
 sns.set_theme(style="whitegrid", font="sans-serif")
 plt.rcParams['font.sans-serif'] = ['DejaVu Sans', 'Arial', 'Helvetica']
@@ -81,6 +79,7 @@ def safe_savefig(out_path, **kwargs):
     Đầu ra    : None.
     """
     try:
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         plt.savefig(out_path, **kwargs)
     except OSError:
         alt_path = out_path.replace(".png", "_tmp.png")
@@ -642,11 +641,30 @@ def plot_device_resources():
     print(f"  [+] Đã lưu: {out_file}")
 
 
+def _read_link_csv_safe(csv_path):
+    """Đọc link_utilization_telemetry.csv an toàn cho cả định dạng 12 cột cũ và 16 cột 6D mới."""
+    try:
+        with open(csv_path, "r", encoding="utf-8", errors="ignore") as f:
+            hdr_line = f.readline().strip()
+            first_row = f.readline().strip()
+        if hdr_line and first_row and len(hdr_line.split(",")) == 12 and len(first_row.split(",")) == 16:
+            cols16 = [
+                "timestamp", "src_node", "dst_node", "src_port", "dst_port",
+                "link_type", "capacity_mbps", "tx_bytes_delta", "tx_packets_delta",
+                "tx_rate_mbps", "utilization_pct", "tx_dropped_delta", "tx_errors_delta",
+                "backlog_bytes", "qdisc_drops_delta", "ce_packets_delta",
+            ]
+            return pd.read_csv(csv_path, names=cols16, skiprows=1, low_memory=False)
+    except Exception:
+        pass
+    return pd.read_csv(csv_path, low_memory=False)
+
+
 def plot_link_utilization():
     """
     Tác dụng  : Vẽ biểu đồ 03_link_utilization_telemetry.png.
-    Mô tả     : Thể hiện phân phối mức tải (%) theo từng phân lớp đường truyền và
-                bảng xếp hạng Top 12 liên kết có mức tải đỉnh (Peak Utilization) cao nhất.
+    Mô tả     : Thể hiện chuỗi thời gian mức tải liên kết (Max từng tầng & P99 toàn mạng),
+                phân phối mức tải khi hoạt động và Top 12 liên kết đối chiếu Peak (.max) vs P99.
     Gọi bởi   : main() trong chu trình trực quan hóa kết quả.
     Đầu vào   : None (đọc dữ liệu từ link_utilization_telemetry.csv).
     Đầu ra    : None. Tệp ảnh 300 DPI được lưu vào TARGET_DIR.
@@ -655,20 +673,67 @@ def plot_link_utilization():
     if not os.path.exists(csv_path):
         print(f"[!] Bỏ qua link utilization vì không thấy: {csv_path}")
         return
-        
+
     print("[*] Đang vẽ 03_link_utilization_telemetry.png...")
-    df = pd.read_csv(csv_path)
+    df = _read_link_csv_safe(csv_path)
     # [CHANGED] Kiểm tra phòng thủ: bỏ qua nếu file rỗng (0 bản ghi)
     if len(df) == 0:
         print(f"[!] Bỏ qua link utilization vì file rỗng: {csv_path}")
         return
     for col in ['tx_rate_mbps', 'utilization_pct']:
         df[col] = pd.to_numeric(df[col], errors='coerce')
-        
-    fig, axes = plt.subplots(1, 2, figsize=(15, 6))
-    
-    # 1. Utilization by Link Type (Lọc các mẫu hoạt động > 0% để thấy rõ phân bố tải thực tế, tránh bẹp hộp do mẫu rỗi)
-    ax1 = axes[0]
+
+    fig = plt.figure(figsize=(16, 10.5))
+    gs = fig.add_gridspec(2, 2, height_ratios=[1.05, 1.0], hspace=0.34, wspace=0.22)
+
+    # 1. Time-Series Link Utilization (%) theo thời gian thực nghiệm
+    ax_ts = fig.add_subplot(gs[0, :])
+    ts_parsed = pd.to_datetime(df['timestamp'], errors='coerce')
+    valid_ts = df[ts_parsed.notna()].copy()
+    valid_ts['_dt'] = ts_parsed[ts_parsed.notna()]
+    if not valid_ts.empty:
+        t0 = valid_ts['_dt'].min()
+        valid_ts['elapsed_min'] = (valid_ts['_dt'] - t0).dt.total_seconds() / 60.0
+        global_p99 = float(valid_ts['utilization_pct'].dropna().quantile(0.99))
+
+        edge_mask = valid_ts['link_type'].astype(str).isin(['Access-Host', 'Agg-Access'])
+        core_mask = valid_ts['link_type'].astype(str).eq('Core-Agg')
+
+        # Gom theo cửa sổ ~2s (0.033 phút) để thấy rõ cả xung tức thời lẫn xu hướng bền vững
+        valid_ts['time_bin'] = (valid_ts['elapsed_min'] * 30.0).round() / 30.0
+        if edge_mask.any():
+            edge_max = valid_ts[edge_mask].groupby('time_bin')['utilization_pct'].max()
+            ax_ts.plot(
+                edge_max.index, edge_max.values,
+                color='#e74c3c', alpha=0.55, lw=1.0,
+                label='Max Tức thời Biên (Access-Host / Agg-Access 15 Mbps)'
+            )
+        if core_mask.any():
+            core_max = valid_ts[core_mask].groupby('time_bin')['utilization_pct'].max()
+            ax_ts.plot(
+                core_max.index, core_max.values,
+                color='#8e44ad', lw=1.5, alpha=0.88,
+                label=f'Max Tức thời Trục Lõi (Core-Agg 20 Mbps, Đỉnh={core_max.max():.2f}%)'
+            )
+        all_mean = valid_ts.groupby('time_bin')['utilization_pct'].mean()
+        ax_ts.plot(
+            all_mean.index, all_mean.values,
+            color='#27ae60', lw=1.8,
+            label=f'Trung bình Toàn mạng ({valid_ts["utilization_pct"].mean():.2f}%)'
+        )
+        ax_ts.axhline(
+            global_p99, color='#2980b9', ls='--', lw=1.8,
+            label=f'Ngưỡng P99 Toàn mạng = {global_p99:.2f}% (99% mẫu ≤ {global_p99:.2f}%)'
+        )
+        ax_ts.set_ylim(-2, 106)
+        ax_ts.set_title("Diễn biến Mức tải Đường truyền Theo Thời gian (Gai Microburst vs P99 Bền vững)", fontsize=11.5, fontweight="bold")
+        ax_ts.set_xlabel("Thời gian chạy thực nghiệm (Phút)", fontsize=10)
+        ax_ts.set_ylabel("Mức tải - Utilization (%)", fontsize=10)
+        ax_ts.legend(loc='upper right', fontsize=8.8, ncol=2)
+        ax_ts.grid(True, ls=":", alpha=0.6)
+
+    # 2. Utilization by Link Type (Lọc các mẫu hoạt động > 0% để thấy rõ phân bố tải thực tế, tránh bẹp hộp do mẫu rỗi)
+    ax1 = fig.add_subplot(gs[1, 0])
     df_active = df[df['utilization_pct'] > 0].copy()
     if not df_active.empty:
         sns.boxplot(data=df_active, x='link_type', y='utilization_pct', hue='link_type', legend=False, palette='Set2', ax=ax1, showfliers=True)
@@ -679,22 +744,42 @@ def plot_link_utilization():
     ax1.set_xlabel("Loại đường truyền", fontsize=10)
     ax1.set_ylabel("Mức tải - Utilization (%)", fontsize=10)
     ax1.grid(True, ls=":", alpha=0.6)
-    
-    # 2. Top 12 Highest Utilized Links
-    ax2 = axes[1]
-    df['link_pair'] = df['src_node'] + " -> " + df['dst_node']
-    top_links = df.groupby('link_pair')['utilization_pct'].max().sort_values(ascending=False).head(12)
-    bars = ax2.barh(top_links.index[::-1], top_links.values[::-1], color='#e74c3c', edgecolor='#333', height=0.65)
-    for bar in bars:
-        w = bar.get_width()
-        ax2.text(w + 0.1, bar.get_y() + bar.get_height()/2., f"{w:.2f}%", va='center', fontsize=9, fontweight='bold')
-    ax2.set_xlim(0, max(top_links.values) * 1.18)
-    ax2.set_title("Top 12 Liên kết có Tải Đỉnh Cao Nhất (Peak Utilization)", fontsize=11, fontweight="bold")
-    ax2.set_xlabel("Mức tải đỉnh (%)", fontsize=10)
-    ax2.grid(True, axis="x", ls=":", alpha=0.6)
-    
-    plt.suptitle("VIỄN TRẮC ĐƯỜNG TRUYỀN & HIỆU SUẤT LIÊN KẾT (LINK TELEMETRY)", fontsize=14, fontweight="bold", y=1.02)
-    plt.tight_layout()
+
+    # 3. Diễn biến Mức tải theo Thời gian của Top 5 Liên kết (theo P99 cao nhất) - thay thế hoàn toàn biểu đồ cột max 100%
+    ax2 = fig.add_subplot(gs[1, 1])
+    df['link_pair'] = df['src_node'].astype(str) + " -> " + df['dst_node'].astype(str)
+    top5_pairs = (
+        df.groupby('link_pair')['utilization_pct']
+        .apply(lambda s: s.dropna().quantile(0.99) if len(s.dropna()) > 0 else 0.0)
+        .sort_values(ascending=False)
+        .head(5)
+    )
+
+    if not valid_ts.empty and len(top5_pairs) > 0:
+        valid_ts['link_pair'] = valid_ts['src_node'].astype(str) + " -> " + valid_ts['dst_node'].astype(str)
+        # Gom theo cửa sổ ~10s (6 bins/phút) để đường thời gian của từng liên kết dễ quan sát, không bị rối
+        valid_ts['time_bin_10s'] = (valid_ts['elapsed_min'] * 6.0).round() / 6.0
+        pal = ['#e74c3c', '#2980b9', '#27ae60', '#f39c12', '#8e44ad']
+        for idx, (lp_name, p99_val) in enumerate(top5_pairs.items()):
+            sub_lp = valid_ts[valid_ts['link_pair'] == lp_name]
+            series_lp = sub_lp.groupby('time_bin_10s')['utilization_pct'].mean()
+            ax2.plot(
+                series_lp.index,
+                series_lp.values,
+                color=pal[idx % len(pal)],
+                lw=1.7,
+                alpha=0.9,
+                label=f"{lp_name} (P99={p99_val:.1f}%)"
+            )
+        ax2.set_title("Diễn biến Mức tải Theo Thời gian: Top 5 Liên kết Bận nhất (theo P99)", fontsize=11, fontweight="bold")
+        ax2.set_xlabel("Thời gian chạy thực nghiệm (Phút)", fontsize=10)
+        ax2.set_ylabel("Mức tải TB cửa sổ 10s (%)", fontsize=10)
+        ax2.legend(loc='upper right', fontsize=8.2)
+        ax2.grid(True, ls=":", alpha=0.6)
+    else:
+        ax2.text(0.5, 0.5, "Không đủ dữ liệu chuỗi thời gian", ha="center", va="center", transform=ax2.transAxes)
+
+    plt.suptitle("VIỄN TRẮC ĐƯỜNG TRUYỀN & HIỆU SUẤT LIÊN KẾT (LINK TELEMETRY)", fontsize=14, fontweight="bold", y=0.98)
     out_file = os.path.join(TARGET_DIR, "03_link_utilization_telemetry.png")
     safe_savefig(out_file, dpi=300, bbox_inches="tight")
     plt.close()
@@ -946,7 +1031,8 @@ def plot_jains_fairness_analysis():
     core_grp_active = None
     if os.path.exists(link_path):
         try:
-            df_link = pd.read_csv(link_path)
+            df_link = _read_link_csv_safe(link_path)
+            df_link['tx_rate_mbps'] = pd.to_numeric(df_link['tx_rate_mbps'], errors='coerce').fillna(0.0)
             core_links = df_link[df_link['link_type'] == 'Core-Agg'].copy()
             if len(core_links) > 0:
                 core_links['core_node'] = np.where(core_links['src_node'].isin(['c1', 'c2']), core_links['src_node'], core_links['dst_node'])
@@ -1244,6 +1330,224 @@ def plot_time_to_steer_11_stages():
     print(f"  [+] Đã lưu: {out_file}")
 
 
+def plot_nfv_proxy_and_gat_ppo_summary():
+    """
+    Vẽ biểu đồ chart_11_nfv_proxy_and_routing_summary.png tổng hợp:
+      - NFV Proxy Slicer (64KB Flowcell) & Egress Reassembler (TCP OOO Reorder) từ nfv_proxy_stats.json
+      - Quyết định định tuyến GAT+PPO 6D (phân bổ trọng số, độ nhạy hàng đợi/ECN, chọn Core, độ trễ suy luận) từ gat_ppo_decisions.csv
+    """
+    proxy_path = resolve_csv_path("nfv_proxy_stats.json")
+    dec_path = resolve_csv_path("gat_ppo_decisions.csv")
+    has_proxy = os.path.exists(proxy_path)
+    has_dec = os.path.exists(dec_path)
+    if not has_proxy and not has_dec:
+        print("[!] Bỏ qua chart_11 NFV Proxy & GAT+PPO vì chưa tìm thấy nfv_proxy_stats.json hoặc gat_ppo_decisions.csv.")
+        return
+
+    proxy_stats = {}
+    if has_proxy:
+        try:
+            with open(proxy_path, "r", encoding="utf-8") as f:
+                proxy_stats = json.load(f) or {}
+        except Exception:
+            proxy_stats = {}
+
+    dec_df = pd.DataFrame()
+    if has_dec:
+        try:
+            dec_df = pd.read_csv(dec_path)
+        except Exception:
+            dec_df = pd.DataFrame()
+
+    if not proxy_stats and dec_df.empty:
+        return
+
+    print("[*] Đang vẽ chart_11_nfv_proxy_and_routing_summary.png...")
+    fig, axes = plt.subplots(2, 2, figsize=(15.5, 10))
+    ax1, ax2 = axes[0, 0], axes[0, 1]
+    ax3, ax4 = axes[1, 0], axes[1, 1]
+
+    # Panel 1: NFV Proxy Slicer & Egress Reassembler Counters
+    if proxy_stats:
+        slicer_blk = proxy_stats.get("slicer") if isinstance(proxy_stats.get("slicer"), dict) else {}
+        reasm_blk = proxy_stats.get("reassembler") if isinstance(proxy_stats.get("reassembler"), dict) else {}
+        pkt_sliced = int(slicer_blk.get("packets_sliced", 0) or 0)
+        cells_done = int(slicer_blk.get("cells_completed", proxy_stats.get("ingress_tx_flowcells", 0)) or 0)
+        bytes_sliced_mb = float(slicer_blk.get("bytes_sliced", 0) or 0) / 1e6
+        pkt_inorder = int(reasm_blk.get("packets_in_order", 0) or 0)
+        pkt_reordered = int(reasm_blk.get("packets_reordered", proxy_stats.get("egress_reordered_pkts", 0)) or 0)
+        pkt_buffered = int(reasm_blk.get("packets_buffered", 0) or 0)
+        timeout_flushes = int(reasm_blk.get("timeout_flushes", 0) or 0)
+
+        labels = [
+            "Timeout Flushes (4ms)",
+            "Packets Buffered (OOO)",
+            "Packets Reordered (Fixed)",
+            "Packets In-Order",
+            "64KB Flowcells Completed",
+            "Packets Sliced (Ingress)",
+        ]
+        vals = [timeout_flushes, pkt_buffered, pkt_reordered, pkt_inorder, cells_done, pkt_sliced]
+        bar_colors = ["#e74c3c", "#f39c12", "#2ecc71", "#1abc9c", "#9b59b6", "#3498db"]
+        y_pos = np.arange(len(labels))
+        ax1.barh(y_pos, vals, color=bar_colors, height=0.58)
+        ax1.set_yticks(y_pos)
+        ax1.set_yticklabels(labels, fontsize=9.5)
+        for yi, val in enumerate(vals):
+            ax1.text(val + max(max(vals) * 0.015, 0.2), yi, f"{val:,}", va="center", fontsize=9)
+        tot_rx = max(pkt_inorder + pkt_reordered, 1)
+        ooo_pct = 100.0 * pkt_reordered / tot_rx
+        ax1.set_xlabel("Số lượng gói / Flowcell", fontsize=10)
+        ax1.set_title(
+            f"NFV Proxy 64KB Flowcell & TCP Reorder\n(Sliced: {bytes_sliced_mb:.2f} MB | OOO Recovered: {ooo_pct:.2f}%)",
+            fontsize=10.5, fontweight="bold"
+        )
+        ax1.grid(axis="x", ls=":", alpha=0.55)
+    else:
+        ax1.text(0.5, 0.5, "Chưa có dữ liệu nfv_proxy_stats.json\n(Chạy Full System kèm NFV Proxy để thu)", ha="center", va="center", fontsize=10)
+        ax1.set_title("NFV Proxy 64KB Flowcell & TCP Reorder", fontsize=10.5, fontweight="bold")
+
+    # Panel 2, 3, 4: GAT+PPO Routing Decisions
+    ele_df = pd.DataFrame()
+    if not dec_df.empty and "is_elephant" in dec_df.columns:
+        ele_df = dec_df[pd.to_numeric(dec_df["is_elephant"], errors="coerce") == 1].copy()
+
+    if not ele_df.empty and "top_weight" in ele_df.columns:
+        tw = pd.to_numeric(ele_df["top_weight"], errors="coerce").dropna()
+        tw_valid = tw[tw > 0.0]
+        if len(tw_valid) > 0:
+            bins = np.linspace(0.5, 1.0, 11)
+            ax2.hist(tw_valid, bins=bins, color="#2980b9", edgecolor="white", alpha=0.88)
+            ax2.axvline(tw_valid.mean(), color="#e74c3c", ls="--", lw=1.8, label=f"Mean Top Weight = {tw_valid.mean():.3f}")
+            ax2.legend(loc="upper left")
+        ax2.set_xlabel("Trọng số nhánh ưu tiên (top_weight: 0.5=cân bằng, 1.0=dồn 1 nhánh)", fontsize=9.5)
+        ax2.set_ylabel("Số luồng Voi", fontsize=10)
+        ax2.set_title(f"Phân bố Tỷ lệ Phân rải Đa đường GAT+PPO (N={len(tw_valid):,})", fontsize=10.5, fontweight="bold")
+        ax2.grid(axis="y", ls=":", alpha=0.55)
+
+        # Panel 3: Congestion awareness (max_queue_norm vs weight skew |w1 - w2|)
+        if "max_queue_norm" in ele_df.columns and "secondary_weight" in ele_df.columns:
+            q_norm = pd.to_numeric(ele_df["max_queue_norm"], errors="coerce").fillna(0.0)
+            w1 = pd.to_numeric(ele_df["top_weight"], errors="coerce").fillna(0.5)
+            w2 = pd.to_numeric(ele_df["secondary_weight"], errors="coerce").fillna(0.5)
+            skew = (w1 - w2).abs()
+            ecn_norm = pd.to_numeric(ele_df.get("max_ecn_norm", 0.0), errors="coerce").fillna(0.0)
+            sc = ax3.scatter(q_norm, skew, c=ecn_norm, cmap="YlOrRd", alpha=0.72, s=28, edgecolors="none")
+            plt.colorbar(sc, ax=ax3, label="max_ecn_norm")
+            ax3.axvline(0.40, color="#c0392b", ls=":", lw=1.5, label="Ngưỡng ECN K=30KB (0.40)")
+            ax3.legend(loc="lower right", fontsize=8.5)
+        ax3.set_xlabel("Áp suất hàng đợi cực đại (max_queue_norm)", fontsize=10)
+        ax3.set_ylabel("Độ lệch trọng số bẻ tải |w1 - w2|", fontsize=10)
+        ax3.set_title("Phản ứng Bẻ tải GAT+PPO theo Nghẽn Hàng đợi & ECN (6D)", fontsize=10.5, fontweight="bold")
+        ax3.grid(True, ls=":", alpha=0.55)
+
+        # Panel 4: Latency + Core distribution
+        lat_s = pd.to_numeric(ele_df.get("dt_gat_ppo_ms", pd.Series(dtype=float)), errors="coerce").dropna()
+        if len(lat_s) > 1:
+            sv = np.sort(lat_s)
+            cdf = np.arange(1, len(sv) + 1) / float(len(sv))
+            ax4.plot(sv, cdf, color="#8e44ad", lw=2.2, label=f"Mean={lat_s.mean():.2f}ms | P95={lat_s.quantile(0.95):.2f}ms")
+            ax4.axvline(2.5, color="#e74c3c", ls="--", lw=1.5, label="Ngưỡng mục tiêu (< 2.5 ms)")
+            ax4.legend(loc="lower right", fontsize=9)
+        ax4.set_xlabel("Độ trễ suy luận GAT+PPO (ms)", fontsize=10)
+        ax4.set_ylabel("ECDF F(x)", fontsize=10)
+        ax4.set_title("ECDF Tốc độ Suy luận Live GAT+PPO 6D", fontsize=10.5, fontweight="bold")
+        ax4.grid(True, ls=":", alpha=0.55)
+    else:
+        for ax, ttl in (
+            (ax2, "Phân bố Trọng số Đa đường GAT+PPO"),
+            (ax3, "Phản ứng GAT+PPO theo Queue & ECN 6D"),
+            (ax4, "ECDF Tốc độ Suy luận Live GAT+PPO"),
+        ):
+            ax.text(0.5, 0.5, "Chưa có dữ liệu gat_ppo_decisions.csv", ha="center", va="center", fontsize=10)
+            ax.set_title(ttl, fontsize=10.5, fontweight="bold")
+
+    plt.suptitle("WP06 & WP07: NFV PROXY FLOWCELL & GAT+PPO 6D ROUTING DIAGNOSTICS", fontsize=13.5, fontweight="bold", y=0.99)
+    plt.tight_layout()
+    out_file = os.path.join(TARGET_DIR, "chart_11_nfv_proxy_and_routing_summary.png")
+    safe_savefig(out_file, dpi=300, bbox_inches="tight")
+    plt.close()
+    print(f"  [+] Đã lưu: {out_file}")
+
+
+def plot_online_finetune_convergence():
+    """
+    Vẽ biểu đồ chart_12_online_finetune_convergence.png (Pha 2a Online Fine-Tuning trên Containernet)
+    từ results/online_finetune_history.csv.
+    """
+    csv_path = resolve_csv_path("online_finetune_history.csv")
+    if not os.path.exists(csv_path):
+        print(f"[!] Bỏ qua chart_12 Online Fine-Tuning vì chưa tìm thấy: {csv_path}")
+        return
+    try:
+        df = pd.read_csv(csv_path)
+    except Exception as e:
+        print(f"[!] Lỗi đọc {csv_path}: {e}")
+        return
+    if df.empty or len(df) < 1:
+        print(f"[!] Dataset {csv_path} chưa có dữ liệu Online Fine-Tuning.")
+        return
+
+    print("[*] Đang vẽ chart_12_online_finetune_convergence.png...")
+    steps = pd.to_numeric(df.get("update_step", pd.Series(range(1, len(df) + 1))), errors="coerce").fillna(0)
+    rew = pd.to_numeric(df.get("mean_reward", 0.0), errors="coerce").fillna(0.0)
+    ema_s = pd.to_numeric(df.get("ema_score", rew), errors="coerce").fillna(0.0)
+    jains = pd.to_numeric(df.get("mean_jains", 1.0), errors="coerce").fillna(1.0)
+    max_u = pd.to_numeric(df.get("mean_max_util", 0.0), errors="coerce").fillna(0.0) * 100.0
+    q_norm = pd.to_numeric(df.get("mean_max_queue_norm", 0.0), errors="coerce").fillna(0.0)
+    ecn_norm = pd.to_numeric(df.get("mean_max_ecn_norm", 0.0), errors="coerce").fillna(0.0)
+    saved_flag = pd.to_numeric(df.get("saved_best_ckpt", 0), errors="coerce").fillna(0)
+
+    fig, axes = plt.subplots(1, 3, figsize=(16.5, 4.8))
+    ax1, ax2, ax3 = axes
+
+    # Panel 1: Online Reward & EMA Score + Best Checkpoint Markers
+    ax1.plot(steps, rew, color="#3498db", marker="o", ms=4, alpha=0.65, lw=1.6, label="Batch Mean Reward")
+    ax1.plot(steps, ema_s, color="#2ecc71", lw=2.4, label="EMA Quality Score")
+    best_mask = saved_flag == 1
+    if best_mask.any():
+        ax1.scatter(
+            steps[best_mask], ema_s[best_mask],
+            color="#e74c3c", marker="*", s=110, zorder=5, label="Saved Best Checkpoint (.pt)"
+        )
+    ax1.set_title("Online Fine-Tuning Reward & EMA Score", fontsize=11, fontweight="bold")
+    ax1.set_xlabel("Mini-Batch PPO Update Step")
+    ax1.set_ylabel("Reward / Score")
+    ax1.legend(loc="best", fontsize=8.5)
+    ax1.grid(True, ls=":", alpha=0.55)
+
+    # Panel 2: Live Jain's Index & Peak Link Util (%)
+    ax2_r = ax2.twinx()
+    l1 = ax2.plot(steps, jains, color="#27ae60", lw=2.2, marker="s", ms=3.5, label="Jain's Fairness (Left)")
+    l2 = ax2_r.plot(steps, max_u, color="#e67e22", lw=2.0, ls="--", marker="^", ms=3.5, label="Max Link Util % (Right)")
+    ax2.set_ylim(0.0, 1.05)
+    ax2.set_xlabel("Mini-Batch PPO Update Step")
+    ax2.set_ylabel("Jain's Fairness Index", color="#27ae60")
+    ax2_r.set_ylabel("Max Link Utilization (%)", color="#e67e22")
+    ax2.set_title("Live Fabric Balance & Saturation", fontsize=11, fontweight="bold")
+    lines = l1 + l2
+    ax2.legend(lines, [ln.get_label() for ln in lines], loc="lower right", fontsize=8.5)
+    ax2.grid(True, ls=":", alpha=0.55)
+
+    # Panel 3: 6D Queue & ECN Pressure Evolution
+    ax3.plot(steps, q_norm, color="#8e44ad", lw=2.1, label="Mean Max queue_norm")
+    ax3.plot(steps, ecn_norm, color="#c0392b", lw=1.9, ls="--", label="Mean Max ecn_norm")
+    ax3.axhline(0.40, color="#7f8c8d", ls=":", lw=1.3, label="ECN Threshold K=30KB (0.40)")
+    ax3.set_ylim(-0.02, 1.05)
+    ax3.set_xlabel("Mini-Batch PPO Update Step")
+    ax3.set_ylabel("Normalized 6D Pressure [0..1]")
+    ax3.set_title("6D Queue & ECN Pressure During Adaptation", fontsize=11, fontweight="bold")
+    ax3.legend(loc="upper right", fontsize=8.5)
+    ax3.grid(True, ls=":", alpha=0.55)
+
+    plt.suptitle("PHA 2a: ASYNCHRONOUS ONLINE FINE-TUNING CONVERGENCE (CONTAINERNET LIVE)", fontsize=13, fontweight="bold", y=1.01)
+    plt.tight_layout()
+    out_file = os.path.join(TARGET_DIR, "chart_12_online_finetune_convergence.png")
+    safe_savefig(out_file, dpi=300, bbox_inches="tight")
+    plt.close()
+    print(f"  [+] Đã lưu: {out_file}")
+
+
 def create_summary_report():
     """
     Tác dụng  : Sinh tệp báo cáo tổng kết SUMMARY_REPORT.md bằng Markdown.
@@ -1308,6 +1612,12 @@ def create_summary_report():
 9. **`chart_10_time_to_steer_11_stage_breakdown.png` & `nfv_proxy_stats.json`**:
    - Phân rã độ trễ điều hướng 11 giai đoạn End-to-End (WP12: Packet-In -> OVS Probe -> IPC -> LightGBM 16ms 13f -> GAT+PPO -> FlowMod -> Barrier ACK).
    - Thống kê cắt/tái hợp gói Flowcell 64KB từ `nfv_proxy` (khi chạy Closed-loop).
+
+10. **`chart_11_nfv_proxy_and_routing_summary.png` (`gat_ppo_decisions.csv` & `nfv_proxy_stats.json`)**:
+   - Thống kê chi tiết số Flowcell 64KB, số gói OOO được NFV Proxy tái hợp, phân bố tỷ lệ tách tải GAT+PPO và độ nhạy nghẽn `queue_norm`/`ecn_norm` 6D.
+
+11. **`chart_12_online_finetune_convergence.png` (`online_finetune_history.csv`)**:
+   - Đường hội tụ Reward, EMA Quality Score, mốc lưu Best Checkpoint (`online_finetuned_gat_ppo.pt`), Jain's Fairness và áp suất 6D Queue/ECN trong Pha 2a Online Fine-Tuning.
 """
     with open(report_file, "w", encoding="utf-8") as f:
         f.write(content)
@@ -1327,6 +1637,7 @@ def main():
     print(f" KHỞI TẠO TIẾN TRÌNH TRỰC QUAN HÓA TOÀN DIỆN DỮ LIỆU SDN DCN")
     print(f" Thư mục đích: {TARGET_DIR}")
     print("=" * 80)
+    os.makedirs(TARGET_DIR, exist_ok=True)
 
     # 0. Cắt bỏ dữ liệu idle toàn 0 ở phần cuối các file CSV polling (nếu không truyền --no-trim)
     if not getattr(cli_args, "no_trim", False):
@@ -1341,6 +1652,8 @@ def main():
     plot_jains_fairness_analysis()
     plot_early_8ms_classifier_dataset()
     plot_time_to_steer_11_stages()
+    plot_nfv_proxy_and_gat_ppo_summary()
+    plot_online_finetune_convergence()
 
     # 2. Chạy kiểm định thống kê học thuật KS-Test và lưu biểu đồ vào TARGET_DIR
     kstest_script = os.path.join(os.path.dirname(__file__), "validate_workload_kstest.py")

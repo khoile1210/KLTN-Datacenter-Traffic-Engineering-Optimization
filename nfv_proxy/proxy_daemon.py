@@ -206,7 +206,12 @@ class NfvProxyDaemon:
     def dump_stats(self):
         if not self.stats_output:
             return
-        os.makedirs(os.path.dirname(self.stats_output) or ".", exist_ok=True)
+        stats_dir = os.path.dirname(self.stats_output) or "."
+        os.makedirs(stats_dir, exist_ok=True)
+        try:
+            os.chmod(stats_dir, 0o777)
+        except Exception:
+            pass
         snap = {
             "timestamp": time.time(),
             "interfaces": self.interfaces,

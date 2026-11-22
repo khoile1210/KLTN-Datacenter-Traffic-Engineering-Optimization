@@ -134,7 +134,7 @@ class EdgeAwareGAT(nn.Module):
     def __init__(
         self,
         node_in_dim: int = 5,
-        edge_in_dim: int = 4,
+        edge_in_dim: int = 6,
         hidden_dim: int = 64,
         num_heads: int = 4,
         dropout: float = 0.05,

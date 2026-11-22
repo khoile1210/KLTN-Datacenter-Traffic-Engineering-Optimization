@@ -1,0 +1,41 @@
+{
+  "parameter_set_id": "TIERED_3CLASS_DUAL_SCALE_22F_NO_TOT",
+  "description": "Ablation profile: Giữ nguyên toàn bộ siêu tham số tiered_3class.json nhưng loại bỏ 3 feature tot_obs_bytes, tot_obs_pkts và tail_finished_early (còn 22 đặc trưng hành vi/tốc độ/đuôi).",
+  "data_preprocessing": {
+    "test_size": 0.2,
+    "random_state": 42,
+    "balance_strategy": "cost_sensitive",
+    "feature_set": "dual_scale_22",
+    "classification_tier": "3class"
+  },
+  "shared_macro_params": {
+    "learning_rate": 0.04,
+    "n_estimators": 210,
+    "subsample": 0.8,
+    "colsample_bytree": 1.0,
+    "random_state": 42,
+    "n_jobs": -1
+  },
+  "xgboost_specific_params": {
+    "objective": "multi:softprob",
+    "num_class": 3,
+    "tree_method": "hist",
+    "max_depth": 5,
+    "min_child_weight": 5.0,
+    "gamma": 0.3,
+    "reg_alpha": 0.1,
+    "reg_lambda": 1.0
+  },
+  "lightgbm_specific_params": {
+    "objective": "multiclass",
+    "num_class": 3,
+    "boosting_type": "gbdt",
+    "max_depth": 5,
+    "num_leaves": 24,
+    "min_child_samples": 35,
+    "bagging_freq": 1,
+    "reg_alpha": 0.1,
+    "reg_lambda": 1.0,
+    "verbose": -1
+  }
+}

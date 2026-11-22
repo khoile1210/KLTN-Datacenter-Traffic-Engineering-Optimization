@@ -13,6 +13,7 @@ Chạy    : Được import trực tiếp bởi controller/management_plane.py
 
 # [CHANGED] Chuẩn hóa File Header (Tên file / Mô tả / Chạy) và phân nhóm Import
 # 1. Standard library
+import collections
 import logging
 import os
 import socket
@@ -65,7 +66,10 @@ class EBPFTelemetryManager:
         self.is_active = False
         self.active_tier = FALLBACK_TIER_NAME
         self.attached_interfaces = []
-        self.burst_events_log = []
+        self.ifindex_meta = {}          # ifindex -> {"dev": dev, "sw_name": sw_name, "dpid": dpid}
+        self.latest_port_burst = {}     # (dpid, dev) -> {timestamp, rate_mbps, ce_packets, bytes, packets}
+        self.burst_wakeup_event = None  # threading.Event đánh thức FastGraphSynthesizerThread tức thì
+        self.burst_events_log = collections.deque(maxlen=MAX_BURST_EVENTS_LOG)
         self.lock = threading.Lock()
         self.perf_thread = None
         self.running = False
@@ -154,17 +158,21 @@ class EBPFTelemetryManager:
         def _perf_callback(cpu, data, size):
             """
             Tác dụng  : Hàm callback giải mã bản tin sự kiện Microburst đẩy lên từ tầng Kernel XDP.
-            Mô tả     : Trích xuất thông tin timestamp, ifindex, dpid, bytes, packets, rate_mbps và
+            Mô tả     : Trích xuất thông tin timestamp, ifindex, dpid, bytes, packets, rate_mbps,
+                        cập nhật cache theo cổng (dpid, dev), đánh thức Graph Synthesizer và
                         lưu vào danh sách self.burst_events_log có giới hạn kích thước.
             Gọi bởi   : BPF perf_buffer_poll() khi có sự kiện mới trong Ring Buffer.
             Đầu vào   : cpu (int) — core CPU sinh sự kiện; data (c_void_p) — con trỏ dữ liệu; size (int) — kích thước.
             Đầu ra    : None.
             """
             evt = self.bpf["burst_events"].event(data)
+            meta = self.ifindex_meta.get(int(evt.ifindex), {})
             rec = {
+                "timestamp": time.time(),
                 "timestamp_ns": evt.timestamp_ns,
                 "ifindex": evt.ifindex,
-                "dpid": evt.dpid,
+                "dev": meta.get("dev", ""),
+                "dpid": meta.get("dpid", evt.dpid),
                 "duration_ns": evt.window_duration_ns,
                 "bytes": evt.bytes_in_window,
                 "packets": evt.packets_in_window,
@@ -172,9 +180,14 @@ class EBPFTelemetryManager:
                 "ce_packets": getattr(evt, "ce_packets_in_window", 0)
             }
             with self.lock:
+                if rec["dev"]:
+                    self.latest_port_burst[(int(rec["dpid"]), rec["dev"])] = rec
                 self.burst_events_log.append(rec)
-                if len(self.burst_events_log) > MAX_BURST_EVENTS_LOG:
-                    self.burst_events_log.pop(0)
+            if self.burst_wakeup_event is not None:
+                try:
+                    self.burst_wakeup_event.set()
+                except Exception:
+                    pass
 
         def _worker():
             """
@@ -237,8 +250,9 @@ class EBPFTelemetryManager:
                 sw_name = dev.split("-")[0]
                 dpid = self._convert_sw_name_to_dpid(sw_name)
 
-                # Nạp vào BPF Map
+                # Nạp vào BPF Map & lưu bảng tra cứu userspace 2 chiều
                 ifindex_map[ifindex_map.Key(idx)] = ifindex_map.Leaf(dpid)
+                self.ifindex_meta[int(idx)] = {"dev": dev, "sw_name": sw_name, "dpid": int(dpid)}
 
                 # Gắn Generic XDP Hook (XDP_FLAGS_SKB_MODE) an toàn trên veth
                 if dev not in self.attached_interfaces:
@@ -359,6 +373,19 @@ class EBPFTelemetryManager:
             evts = list(self.burst_events_log)
             self.burst_events_log.clear()
             return evts
+
+    def set_burst_wakeup_event(self, event_obj):
+        """Gắn threading.Event để đánh thức FastGraphSynthesizerThread tức thời khi có burst/ECN 10ms."""
+        self.burst_wakeup_event = event_obj
+
+    def get_port_burst_snapshot(self, max_age_sec=0.5):
+        """Trả về snapshot Microburst & ECN CE mới nhất theo (dpid, dev_name), tự loại bỏ mục quá hạn."""
+        now = time.time()
+        with self.lock:
+            stale = [k for k, v in self.latest_port_burst.items() if (now - float(v.get("timestamp", 0.0))) > max_age_sec]
+            for k in stale:
+                self.latest_port_burst.pop(k, None)
+            return {k: dict(v) for k, v in self.latest_port_burst.items()}
 
     def cleanup(self):
         """

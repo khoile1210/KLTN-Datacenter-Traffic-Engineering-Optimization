@@ -73,7 +73,19 @@ def _load_csv_safe(directory: str, filename: str) -> pd.DataFrame:
     if not os.path.exists(p):
         return pd.DataFrame()
     try:
-        return pd.read_csv(p)
+        if filename == "link_utilization_telemetry.csv":
+            with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                hdr_line = f.readline().strip()
+                first_row = f.readline().strip()
+            if hdr_line and first_row and len(hdr_line.split(",")) == 12 and len(first_row.split(",")) == 16:
+                cols16 = [
+                    "timestamp", "src_node", "dst_node", "src_port", "dst_port",
+                    "link_type", "capacity_mbps", "tx_bytes_delta", "tx_packets_delta",
+                    "tx_rate_mbps", "utilization_pct", "tx_dropped_delta", "tx_errors_delta",
+                    "backlog_bytes", "qdisc_drops_delta", "ce_packets_delta",
+                ]
+                return pd.read_csv(p, names=cols16, skiprows=1, low_memory=False)
+        return pd.read_csv(p, low_memory=False)
     except Exception:
         return pd.DataFrame()
 
@@ -111,7 +123,8 @@ def compute_snapshot_kpis(label: str, snapshot_dir: str) -> Dict:
         "elephant_goodput_mbps": np.nan,
         "jains_fairness_link": np.nan,
         "jains_fairness_flow": np.nan,
-        "max_link_util_pct": np.nan,
+        "p99_link_util_pct": np.nan,
+        "peak_link_util_pct": np.nan,
         "drop_rate_pct": np.nan,
         "tcam_peak_rules": np.nan,
         "tts_total_mean_ms": np.nan,
@@ -163,7 +176,8 @@ def compute_snapshot_kpis(label: str, snapshot_dir: str) -> Dict:
         if "utilization_pct" in link_df.columns:
             u = pd.to_numeric(link_df["utilization_pct"], errors="coerce").dropna()
             if len(u) > 0:
-                res["max_link_util_pct"] = round(float(u.quantile(0.99)), 2)
+                res["p99_link_util_pct"] = round(float(u.quantile(0.99)), 2)
+                res["peak_link_util_pct"] = round(float(u.max()), 2)
         if "tx_dropped_delta" in link_df.columns and "tx_packets_delta" in link_df.columns:
             drops = pd.to_numeric(link_df["tx_dropped_delta"], errors="coerce").fillna(0).sum()
             pkts = pd.to_numeric(link_df["tx_packets_delta"], errors="coerce").fillna(0).sum()
@@ -183,8 +197,14 @@ def compute_snapshot_kpis(label: str, snapshot_dir: str) -> Dict:
             res["tts_total_p95_ms"] = round(float(tts.quantile(0.95)), 3)
 
     if proxy_stats:
-        res["proxy_reordered_pkts"] = int(proxy_stats.get("egress_reordered_pkts", 0))
-        res["proxy_tx_flowcells"] = int(proxy_stats.get("ingress_tx_flowcells", 0))
+        reasm_blk = proxy_stats.get("reassembler") if isinstance(proxy_stats.get("reassembler"), dict) else {}
+        slicer_blk = proxy_stats.get("slicer") if isinstance(proxy_stats.get("slicer"), dict) else {}
+        res["proxy_reordered_pkts"] = int(
+            reasm_blk.get("packets_reordered", proxy_stats.get("egress_reordered_pkts", 0)) or 0
+        )
+        res["proxy_tx_flowcells"] = int(
+            slicer_blk.get("cells_completed", proxy_stats.get("ingress_tx_flowcells", 0)) or 0
+        )
 
     return res
 
@@ -228,7 +248,8 @@ def render_comparison_outputs(rows: List[Dict], out_dir: str, mode_tag: str = "L
         "mice_fct_p99_ms",
         "elephant_goodput_mbps",
         "jains_fairness_link",
-        "max_link_util_pct",
+        "p99_link_util_pct",
+        "peak_link_util_pct",
         "drop_rate_pct",
         "tcam_peak_rules",
         "tts_total_mean_ms",
@@ -249,7 +270,8 @@ def render_comparison_outputs(rows: List[Dict], out_dir: str, mode_tag: str = "L
     # Vẽ Chart 08: Multi-Architecture Bar Comparison (4 Panels)
     labels = [r["architecture"] for r in rows]
     x = np.arange(len(labels))
-    colors = ["#7f8c8d", "#f39c12", "#3498db", "#27ae60"][: len(labels)]
+    palette = ["#7f8c8d", "#f39c12", "#3498db", "#9b59b6", "#27ae60", "#e74c3c", "#1abc9c"]
+    colors = [palette[i % len(palette)] for i in range(len(labels))]
 
     fig, axes = plt.subplots(2, 2, figsize=(15, 9.5))
 
@@ -271,7 +293,7 @@ def render_comparison_outputs(rows: List[Dict], out_dir: str, mode_tag: str = "L
     j_vals = [0.0 if pd.isna(r["jains_fairness_link"]) else float(r["jains_fairness_link"]) for r in rows]
     ax.bar(x, j_vals, color=colors, width=0.5)
     ax.axhline(0.90, color="#2c3e50", ls="--", lw=1.4, label="WP06 Target (0.90)")
-    ax.set_ylim(0.5, 1.03)
+    ax.set_ylim(0.0, 1.03)
     ax.set_xticks(x)
     ax.set_xticklabels(labels, rotation=12, fontsize=9)
     ax.set_ylabel("Jain's Index")
@@ -279,14 +301,14 @@ def render_comparison_outputs(rows: List[Dict], out_dir: str, mode_tag: str = "L
     ax.legend()
     ax.grid(axis="y", ls=":", alpha=0.5)
 
-    # Panel 3: Peak Link Utilization & Drop Rate
+    # Panel 3: P99 Link Utilization & Drop Rate
     ax = axes[1, 0]
-    u_vals = [0.0 if pd.isna(r["max_link_util_pct"]) else float(r["max_link_util_pct"]) for r in rows]
+    u_vals = [0.0 if pd.isna(r["p99_link_util_pct"]) else float(r["p99_link_util_pct"]) for r in rows]
     ax.bar(x, u_vals, color=colors, width=0.5)
     ax.set_xticks(x)
     ax.set_xticklabels(labels, rotation=12, fontsize=9)
-    ax.set_ylabel("Peak / P99 Link Util (%)")
-    ax.set_title("Bottleneck Link Saturation Pressure (Lower is Better)")
+    ax.set_ylabel("P99 Link Util (%)")
+    ax.set_title("Sustained Link Pressure P99 (Lower is Better)")
     ax.grid(axis="y", ls=":", alpha=0.5)
 
     # Panel 4: Elephant Goodput (Mbps)
@@ -411,7 +433,8 @@ def run_offline_sim_benchmark(out_dir: str, episodes: int = 12, seed: int = 2026
                 "elephant_goodput_mbps": round(float(np.mean(tp_arr)), 3),
                 "jains_fairness_link": round(float(np.mean(jains_list)), 4),
                 "jains_fairness_flow": round(float(np.mean(jains_list)), 4),
-                "max_link_util_pct": round(float(np.percentile(max_u_list, 99)), 2),
+                "p99_link_util_pct": round(float(np.percentile(max_u_list, 99)), 2),
+                "peak_link_util_pct": round(float(np.max(max_u_list)), 2),
                 "drop_rate_pct": round(float(np.mean(drop_list)), 4),
                 "tcam_peak_rules": 240 if mode_idx == 0 else 48,
                 "tts_total_mean_ms": 0.0 if mode_idx == 0 else 19.5,

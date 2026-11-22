@@ -101,10 +101,10 @@
   "gated_steering": {
     "enabled": true,
     "stage1_candidate_prob_threshold": 0.40,
-    "stage2_byte_gate_threshold_bytes": 49152,
+    "stage2_byte_gate_threshold_bytes": 32768,
     "stage2_require_active_delta": true,
     "flowmod_priority": 1000,
     "flowmod_idle_timeout_sec": 60,
-    "note": "Cơ chế điều hướng 2 giai đoạn (Two-Stage Gated Steering): Stage 1 đánh dấu mềm Elephant Candidate trong bộ nhớ RAM tại mốc ~16ms khi P(Elephant) >= 0.40 (tau* của LightGBM 16ms 13f, chưa cài đặt luật vào TCAM switch). Stage 2 kiểm tra ngưỡng byte tích lũy (stage2_byte_gate_threshold_bytes = 49152B / 48KB) KÈM điều kiện luồng còn đang hoạt động (delta_bytes > 0, chưa FIN/RST). Chỉ khi thỏa mãn toàn bộ Gate mới nạp FlowMod Priority 1000 bẻ lái sang NFV Proxy / Uplink, giúp triệt tiêu Ghost Rules từ nhóm Med/Burst 16-64KB và bảo vệ tuyệt đối dung lượng TCAM."
+    "note": "Cơ chế điều hướng 2 giai đoạn (Two-Stage Gated Steering): Stage 1 đánh dấu mềm Elephant Candidate trong bộ nhớ RAM tại mốc ~16ms khi P(Elephant) >= 0.40 (tau* của LightGBM 16ms 13f, chưa cài đặt luật vào TCAM switch). Stage 2 kiểm tra ngưỡng byte tích lũy (stage2_byte_gate_threshold_bytes = 32768B / 32KB) KÈM điều kiện luồng còn đang hoạt động (delta_bytes > 0, chưa FIN/RST) theo cơ chế Event-Driven Tap không cần polling FlowStats. Chỉ khi thỏa mãn toàn bộ Gate mới nạp FlowMod Priority 1000 bẻ lái sang NFV Proxy / Uplink, giúp triệt tiêu Ghost Rules từ nhóm Med/Burst 16-32KB và bảo vệ tuyệt đối dung lượng TCAM."
   }
 }

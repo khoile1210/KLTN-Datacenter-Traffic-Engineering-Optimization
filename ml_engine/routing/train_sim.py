@@ -148,6 +148,13 @@ def train(args):
 
     hp = PPOHyperParams(lr=args.lr, ppo_epochs=args.ppo_epochs)
     agent = PPOAgent(hp=hp)
+    total_updates = max(1, (args.episodes + args.update_every - 1) // args.update_every)
+    eta_min = max(float(args.lr) * float(args.min_lr_ratio), 5e-5)
+    lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        agent.optimizer,
+        T_max=total_updates,
+        eta_min=eta_min,
+    )
 
     out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "saved_checkpoints")
     os.makedirs(out_dir, exist_ok=True)
@@ -161,7 +168,8 @@ def train(args):
 
     print(
         f"[TRAIN-GAT-PPO] Bắt đầu huấn luyện Offline ({args.episodes} episodes, "
-        f"{args.steps_per_ep} steps/ep, domain_rand={not args.no_domain_rand})..."
+        f"{args.steps_per_ep} steps/ep, lr={args.lr}->{eta_min:.1e} Cosine, "
+        f"domain_rand={not args.no_domain_rand})..."
     )
 
     rollout_buffer: List[Dict] = []
@@ -186,9 +194,10 @@ def train(args):
             obs = next_obs
             ep_reward += reward
 
-        # Cập nhật PPO sau mỗi batch_episodes (mặc định 4 episodes)
+        # Cập nhật PPO sau mỗi batch_episodes (mặc định 4 episodes) kèm Cosine LR Decay
         if ep % args.update_every == 0 or ep == args.episodes:
             stats = agent.update(rollout_buffer)
+            lr_scheduler.step()
             rollout_buffer.clear()
         else:
             stats = {"policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0}
@@ -220,6 +229,7 @@ def train(args):
                 "policy_loss": round(stats["policy_loss"], 5),
                 "value_loss": round(stats["value_loss"], 5),
                 "entropy": round(stats["entropy"], 5),
+                "lr": round(float(agent.optimizer.param_groups[0]["lr"]), 7),
             }
             history.append(row)
             print(
@@ -243,7 +253,8 @@ if __name__ == "__main__":
     parser.add_argument("--steps-per-ep", type=int, default=24, help="Số bước mỗi episode")
     parser.add_argument("--update-every", type=int, default=4, help="Số episode gom 1 batch PPO update")
     parser.add_argument("--eval-every", type=int, default=12, help="Chu kỳ đánh giá và lưu checkpoint")
-    parser.add_argument("--lr", type=float, default=8e-4, help="Learning rate Adam")
+    parser.add_argument("--lr", type=float, default=6e-4, help="Learning rate khởi đầu của Adam")
+    parser.add_argument("--min-lr-ratio", type=float, default=0.10, help="Tỷ lệ LR tối thiểu cuối Cosine Decay (mặc định 0.10)")
     parser.add_argument("--ppo-epochs", type=int, default=3, help="Số epoch cập nhật trên mỗi batch")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--no-domain-rand", action="store_true", help="Tắt Domain Randomization")

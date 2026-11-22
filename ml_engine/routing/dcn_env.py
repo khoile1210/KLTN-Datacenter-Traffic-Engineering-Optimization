@@ -67,6 +67,8 @@ class DCNGymEnv:
         self.edge_ele_mbps: np.ndarray = np.zeros(0, dtype=np.float32)
         self.edge_drops: np.ndarray = np.zeros(0, dtype=np.float32)
         self.edge_errors: np.ndarray = np.zeros(0, dtype=np.float32)
+        self.edge_queue_norm: np.ndarray = np.zeros(0, dtype=np.float32)
+        self.edge_ecn_norm: np.ndarray = np.zeros(0, dtype=np.float32)
         self.adj_out: Dict[int, List[Tuple[int, int]]] = {}  # u -> [(v, edge_idx), ...]
 
         self.step_count = 0
@@ -226,6 +228,26 @@ class DCNGymEnv:
         self.edge_ele_mbps = np.zeros(num_e, dtype=np.float32)
         self.edge_drops = np.zeros(num_e, dtype=np.float32)
         self.edge_errors = np.zeros(num_e, dtype=np.float32)
+        self.edge_queue_norm = np.zeros(num_e, dtype=np.float32)
+        self.edge_ecn_norm = np.zeros(num_e, dtype=np.float32)
+
+    def _simulate_queue_and_ecn(self, raw_utils: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Mô phỏng queue_norm (Kleinrock fluid quadratic) và ecn_norm (RFC 8257 K=30KB/75KB=0.40)
+        đồng bộ với thang chuẩn hóa trực tiếp trong management_plane.py.
+        """
+        u = np.asarray(raw_utils, dtype=np.float32)
+        q = np.zeros_like(u)
+        mid = (u >= 0.75) & (u < 1.0)
+        high = u >= 1.0
+        if np.any(mid):
+            noise_q = self.rng.uniform(0.9, 1.1, size=int(np.sum(mid))).astype(np.float32)
+            q[mid] = np.clip(((u[mid] - 0.75) / 0.25) ** 2 * noise_q, 0.0, 1.0)
+        if np.any(high):
+            q[high] = np.clip(0.8 + (u[high] - 1.0) * 2.0, 0.0, 1.0)
+        noise_e = self.rng.uniform(0.95, 1.05, size=u.shape).astype(np.float32)
+        ecn = np.clip(np.maximum(0.0, (q - 0.40) / 0.60) * noise_e, 0.0, 1.0)
+        return q.astype(np.float32), ecn.astype(np.float32)
 
     def _inject_background_asymmetric_load(self, reset_full: bool = False):
         """
@@ -340,8 +362,10 @@ class DCNGymEnv:
         cap_norm = np.clip(self.edge_cap_mbps / 100.0, 0.0, 1.0)
         drop_norm = np.clip(self.edge_drops / 100.0, 0.0, 1.0)
         err_norm = np.clip(self.edge_errors / 100.0, 0.0, 1.0)
+        q_norm = np.clip(self.edge_queue_norm, 0.0, 1.0)
+        ecn_norm = np.clip(self.edge_ecn_norm, 0.0, 1.0)
 
-        edge_attr = np.stack([util_clip, cap_norm, drop_norm, err_norm], axis=1).astype(np.float32)
+        edge_attr = np.stack([util_clip, cap_norm, drop_norm, err_norm, q_norm, ecn_norm], axis=1).astype(np.float32)
 
         num_n = len(self.node_names)
         node_drops = np.zeros(num_n, dtype=np.float32)
@@ -388,6 +412,8 @@ class DCNGymEnv:
         self.total_delivered_mbps = 0.0
         self.total_offered_mbps = 0.0
         self._inject_background_asymmetric_load(reset_full=True)
+        init_utils = (self.edge_bg_mbps + self.edge_ele_mbps) / np.maximum(self.edge_cap_mbps, 1e-6)
+        self.edge_queue_norm, self.edge_ecn_norm = self._simulate_queue_and_ecn(init_utils)
         self.current_demand = self._sample_elephant_demand()
         return self.get_observation(), {"num_nodes": len(self.node_names), "num_edges": len(self.edge_src)}
 
@@ -431,6 +457,7 @@ class DCNGymEnv:
         raw_utils = (self.edge_bg_mbps + self.edge_ele_mbps) / np.maximum(self.edge_cap_mbps, 1e-6)
         overload = np.maximum(raw_utils - 1.0, 0.0)
         self.edge_drops = (overload * 35.0).astype(np.float32)
+        self.edge_queue_norm, self.edge_ecn_norm = self._simulate_queue_and_ecn(raw_utils)
 
         drop_rate = float(np.clip(1.0 - (delivered / max(demand, 1e-6)), 0.0, 1.0))
         tp_norm = float(delivered / max(demand, 1e-6))
@@ -443,6 +470,8 @@ class DCNGymEnv:
             drop_rate=drop_rate,
             link_utils=active_utils,
             path_utils=path_utils_after,
+            max_queue_norm=float(np.max(self.edge_queue_norm)) if self.edge_queue_norm.size else 0.0,
+            max_ecn_norm=float(np.max(self.edge_ecn_norm)) if self.edge_ecn_norm.size else 0.0,
         )
         return reward, breakdown
 
@@ -470,6 +499,7 @@ class DCNGymEnv:
             delivered += alloc * max(scale, 0.0)
 
         raw_utils = (self.edge_bg_mbps + sim_ele) / np.maximum(self.edge_cap_mbps, 1e-6)
+        sim_q, sim_ecn = self._simulate_queue_and_ecn(raw_utils)
         drop_rate = float(np.clip(1.0 - (delivered / max(demand, 1e-6)), 0.0, 1.0))
         reward, _ = compute_multi_objective_reward(
             bisection_throughput_norm=delivered / max(demand, 1e-6),
@@ -477,6 +507,8 @@ class DCNGymEnv:
             drop_rate=drop_rate,
             link_utils=raw_utils.tolist(),
             path_utils=p_utils,
+            max_queue_norm=float(np.max(sim_q)) if sim_q.size else 0.0,
+            max_ecn_norm=float(np.max(sim_ecn)) if sim_ecn.size else 0.0,
         )
         return {
             "ecmp_reward": float(reward),
@@ -497,6 +529,8 @@ class DCNGymEnv:
 
         if not truncated:
             self._inject_background_asymmetric_load(reset_full=False)
+            cur_u = (self.edge_bg_mbps + self.edge_ele_mbps) / np.maximum(self.edge_cap_mbps, 1e-6)
+            self.edge_queue_norm, self.edge_ecn_norm = self._simulate_queue_and_ecn(cur_u)
             self.current_demand = self._sample_elephant_demand()
 
         return self.get_observation(), float(reward), terminated, truncated, breakdown

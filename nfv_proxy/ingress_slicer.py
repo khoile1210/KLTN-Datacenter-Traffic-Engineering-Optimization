@@ -22,7 +22,7 @@ class _IngressFlowState:
         "total_bytes",
     )
 
-    def __init__(self, uplink_weights: Dict[int, float]):
+    def __init__(self, uplink_weights: Dict[int, float], initial_port: Optional[int] = None):
         valid = {int(p): max(float(w), 0.0) for p, w in uplink_weights.items() if int(p) > 0}
         if not valid:
             valid = {1: 0.5, 2: 0.5}
@@ -35,9 +35,15 @@ class _IngressFlowState:
 
         self.uplink_ports: List[int] = sorted(valid.keys())
         self.weights: Dict[int, float] = valid
-        self.deficits: Dict[int, float] = {p: 0.0 for p in self.uplink_ports}
+        if initial_port is not None and int(initial_port) in valid:
+            init_p = int(initial_port)
+        else:
+            init_p = max(self.uplink_ports, key=lambda p: valid[p])
+        self.current_port: int = init_p
+        # Khởi tạo deficit lệch pha sau cell #1 để cell #2 xoay mượt sang các Core còn lại (2, 3, 4+ Cores)
+        self.deficits: Dict[int, float] = {p: valid[p] for p in self.uplink_ports}
+        self.deficits[init_p] -= 1.0
         self.rr_cursor: int = 0
-        self.current_port: int = max(self.uplink_ports, key=lambda p: valid[p])
         self.bytes_in_cell: int = 0
         self.cell_seq: int = 0
         self.total_bytes: int = 0
@@ -75,12 +81,28 @@ class IngressFlowcellSlicer:
         self.cell_size_bytes = int(cell_size_bytes)
         self.default_uplink_weights = default_uplink_weights or {1: 0.5, 2: 0.5}
         self.flow_states: Dict[FlowKey, _IngressFlowState] = {}
+        self.global_init_deficits: Dict[int, float] = {}
         self.stats = {"packets_sliced": 0, "cells_completed": 0, "bytes_sliced": 0}
+
+    def _pick_cross_flow_initial_port(self, uplink_weights: Dict[int, float]) -> int:
+        """Phân phối cell #1 của các luồng mới theo SWRR toàn cục (tổng quát hóa cho 2, 3, 4+ Core)."""
+        valid = {int(p): max(float(w), 0.0) for p, w in uplink_weights.items() if int(p) > 0}
+        if not valid:
+            valid = {1: 0.5, 2: 0.5}
+        tot = sum(valid.values())
+        norm_w = {p: (w / tot if tot > 0 else 1.0 / len(valid)) for p, w in valid.items()}
+        ports = sorted(norm_w.keys())
+        for p in ports:
+            self.global_init_deficits[p] = self.global_init_deficits.get(p, 0.0) + norm_w[p]
+        best_p = max(ports, key=lambda p: self.global_init_deficits[p])
+        self.global_init_deficits[best_p] -= 1.0
+        return best_p
 
     def upsert_flow_weights(self, flow_key: FlowKey, uplink_weights: Dict[int, float]):
         state = self.flow_states.get(flow_key)
         if state is None:
-            self.flow_states[flow_key] = _IngressFlowState(uplink_weights)
+            init_p = self._pick_cross_flow_initial_port(uplink_weights)
+            self.flow_states[flow_key] = _IngressFlowState(uplink_weights, initial_port=init_p)
         else:
             state.update_weights(uplink_weights)
 
@@ -94,7 +116,8 @@ class IngressFlowcellSlicer:
         """
         state = self.flow_states.get(pkt.flow_key)
         if state is None:
-            state = _IngressFlowState(self.default_uplink_weights)
+            init_p = self._pick_cross_flow_initial_port(self.default_uplink_weights)
+            state = _IngressFlowState(self.default_uplink_weights, initial_port=init_p)
             self.flow_states[pkt.flow_key] = state
 
         frame_len = len(pkt.untagged_frame)

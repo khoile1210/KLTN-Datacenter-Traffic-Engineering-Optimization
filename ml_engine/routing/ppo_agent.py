@@ -31,7 +31,7 @@ from ml_engine.routing.gat_model import EdgeAwareGAT
 @dataclass
 class PPOHyperParams:
     node_in_dim: int = 5
-    edge_in_dim: int = 4
+    edge_in_dim: int = 6
     hidden_dim: int = 48
     num_heads: int = 4
     gamma: float = 0.80
@@ -277,17 +277,52 @@ class PPOAgent:
             "entropy": total_ent / denom,
         }
 
-    def online_fine_tune_step(self, prev_obs: Dict, prev_action: np.ndarray, prev_lp: float, prev_val: float, immediate_reward: float):
+    def online_fine_tune_batch(
+        self,
+        transitions: List[Dict],
+        lr: float = 1e-4,
+        ppo_epochs: int = 2,
+        clip_eps: float = 0.10,
+    ) -> Dict[str, float]:
         """
-        Pha 2 Online Fine-Tuning nhẹ 1 bước từ Telemetry thực tế tại runtime (ai_inference_server).
+        Pha 2 Online Fine-Tuning an toàn theo Mini-Batch từ Telemetry thực tế:
+        - Ép `done=True` (Contextual Bandit / 1-step MDP) cho mọi luồng rời rạc để tránh rò rỉ GAE giữa 2 luồng không liên quan.
+        - Khóa `lr <= 1e-4` và `clip_eps = 0.10` chống sốc chính sách trên mạng thật.
         """
+        if not transitions:
+            return {"policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0}
+        sanitized = [
+            {
+                "obs": tr["obs"],
+                "action": np.asarray(tr["action"], dtype=np.float32),
+                "log_prob": float(tr["log_prob"]),
+                "value": float(tr["value"]),
+                "reward": float(tr["reward"]),
+                "done": True,
+            }
+            for tr in transitions
+        ]
         old_epochs = self.hp.ppo_epochs
+        old_clip = self.hp.clip_eps
         old_lr = self.optimizer.param_groups[0]["lr"]
         try:
-            self.hp.ppo_epochs = 1
+            self.hp.ppo_epochs = max(int(ppo_epochs), 1)
+            self.hp.clip_eps = float(min(old_clip, clip_eps))
             for pg in self.optimizer.param_groups:
-                pg["lr"] = min(old_lr, 1e-4)
-            return self.update([
+                pg["lr"] = min(old_lr, float(lr))
+            return self.update(sanitized)
+        finally:
+            self.hp.ppo_epochs = old_epochs
+            self.hp.clip_eps = old_clip
+            for pg in self.optimizer.param_groups:
+                pg["lr"] = old_lr
+
+    def online_fine_tune_step(self, prev_obs: Dict, prev_action: np.ndarray, prev_lp: float, prev_val: float, immediate_reward: float):
+        """
+        Pha 2 Online Fine-Tuning nhẹ 1 bước (tương thích ngược, ủy quyền sang online_fine_tune_batch).
+        """
+        return self.online_fine_tune_batch(
+            [
                 {
                     "obs": prev_obs,
                     "action": np.asarray(prev_action, dtype=np.float32),
@@ -296,11 +331,11 @@ class PPOAgent:
                     "reward": float(immediate_reward),
                     "done": True,
                 }
-            ])
-        finally:
-            self.hp.ppo_epochs = old_epochs
-            for pg in self.optimizer.param_groups:
-                pg["lr"] = old_lr
+            ],
+            lr=1e-4,
+            ppo_epochs=1,
+            clip_eps=0.10,
+        )
 
     def _resolve_dpid_to_name(self, dpid_raw, node_names: List[str]) -> Optional[str]:
         if dpid_raw is None:
@@ -379,6 +414,18 @@ class PPOAgent:
         for u in adj_out:
             adj_out[u].sort(key=lambda item: node_names[item[0]])
 
+        # Bảo đảm edge_attr luôn khớp edge_in_dim (tự đệm 0 nếu nguồn ngoài gửi 4D)
+        target_edim = int(self.hp.edge_in_dim)
+        norm_edge_attr = []
+        for row in edge_attr:
+            r_list = [float(v) for v in row]
+            if len(r_list) < target_edim:
+                r_list.extend([0.0] * (target_edim - len(r_list)))
+            elif len(r_list) > target_edim:
+                r_list = r_list[:target_edim]
+            norm_edge_attr.append(r_list)
+        edge_attr = norm_edge_attr
+
         src_tier = float(node_feats[src_idx][0])
         uplinks = [(nxt, e_i) for nxt, e_i in adj_out[src_idx] if float(node_feats[nxt][0]) > src_tier]
         if not uplinks:
@@ -387,35 +434,56 @@ class PPOAgent:
             return None
 
         cand_paths, cand_first_edges, cand_next_nodes = [], [], []
+        cand_node_paths, cand_uplink_names = [], []
+        used_core_nodes = set()
+
+        def _path_cost(edge_seq, node_seq):
+            # Kết hợp util [0] và áp suất queue/ECN [4], [5] nếu có + phạt trùng Core đã chọn
+            bot = max(
+                float(edge_attr[e][0])
+                + (0.35 * float(edge_attr[e][4]) + 0.20 * float(edge_attr[e][5]) if len(edge_attr[e]) >= 6 else 0.0)
+                for e in edge_seq
+            )
+            overlap_pen = sum(0.5 for nid in node_seq[1:-1] if float(node_feats[nid][0]) >= 0.9 and nid in used_core_nodes)
+            return bot + overlap_pen
+
         for nxt, first_e in uplinks:
-            # BFS ngắn nhất từ nxt -> dst_idx (không quay lại src_idx)
+            # BFS ngắn nhất từ nxt -> dst_idx (giữ cả edge_seq và node_seq)
             if nxt == dst_idx:
-                best_sub = [first_e]
+                best_e_seq = [first_e]
+                best_n_seq = [src_idx, nxt]
             else:
-                q = deque([(nxt, [first_e], {src_idx, nxt})])
+                q = deque([(nxt, [first_e], [src_idx, nxt], {src_idx, nxt})])
                 found = []
                 best_len = None
                 while q:
-                    curr, pe, vis = q.popleft()
+                    curr, pe, pn, vis = q.popleft()
                     if best_len is not None and len(pe) >= best_len:
                         continue
                     for nx2, e2 in adj_out.get(curr, []):
                         if nx2 in vis:
                             continue
                         np2 = pe + [e2]
+                        nn2 = pn + [nx2]
                         if nx2 == dst_idx:
                             best_len = len(np2)
-                            found.append(np2)
+                            found.append((np2, nn2))
                         elif best_len is None or len(np2) < best_len:
-                            q.append((nx2, np2, vis | {nx2}))
-                best_sub = (
-                    min(found, key=lambda p: max(float(edge_attr[e][0]) for e in p))
-                    if found
-                    else [first_e]
-                )
-            cand_paths.append(best_sub)
+                            q.append((nx2, np2, nn2, vis | {nx2}))
+                if found:
+                    best_e_seq, best_n_seq = min(found, key=lambda pair: _path_cost(pair[0], pair[1]))
+                else:
+                    best_e_seq, best_n_seq = [first_e], [src_idx, nxt]
+
+            for nid in best_n_seq[1:-1]:
+                if float(node_feats[nid][0]) >= 0.9:
+                    used_core_nodes.add(nid)
+
+            cand_paths.append(best_e_seq)
             cand_first_edges.append(first_e)
             cand_next_nodes.append(nxt)
+            cand_node_paths.append([node_names[i] for i in best_n_seq])
+            cand_uplink_names.append(node_names[nxt])
 
         return {
             "node_names": node_names,
@@ -427,34 +495,55 @@ class PPOAgent:
             "candidate_uplink_edges": cand_first_edges,
             "candidate_next_nodes": cand_next_nodes,
             "candidate_paths": cand_paths,
+            "candidate_node_paths": cand_node_paths,
+            "candidate_uplink_names": cand_uplink_names,
         }
 
     def infer_path_weights(
-        self, graph_state_gt: Dict, five_tuple: Dict, return_meta: bool = False
+        self,
+        graph_state_gt: Dict,
+        five_tuple: Dict,
+        return_meta: bool = False,
+        explore_noise: float = 0.0,
     ) -> Tuple[Optional[Dict[str, float]], Optional[int], Optional[Dict]]:
         """
-        Suy luận trọng số đa đường thời gian thực cho AI Server (tối ưu fast-path không Dirichlet/Critic
-        khi không bật Online Fine-Tuning để giữ độ trễ cực thấp).
-        Trả về: (path_weights_dict, selected_uplink_port_1based, debug_meta)
+        Suy luận trọng số đa đường thời gian thực cho AI Server kèm tuyến End-to-End tường minh.
+        Khi `return_meta=True` và `explore_noise > 0`, áp dụng nhiễu khám phá có chặn (<= 5% biên độ, xác suất 15%)
+        xung quanh kỳ vọng softmax để an toàn trên mạng thật nhưng vẫn giữ gradient PPO ổn định.
+        Trả về: (path_weights_dict, selected_uplink_port_1based, meta_with_routing_plan)
         """
         obs = self.build_live_obs_from_graph_state(graph_state_gt, five_tuple)
         if obs is None:
             return None, None, None
 
         if return_meta:
-            weights, log_prob, value = self.select_action(obs, deterministic=True)
+            self.net.eval()
+            with torch.no_grad():
+                det_weights, alpha, value = self.net.forward_policy(obs)
+                w_vec = det_weights.clone()
+                if explore_noise > 0.0 and float(np.random.random()) < 0.15:
+                    noise = torch.empty_like(w_vec).uniform_(-float(explore_noise), float(explore_noise))
+                    w_vec = torch.clamp(w_vec + noise, min=1e-4)
+                    w_vec = w_vec / w_vec.sum()
+                else:
+                    w_vec = torch.clamp(w_vec, min=1e-4)
+                    w_vec = w_vec / w_vec.sum()
+                dist = Dirichlet(alpha)
+                log_prob = float(dist.log_prob(w_vec).item())
+                weights = w_vec.cpu().numpy().astype(np.float32)
+                val_f = float(value.item())
             meta = {
                 "obs": obs,
                 "action": weights,
                 "log_prob": log_prob,
-                "value": value,
+                "value": val_f,
             }
         else:
             self.net.eval()
             with torch.inference_mode():
                 logits, _ = self.net.encode_state(obs, compute_value=False)
                 weights = F.softmax(logits, dim=-1).cpu().numpy().astype(np.float32)
-            meta = None
+            meta = {}
 
         k = len(weights)
         if k == 2:
@@ -463,6 +552,24 @@ class PPOAgent:
             path_weights = {"path_c1": w1, "path_c2": w2}
         else:
             path_weights = {f"path_u{i+1}": round(float(weights[i]), 4) for i in range(k)}
+
+        uplink_names = obs.get("candidate_uplink_names") or [f"u{i+1}" for i in range(k)]
+        node_paths = obs.get("candidate_node_paths") or [[] for _ in range(k)]
+        norm_w = [round(float(weights[i]), 4) for i in range(k)]
+        if k == 2:
+            norm_w[1] = round(max(1.0 - norm_w[0], 0.0), 4)
+
+        meta["routing_plan"] = {
+            "uplink_neighbor_weights": {uplink_names[i]: norm_w[i] for i in range(k)},
+            "explicit_paths": [
+                {
+                    "uplink_neighbor": uplink_names[i],
+                    "weight": norm_w[i],
+                    "hops": node_paths[i],
+                }
+                for i in range(k)
+            ],
+        }
 
         best_idx = int(np.argmax(weights)) + 1
         return path_weights, best_idx, meta

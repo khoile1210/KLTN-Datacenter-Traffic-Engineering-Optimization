@@ -1692,7 +1692,7 @@ class MultiTierEcmpController(app_manager.RyuApp):
             ctx = zmq.Context()
             push_sock = ctx.socket(zmq.PUSH)
             push_sock.setsockopt(zmq.SNDHWM, TELEMETRY_QUEUE_MAXSIZE)
-            push_sock.setsockopt(zmq.SNDTIMEO, 100)
+            push_sock.setsockopt(zmq.SNDTIMEO, 0)
             push_sock.setsockopt(zmq.LINGER, 0)
             zmq_endpoint = f"tcp://{IPC_BIND_HOST}:{IPC_BIND_PORT}"
             try:
@@ -1706,8 +1706,9 @@ class MultiTierEcmpController(app_manager.RyuApp):
 
             while self.ipc_running:
                 try:
-                    first_item = self.telemetry_queue.get(timeout=0.2)
+                    first_item = self.telemetry_queue.get(timeout=0.05)
                 except queue.Empty:
+                    hub.sleep(0.005)
                     continue
 
                 batch = [first_item]
@@ -1722,7 +1723,7 @@ class MultiTierEcmpController(app_manager.RyuApp):
                     if isinstance(item, dict) and "timestamps_envelope" in item:
                         item["timestamps_envelope"]["t4_ryu_ipc_send"] = t4_ipc_send
                     try:
-                        push_sock.send_json(item)
+                        push_sock.send_json(item, flags=zmq.NOBLOCK)
                     except zmq.Again:
                         # Chưa có Management Plane PULL kết nối: trả lại vào queue để bảo toàn 100% sự kiện
                         for rem in batch[idx:]:
@@ -1730,10 +1731,11 @@ class MultiTierEcmpController(app_manager.RyuApp):
                                 self.telemetry_queue.put_nowait(rem)
                             except Exception:
                                 break
-                        time.sleep(0.05)
+                        hub.sleep(0.05)
                         break
                     except Exception:
                         break
+                hub.sleep(0)
             return
 
         # Ưu tiên 2: Fallback tự động về Raw TCP Socket nếu môi trường chưa cài pyzmq

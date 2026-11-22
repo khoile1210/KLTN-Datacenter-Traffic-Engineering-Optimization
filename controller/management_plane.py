@@ -77,10 +77,13 @@ if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
 RYU_REST_URL = "http://127.0.0.1:8080"
 POLL_INTERVAL_SEC = 0.5
 
-RESULTS_DIR = os.path.join(os.path.dirname(__file__), "..", "results")
-if not os.path.exists(RESULTS_DIR):
-    RESULTS_DIR = os.path.join(os.path.dirname(__file__), "results")
+RESULTS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "results"))
 os.makedirs(RESULTS_DIR, exist_ok=True)
+# Đảm bảo tiến trình chạy không-root (ai_inference_server) vẫn ghi được vào results/ kể cả khi management_plane chạy bằng sudo
+try:
+    os.chmod(RESULTS_DIR, 0o777)
+except Exception:
+    pass
 
 # 1. Các tệp tin kết quả xuất ra (Phân tách Luồng Hoàn tất và Dữ liệu Viễn trắc)
 OUTPUT_FLOW_CSV = os.path.join(RESULTS_DIR, "traffic_flow_dataset_with_paths.csv")
@@ -148,8 +151,9 @@ HEALTH_CSV_HEADERS = [
 # Bộ 3: Giám sát & Đánh giá đường truyền liên kết (Link Telemetry for GAT/PPO)
 LINK_CSV_HEADERS = [
     "timestamp", "src_node", "dst_node", "src_port", "dst_port",
-    "link_type", "capacity_mbps", "tx_bytes_delta", "tx_rate_mbps",
-    "utilization_pct", "tx_dropped_delta", "tx_errors_delta"
+    "link_type", "capacity_mbps", "tx_bytes_delta", "tx_packets_delta",
+    "tx_rate_mbps", "utilization_pct", "tx_dropped_delta", "tx_errors_delta",
+    "backlog_bytes", "qdisc_drops_delta", "ce_packets_delta"
 ]
 
 # Bộ 4: Chỉ số KPI đánh giá toàn mạng & Benchmark (Network KPIs)
@@ -406,12 +410,14 @@ class OVSQueueTelemetryCollectorThread(threading.Thread):
         Đầu vào   : Không có.
         Đầu ra    : None.
         """
+        last_csv_flush_ts = 0.0
         while self.running:
             try:
-                # Chạy single-shot batch query toàn bộ qdisc dạng JSON
-                cmd = "tc -s -j qdisc show"
-                raw = subprocess.check_output(cmd, shell=True, stderr=subprocess.DEVNULL, timeout=2.0).decode()
+                # Chạy single-shot batch query toàn bộ qdisc dạng JSON (không qua shell trung gian)
+                cmd = ["tc", "-s", "-j", "qdisc", "show"]
+                raw = subprocess.check_output(cmd, shell=False, stderr=subprocess.DEVNULL, timeout=2.0).decode()
                 qdisc_data = json.loads(raw)
+                now_ts = time.time()
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 records = []
                 parsed_stats = {}
@@ -475,11 +481,14 @@ class OVSQueueTelemetryCollectorThread(threading.Thread):
                 if records:
                     with self.lock:
                         self.latest_queue_stats = parsed_stats
-                    try:
-                        pd.DataFrame(records).to_csv(self.output_csv, mode="a", header=False, index=False)
-                    except Exception:
-                        # [CHANGED] Bỏ qua lỗi ghi file tạm thời khi CSV đang bị khóa bởi tiến trình khác
-                        pass
+                    # Cập nhật RAM ở 100ms cho AI, chỉ ghi xuống đĩa CSV mỗi 500ms để tiết kiệm I/O
+                    if (now_ts - last_csv_flush_ts) >= 0.45:
+                        last_csv_flush_ts = now_ts
+                        try:
+                            pd.DataFrame(records).to_csv(self.output_csv, mode="a", header=False, index=False)
+                        except Exception:
+                            # [CHANGED] Bỏ qua lỗi ghi file tạm thời khi CSV đang bị khóa bởi tiến trình khác
+                            pass
             except Exception:
                 # [CHANGED] Graceful fallback nếu không phải Linux kernel hoặc tc không hỗ trợ -j
                 pass
@@ -1050,6 +1059,14 @@ class ZmqAiBridgeClient:
         self.stage2_threshold_bytes = int(stage2_threshold_bytes)
         self.stage2_min_delta_bytes = int(stage2_min_delta_bytes)
         self.steered_flows = set()
+        self.ecn_k_bytes = 30000.0
+        try:
+            t_cfg_path = os.path.join(os.path.dirname(__file__), "traffic_config.json")
+            if os.path.exists(t_cfg_path):
+                with open(t_cfg_path, "r", encoding="utf-8") as tf:
+                    self.ecn_k_bytes = float(json.load(tf).get("ecn_settings", {}).get("marking_threshold_k_bytes", 30000))
+        except Exception:
+            pass
 
         # Phân tách host/port dự phòng cho chế độ TCP fallback khi chưa cài pyzmq
         ep_clean = ai_endpoint.replace("tcp://", "").strip()
@@ -1067,8 +1084,9 @@ class ZmqAiBridgeClient:
         if self.ctx is not None:
             self._init_zmq_socket()
 
-        # Kết nối TCP nội bộ giữ sống tới controller.py (Cổng 6655) để đẩy lệnh Steer tức thời
+        # Kết nối TCP/ZMQ nội bộ giữ sống tới controller.py (Cổng 6655) để đẩy lệnh Steer & WCMP tức thời
         self.ryu_sock = None
+        self._ryu_sock_lock = threading.Lock()
         self._connect_ryu_steer_socket()
 
         # Trạng thái đồ thị mạng G_t được cập nhật định kỳ từ Management Plane
@@ -1139,18 +1157,18 @@ class ZmqAiBridgeClient:
             self.ryu_sock = None
 
     def _infer_switch_tier_norm(self, sw_name: str) -> float:
-        """Chuẩn hóa cấp phân tầng switch bất biến theo kích thước topo (Access=0.0, Agg=0.5, Core=1.0)."""
+        """Chuẩn hóa cấp phân tầng switch đồng bộ với dcn_env.py (Access=0.2, Agg=0.6, Core=1.0)."""
         name = str(sw_name).lower()
         if name.startswith("c"):
             return 1.0
         if name.startswith("ag"):
-            return 0.5
-        return 0.0
+            return 0.6
+        return 0.2
 
     def update_graph_state(self, link_records, health_records):
         """
-        Cập nhật ma trận trạng thái đồ thị mạng G_t từ Telemetry thực tế (đọc động từ topo switch-to-switch,
-        không dùng raw DPID và không nối cạnh tuần tự giả idx -> idx+1).
+        Cập nhật ma trận trạng thái đồ thị mạng G_t (6D edge_attr + 5D node_features)
+        bằng cơ chế hoán đổi con trỏ bất biến (RCU Atomic Swap) cho Zero-Lock Read.
         """
         sw_health_map = {}
         for h in (health_records or []):
@@ -1190,6 +1208,7 @@ class ZmqAiBridgeClient:
                 round(min(drops / 1000.0, 1.0), 4),
             ])
 
+        q_scale = max(float(getattr(self, "ecn_k_bytes", 30000.0)) * 2.5, 1.0)
         src_nodes, dst_nodes, edge_utils, edge_attrs = [], [], [], []
         for s_node, d_node, lrec in inter_sw_links:
             u_idx = name_to_idx.get(s_node)
@@ -1198,21 +1217,35 @@ class ZmqAiBridgeClient:
                 continue
             util_0_1 = round(min(max(float(lrec.get("utilization_pct", 0.0)) / 100.0, 0.0), 1.0), 4)
             cap_norm = round(min(float(lrec.get("capacity_mbps", 20.0)) / 100.0, 1.0), 4)
-            drop_norm = round(min(float(lrec.get("tx_dropped_delta", 0.0)) / 100.0, 1.0), 4)
+            tot_drops = float(lrec.get("tx_dropped_delta", 0.0)) + float(lrec.get("qdisc_drops_delta", 0.0))
+            drop_norm = round(min(tot_drops / 100.0, 1.0), 4)
             err_norm = round(min(float(lrec.get("tx_errors_delta", 0.0)) / 100.0, 1.0), 4)
+
+            if "queue_norm" in lrec:
+                queue_norm = round(min(max(float(lrec["queue_norm"]), 0.0), 1.0), 4)
+            else:
+                queue_norm = round(min(max(float(lrec.get("backlog_bytes", 0.0)) / q_scale, 0.0), 1.0), 4)
+
+            if "ecn_norm" in lrec:
+                ecn_norm = round(min(max(float(lrec["ecn_norm"]), 0.0), 1.0), 4)
+            else:
+                ce_pkts = float(lrec.get("ce_packets_delta", 0.0))
+                tx_pkts = max(float(lrec.get("tx_packets_delta", 0.0)), 1.0)
+                ecn_norm = round(min(max(ce_pkts / (tx_pkts * 0.20), 0.0), 1.0), 4)
+
             src_nodes.append(u_idx)
             dst_nodes.append(v_idx)
             edge_utils.append(util_0_1)
-            edge_attrs.append([util_0_1, cap_norm, drop_norm, err_norm])
+            edge_attrs.append([util_0_1, cap_norm, drop_norm, err_norm, queue_norm, ecn_norm])
 
-        with self._graph_lock:
-            self._latest_graph_state = {
-                "node_names": all_sw_names,
-                "node_features": node_feats,
-                "edge_index": [src_nodes, dst_nodes],
-                "edge_attr": edge_attrs,
-                "edge_attr_utilization": edge_utils,
-            }
+        # Hoán đổi con trỏ nguyên tử RCU (Zero-Lock Read Path cho _build_infer_request)
+        self._latest_graph_state = {
+            "node_names": all_sw_names,
+            "node_features": node_feats,
+            "edge_index": [src_nodes, dst_nodes],
+            "edge_attr": edge_attrs,
+            "edge_attr_utilization": edge_utils,
+        }
 
     def enqueue_early_flow(self, evt: dict):
         """Đưa sự kiện EARLY_FLOW_STATS vào hàng đợi suy luận AI không khóa (Zero-blocking)."""
@@ -1261,8 +1294,8 @@ class ZmqAiBridgeClient:
             return
         self.steered_flows.add(pair_key)
 
-        with self._graph_lock:
-            graph_gt = dict(self._latest_graph_state)
+        # Đọc Zero-Lock theo mô hình RCU Immutable Snapshot
+        graph_gt = self._latest_graph_state
 
         dur_val = max(float(flow_rec.get("dur", 0.5)), 1e-6)
         sb_val = int(flow_rec.get("sbytes", 0))
@@ -1336,8 +1369,8 @@ class ZmqAiBridgeClient:
         ts_env.setdefault("t4_ryu_ipc_send", float(evt.get("timestamp", now_ts)))
         ts_env.setdefault("t5_mp_ipc_recv", now_ts)
 
-        with self._graph_lock:
-            graph_gt = dict(self._latest_graph_state)
+        # Đọc Zero-Lock theo mô hình RCU Immutable Snapshot
+        graph_gt = self._latest_graph_state
 
         flow_features = {
             "proto": proto,
@@ -1371,6 +1404,24 @@ class ZmqAiBridgeClient:
             "timestamps_envelope": ts_env
         }
 
+    def _handle_ai_reply(self, payload_dict: dict, reply):
+        """Chuyển tiếp quyết định AI sang Ryu: steer Elephant Candidate hoặc cắt Tap sớm cho Mice."""
+        if not isinstance(reply, dict):
+            return
+        if reply.get("ai_decision", {}).get("is_elephant") == 1:
+            self._forward_steer_to_ryu(reply)
+            return
+        # Với quyết định Mice (is_elephant == 0) ở nhịp Stage 1 (~16ms), gửi tín hiệu cắt Tap ngay
+        # cho cả TCP và UDP để giải phóng Table 0 không cần chờ timeout.
+        if isinstance(payload_dict, dict) and payload_dict.get("msg_type") == "STAGE2_CATCHUP_INFER_REQ":
+            return
+        ft = reply.get("five_tuple") or (payload_dict.get("five_tuple") if isinstance(payload_dict, dict) else None)
+        if isinstance(ft, dict) and int(ft.get("proto", 6)) in (6, 17):
+            self._send_to_ryu_ctrl({
+                "msg_type": "FLOW_CUT_THROUGH",
+                "five_tuple": ft,
+            })
+
     def request_ai_inference(self, payload_dict: dict):
         # Chốt mốc T6: Ngay trước khi bắn gói tin qua ZeroMQ sang Máy B
         payload_dict["timestamps_envelope"]["t6_mp_zmq_send"] = time.time()
@@ -1383,8 +1434,7 @@ class ZmqAiBridgeClient:
                 try:
                     self.zmq_sock.send_json(payload_dict)
                     reply = self.zmq_sock.recv_json()
-                    if isinstance(reply, dict) and reply.get("ai_decision", {}).get("is_elephant") == 1:
-                        self._forward_steer_to_ryu(reply)
+                    self._handle_ai_reply(payload_dict, reply)
                     return reply
                 except Exception:
                     # Fail-Open: Quá hạn timeout_ms -> tạo lại socket ZMQ REQ và giữ nguyên ECMP
@@ -1408,8 +1458,7 @@ class ZmqAiBridgeClient:
                     raise ConnectionError("AI TCP Fallback closed")
                 buf += chunk.decode("utf-8", errors="ignore")
             reply = json.loads(buf.split("\n", 1)[0].strip())
-            if isinstance(reply, dict) and reply.get("ai_decision", {}).get("is_elephant") == 1:
-                self._forward_steer_to_ryu(reply)
+            self._handle_ai_reply(payload_dict, reply)
             return reply
         except Exception:
             if self.tcp_fallback_sock is not None:
@@ -1420,6 +1469,40 @@ class ZmqAiBridgeClient:
                 self.tcp_fallback_sock = None
             return None
 
+    def _send_to_ryu_ctrl(self, payload_dict: dict):
+        """Gửi thông điệp điều khiển (Steer hoặc WCMP) sang controller.py :6655 an toàn đa luồng."""
+        if not isinstance(payload_dict, dict):
+            return
+        lock = getattr(self, "_ryu_sock_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._ryu_sock_lock = lock
+        with lock:
+            ctx = getattr(self, "ctx", None)
+            ryu_sock = getattr(self, "ryu_sock", None)
+            if ctx is not None:
+                try:
+                    if ryu_sock is None:
+                        self._connect_ryu_steer_socket()
+                        ryu_sock = getattr(self, "ryu_sock", None)
+                    if ryu_sock is not None:
+                        ryu_sock.send_json(payload_dict)
+                except Exception:
+                    self.ryu_sock = None
+                return
+
+            if not hasattr(self, "ryu_steer_host"):
+                return
+            line = (json.dumps(payload_dict) + "\n").encode("utf-8")
+            try:
+                if ryu_sock is None:
+                    self._connect_ryu_steer_socket()
+                    ryu_sock = getattr(self, "ryu_sock", None)
+                if ryu_sock is not None:
+                    ryu_sock.sendall(line)
+            except Exception:
+                self.ryu_sock = None
+
     def _forward_steer_to_ryu(self, reply_dict: dict):
         ft = reply_dict.get("five_tuple", {})
         if ft:
@@ -1429,25 +1512,17 @@ class ZmqAiBridgeClient:
                 int(ft.get("proto", 6))
             )
             self.steered_flows.add(pair_key)
+        self._send_to_ryu_ctrl(reply_dict)
 
-        if self.ctx is not None:
-            try:
-                if self.ryu_sock is None:
-                    self._connect_ryu_steer_socket()
-                if self.ryu_sock is not None:
-                    self.ryu_sock.send_json(reply_dict)
-            except Exception:
-                self.ryu_sock = None
+    def send_wcmp_weights(self, port_scores: dict):
+        """Đẩy vector điểm sức khỏe cổng uplink (WCMP động cho Mice Table 1) sang controller.py :6655."""
+        if not port_scores or not getattr(self, "running", False):
             return
-
-        line = (json.dumps(reply_dict) + "\n").encode("utf-8")
-        try:
-            if self.ryu_sock is None:
-                self._connect_ryu_steer_socket()
-            if self.ryu_sock is not None:
-                self.ryu_sock.sendall(line)
-        except Exception:
-            self.ryu_sock = None
+        self._send_to_ryu_ctrl({
+            "msg_type": "WCMP_WEIGHTS_UPDATE",
+            "timestamp": time.time(),
+            "port_scores": port_scores,
+        })
 
     def _infer_worker_loop(self):
         while self.running:
@@ -1485,17 +1560,19 @@ class TelemetryIPCClientThread(threading.Thread):
     Hỗ trợ tự động tái kết nối ở tầng C++ (libzmq), định kỳ chạy TTL Sweeper và tự động fallback
     về TCP Socket nếu môi trường chưa cài đặt pyzmq.
     """
-    def __init__(self, stitcher, host="127.0.0.1", port=6654, ai_bridge=None, tts_csv=None):
+    def __init__(
+        self,
+        stitcher,
+        host="127.0.0.1",
+        port=6654,
+        ai_bridge=None,
+        tts_csv=None,
+        on_port_stats_cb=None,
+        on_port_status_cb=None,
+        on_link_topo_cb=None,
+    ):
         """
         Tác dụng  : Khởi tạo luồng client nhận stream ZeroMQ PULL từ Ryu Controller.
-        Mô tả     : Thiết lập đối tượng stitcher, host, port, ai_bridge, tts_csv và cờ running.
-        Gọi bởi   : ComprehensiveManagementPlane.__init__().
-        Đầu vào   : stitcher (BiFlowStitcher) — Đối tượng ghép luồng 2 chiều.
-                    host (str) — Địa chỉ IP IPC Server (mặc định "127.0.0.1").
-                    port (int) — Cổng lắng nghe IPC Stream (mặc định 6654).
-                    ai_bridge (ZmqAiBridgeClient | None) — Cầu nối ZeroMQ sang AI Server (None khi tắt AI).
-                    tts_csv (str | None) — Đường dẫn CSV ghi log 11 giai đoạn Time-to-Steer (WP12).
-        Đầu ra    : None.
         """
         super(TelemetryIPCClientThread, self).__init__(daemon=True, name="TelemetryIPCReceiver")
         self.stitcher = stitcher
@@ -1503,6 +1580,9 @@ class TelemetryIPCClientThread(threading.Thread):
         self.port = port
         self.ai_bridge = ai_bridge
         self.tts_csv = tts_csv
+        self.on_port_stats_cb = on_port_stats_cb
+        self.on_port_status_cb = on_port_status_cb
+        self.on_link_topo_cb = on_link_topo_cb
         self._tts_lock = threading.Lock()
         self.running = True
 
@@ -1510,6 +1590,18 @@ class TelemetryIPCClientThread(threading.Thread):
         if not isinstance(evt, dict):
             return
         ev_type = evt.get("type")
+        if ev_type == "PORT_STATS_SNAPSHOT":
+            if self.on_port_stats_cb is not None:
+                self.on_port_stats_cb(evt)
+            return
+        if ev_type == "PORT_STATUS_EVENT":
+            if self.on_port_status_cb is not None:
+                self.on_port_status_cb(evt)
+            return
+        if ev_type == "LINK_TOPOLOGY_EVENT":
+            if self.on_link_topo_cb is not None:
+                self.on_link_topo_cb(evt)
+            return
         if ev_type == "TIME_TO_STEER_COMPLETED":
             if self.tts_csv:
                 row = {col: evt.get(col, "") for col in TTS_CSV_HEADERS}
@@ -1735,14 +1827,48 @@ class ComprehensiveManagementPlane:
             )
         else:
             self.ai_bridge = None
+        # Khởi tạo luồng giám sát độ sâu hàng đợi OVS & nhãn ECN (Single-Shot Batch TC @ 100ms)
+        self.queue_collector = OVSQueueTelemetryCollectorThread(output_csv=self.queue_csv, poll_interval=0.10)
+        self.queue_collector.start()
+
+        # Bộ đệm độc lập cho Kiến trúc Hybrid 3 tầng + FastGraphSynthesizerThread (RCU Zero-Lock)
+        self._ipc_port_stats = {}          # dpid -> list[dict] (nhận trực tiếp qua ZeroMQ :6654)
+        self._ipc_port_stats_ts = 0.0
+        self._ipc_port_name_map = {}       # dpid -> {port_no: dev_name}
+        self._ipc_down_ports = set()       # set((dpid, port_no)) cập nhật ở 0ms từ EventOFPPortStatus
+        self._fast_ema_util = {}           # (u_dpid, v_dpid) -> smoothed util_0_1
+        self._fast_last_port_counters = {} # (dpid, port_no) -> (ts, tx_b, tx_p, tx_d, err)
+        self._fast_last_qdisc_state = {}   # dev_name -> (ecn_marked, drops) cho Fast 100ms
+        self._slow_last_qdisc_state = {}   # dev_name -> (ecn_marked, drops) cho CSV 500ms
+        self._cached_health_records = []
+        self._last_fast_graph_ts = 0.0
+        self._graph_wakeup_evt = threading.Event()
+        self._fast_graph_running = True
+
+        if self.ebpf_manager and self.ebpf_manager.is_active:
+            try:
+                self.ebpf_manager.set_burst_wakeup_event(self._graph_wakeup_evt)
+            except Exception:
+                pass
+
         self.ipc_client = TelemetryIPCClientThread(
-            self.biflow_stitcher, host="127.0.0.1", port=6654, ai_bridge=self.ai_bridge, tts_csv=self.tts_csv
+            self.biflow_stitcher,
+            host="127.0.0.1",
+            port=6654,
+            ai_bridge=self.ai_bridge,
+            tts_csv=self.tts_csv,
+            on_port_stats_cb=self._on_ipc_port_stats,
+            on_port_status_cb=self._on_ipc_port_status,
+            on_link_topo_cb=self._on_ipc_link_topo,
         )
         self.ipc_client.start()
 
-        # Khởi tạo luồng giám sát độ sâu hàng đợi OVS & nhãn ECN (Single-Shot Batch TC)
-        self.queue_collector = OVSQueueTelemetryCollectorThread(output_csv=self.queue_csv, poll_interval=0.5)
-        self.queue_collector.start()
+        self.fast_graph_thread = threading.Thread(
+            target=self._fast_graph_synthesizer_loop,
+            daemon=True,
+            name="FastGraphSynthesizer",
+        )
+        self.fast_graph_thread.start()
 
     def _load_topology_config(self):
         """
@@ -2121,30 +2247,32 @@ class ComprehensiveManagementPlane:
 
     def _fetch_single_switch_telemetry(self, dpid):
         """
-        Tác dụng  : Truy vấn đồng thời Port Stats và Flow Stats của một switch.
-        Mô tả     : Gửi request song song qua HTTP Keep-Alive Session tới hai endpoint
-                    /stats/port/{dpid} và /stats/flow/{dpid}; loại bỏ hoàn toàn
-                    OFPTableStatsRequest để tránh nghẽn Eventlet của Ryu.
-        Gọi bởi   : collect_and_save_all() qua ThreadPoolExecutor.
-        Đầu vào   : dpid (int) — Datapath ID của switch cần lấy dữ liệu viễn trắc.
-        Đầu ra    : tuple (int, list[dict], list[dict]) — (dpid, port_stats, flow_stats).
+        Thu thập Port Stats (Dual-Mode: ưu tiên đọc RAM từ ZeroMQ :6654 nếu tươi <= 1.0s,
+        tự fallback về HTTP REST khi chạy ECMP Baseline) và Flow Stats từ Ryu.
         """
         port_stats = []
         flow_stats = []
-        try:
-            p_resp = self.session.get(f"{self.rest_url}/stats/port/{dpid}", timeout=0.8)
-            if p_resp.status_code == 200:
-                port_stats = p_resp.json().get(str(dpid), [])
-        except Exception:
-            # [CHANGED] Bỏ qua khi switch tạm thời không phản hồi port stats
-            pass
+
+        use_ipc_ports = (
+            getattr(self, "_ipc_port_stats", None)
+            and (time.time() - float(getattr(self, "_ipc_port_stats_ts", 0.0))) <= 1.0
+            and dpid in self._ipc_port_stats
+        )
+        if use_ipc_ports:
+            port_stats = list(self._ipc_port_stats.get(dpid, []))
+        else:
+            try:
+                p_resp = self.session.get(f"{self.rest_url}/stats/port/{dpid}", timeout=0.8)
+                if p_resp.status_code == 200:
+                    port_stats = p_resp.json().get(str(dpid), [])
+            except Exception:
+                pass
 
         try:
             f_resp = self.session.get(f"{self.rest_url}/stats/flow/{dpid}", timeout=0.8)
             if f_resp.status_code == 200:
                 flow_stats = f_resp.json().get(str(dpid), [])
         except Exception:
-            # [CHANGED] Bỏ qua khi switch tạm thời không phản hồi flow stats
             pass
 
         return dpid, port_stats, flow_stats
@@ -2885,7 +3013,15 @@ class ComprehensiveManagementPlane:
         """
         link_records = []
 
-        # 1. Các liên kết Switch <-> Switch từ Topology Graph
+        # 1. Các liên kết Switch <-> Switch từ Topology Graph (kèm dữ liệu Queue tc & eBPF cho 6D edge_attr)
+        queue_stats = self.queue_collector.get_queue_stats() if hasattr(self, "queue_collector") else {}
+        ebpf_bursts = (
+            self.ebpf_manager.get_port_burst_snapshot()
+            if getattr(self, "ebpf_manager", None) and self.ebpf_manager.is_active
+            else {}
+        )
+        ipc_pname_map = getattr(self, "_ipc_port_name_map", {})
+
         for u, v, data in self.topo_graph.edges(data=True):
             src_name = self.format_dpid_name(u)
             dst_name = self.format_dpid_name(v)
@@ -2897,19 +3033,41 @@ class ComprehensiveManagementPlane:
             # Lấy thống kê cổng xuất tại src_dpid
             p_stat = port_stats_by_dpid.get(u, {}).get(src_port, {})
             cur_tx_bytes = p_stat.get("tx_bytes", 0)
+            cur_tx_pkts = p_stat.get("tx_packets", 0)
             cur_tx_drop = p_stat.get("tx_dropped", 0)
             cur_err = p_stat.get("errors", 0)
 
             cache_key = (u, src_port)
-            prev_stat = self.last_port_stats.get(cache_key, (time.time() - dt, cur_tx_bytes, 0, 0, 0, cur_tx_drop, cur_err))
+            prev_stat = self.last_port_stats.get(
+                cache_key, (time.time() - dt, cur_tx_bytes, cur_tx_pkts, 0, 0, cur_tx_drop, cur_err)
+            )
             delta_bytes = max(cur_tx_bytes - prev_stat[1], 0)
+            prev_tx_pkts = prev_stat[2] if len(prev_stat) > 2 else cur_tx_pkts
+            delta_pkts = max(cur_tx_pkts - prev_tx_pkts, 0)
             delta_drop = max(cur_tx_drop - prev_stat[5], 0)
             delta_err = max(cur_err - prev_stat[6], 0)
 
             tx_rate_mbps = round((delta_bytes * 8.0) / (dt * 1e6), 3)
             util_pct = round(min((tx_rate_mbps / max(capacity, 1.0)) * 100.0, 100.0), 2)
 
-            self.last_port_stats[cache_key] = (time.time(), cur_tx_bytes, 0, 0, 0, cur_tx_drop, cur_err)
+            self.last_port_stats[cache_key] = (time.time(), cur_tx_bytes, cur_tx_pkts, 0, 0, cur_tx_drop, cur_err)
+
+            dev_name = ipc_pname_map.get(u, {}).get(src_port) or f"{src_name}-eth{src_port}"
+            q_rec = queue_stats.get(dev_name, {})
+            backlog_b = float(q_rec.get("backlog_bytes", 0.0) or 0.0)
+            q_ecn_total = int(q_rec.get("ecn_marked", 0) or 0)
+            q_drops_total = int(q_rec.get("drops", 0) or 0)
+            prev_q = self._slow_last_qdisc_state.get(dev_name, (q_ecn_total, q_drops_total))
+            ce_delta = max(q_ecn_total - prev_q[0], 0)
+            q_drop_delta = max(q_drops_total - prev_q[1], 0)
+            self._slow_last_qdisc_state[dev_name] = (q_ecn_total, q_drops_total)
+
+            b_rec = ebpf_bursts.get((u, dev_name))
+            if b_rec:
+                ce_delta = max(ce_delta, int(b_rec.get("ce_packets", 0) or 0))
+                b_rate = float(b_rec.get("rate_mbps", 0.0) or 0.0)
+                if b_rate > tx_rate_mbps:
+                    util_pct = round(min((b_rate / max(capacity, 1.0)) * 100.0, 100.0), 2)
 
             link_records.append({
                 "timestamp": now_str,
@@ -2920,10 +3078,14 @@ class ComprehensiveManagementPlane:
                 "link_type": link_type,
                 "capacity_mbps": capacity,
                 "tx_bytes_delta": delta_bytes,
+                "tx_packets_delta": delta_pkts,
                 "tx_rate_mbps": tx_rate_mbps,
                 "utilization_pct": util_pct,
                 "tx_dropped_delta": delta_drop,
-                "tx_errors_delta": delta_err
+                "tx_errors_delta": delta_err,
+                "backlog_bytes": backlog_b,
+                "qdisc_drops_delta": q_drop_delta,
+                "ce_packets_delta": ce_delta,
             })
 
         # 2. Các liên kết Downlink từ Access Switch xuống Hosts
@@ -3232,6 +3394,174 @@ class ComprehensiveManagementPlane:
     # ==========================================================================
     # 6. VÒNG LẶP CHÍNH THU THẬP VÀ GHI DỮ LIỆU ĐỒNG THỜI
     # ==========================================================================
+    def _on_ipc_port_stats(self, evt: dict):
+        """Nhận trực tiếp PORT_STATS_SNAPSHOT từ ZeroMQ :6654 (100ms), cập nhật RAM O(1)."""
+        dpid = int(evt.get("dpid", 0) or 0)
+        ports = evt.get("ports") or []
+        if dpid <= 0 or not ports:
+            return
+        self._ipc_port_stats[dpid] = ports
+        self._ipc_port_stats_ts = float(evt.get("timestamp") or time.time())
+        name_map = self._ipc_port_name_map.setdefault(dpid, {})
+        for p in ports:
+            p_no = int(p.get("port_no", 0) or 0)
+            p_name = str(p.get("port_name", "") or "")
+            if p_no > 0 and p_name:
+                name_map[p_no] = p_name
+
+    def _on_ipc_port_status(self, evt: dict):
+        """Nhận sự kiện nóng đứt/nối cổng ở 0ms và đánh thức ngay FastGraphSynthesizerThread."""
+        dpid = int(evt.get("dpid", 0) or 0)
+        p_no = int(evt.get("port_no", 0) or 0)
+        p_name = str(evt.get("port_name", "") or "")
+        is_up = bool(evt.get("is_up", True))
+        if dpid > 0 and p_no > 0:
+            if p_name:
+                self._ipc_port_name_map.setdefault(dpid, {})[p_no] = p_name
+            if is_up:
+                self._ipc_down_ports.discard((dpid, p_no))
+            else:
+                self._ipc_down_ports.add((dpid, p_no))
+        if hasattr(self, "_graph_wakeup_evt"):
+            self._graph_wakeup_evt.set()
+
+    def _on_ipc_link_topo(self, evt: dict):
+        """Đánh thức tổng hợp lại đồ thị tức thời khi có EventLinkAdd/EventLinkDelete."""
+        if hasattr(self, "_graph_wakeup_evt"):
+            self._graph_wakeup_evt.set()
+
+    def _synthesize_fast_graph_once(self):
+        """Hợp nhất 3 nguồn (ZMQ PortStats EMA + tc qdisc backlog + eBPF 10ms burst/ECN) thành 6D edge_attr."""
+        if getattr(self, "ai_bridge", None) is None:
+            return
+        edges = list(self.topo_graph.edges(data=True))
+        if not edges or not self._ipc_port_stats:
+            return
+
+        now = time.time()
+        port_idx = {}
+        for dpid, p_list in list(self._ipc_port_stats.items()):
+            port_idx[dpid] = {int(p.get("port_no", 0)): p for p in p_list}
+
+        q_stats = self.queue_collector.get_queue_stats() if hasattr(self, "queue_collector") else {}
+        ebpf_bursts = (
+            self.ebpf_manager.get_port_burst_snapshot()
+            if getattr(self, "ebpf_manager", None) and self.ebpf_manager.is_active
+            else {}
+        )
+
+        fast_links = []
+        wcmp_port_scores = {}
+        q_scale = max(float(getattr(self.ai_bridge, "ecn_k_bytes", 30000.0)) * 2.5, 1.0)
+        for u, v, data in edges:
+            src_name = self.format_dpid_name(u)
+            dst_name = self.format_dpid_name(v)
+            src_port = int(data.get("out_port", 1))
+            dst_port = int(data.get("in_port", 1))
+            link_type, capacity = self.get_link_type_and_capacity(src_name, dst_name)
+
+            if (u, src_port) in self._ipc_down_ports or (v, dst_port) in self._ipc_down_ports:
+                fast_links.append({
+                    "src_node": src_name,
+                    "dst_node": dst_name,
+                    "link_type": link_type,
+                    "capacity_mbps": 0.0,
+                    "utilization_pct": 100.0,
+                    "tx_dropped_delta": 100.0,
+                    "tx_errors_delta": 0.0,
+                    "queue_norm": 1.0,
+                    "ecn_norm": 1.0,
+                })
+                wcmp_port_scores.setdefault(str(int(u)), {})[str(int(src_port))] = 0.001
+                continue
+
+            p_stat = port_idx.get(u, {}).get(src_port, {})
+            cur_b = int(p_stat.get("tx_bytes", 0))
+            cur_p = int(p_stat.get("tx_packets", 0))
+            cur_d = int(p_stat.get("tx_dropped", 0))
+            cur_e = int(p_stat.get("tx_errors", 0)) + int(p_stat.get("rx_errors", 0))
+
+            prev = self._fast_last_port_counters.get((u, src_port))
+            if prev is None:
+                self._fast_last_port_counters[(u, src_port)] = (now, cur_b, cur_p, cur_d, cur_e)
+                util_inst = float(self._fast_ema_util.get((u, v), 0.0))
+                d_pkts, d_drop, d_err = 0, 0, 0
+            else:
+                dt_raw = now - prev[0]
+                if cur_b == prev[1] and cur_p == prev[2] and dt_raw < 0.08:
+                    # Đánh thức sớm giữa chu kỳ (0-10ms event wakeup) khi snapshot 100ms chưa sang kỳ mới
+                    util_inst = float(self._fast_ema_util.get((u, v), 0.0))
+                    d_pkts, d_drop, d_err = 0, 0, 0
+                else:
+                    dt_f = max(dt_raw, 0.02)
+                    d_bytes = max(cur_b - prev[1], 0)
+                    d_pkts = max(cur_p - prev[2], 0)
+                    d_drop = max(cur_d - prev[3], 0)
+                    d_err = max(cur_e - prev[4], 0)
+                    self._fast_last_port_counters[(u, src_port)] = (now, cur_b, cur_p, cur_d, cur_e)
+                    rate_mbps = (d_bytes * 8.0) / (dt_f * 1e6)
+                    util_inst = min(max(rate_mbps / max(capacity, 1.0), 0.0), 1.0)
+
+            dev_name = str(p_stat.get("port_name") or self._ipc_port_name_map.get(u, {}).get(src_port) or f"{src_name}-eth{src_port}")
+            b_rec = ebpf_bursts.get((u, dev_name))
+            if b_rec:
+                b_util = min(max(float(b_rec.get("rate_mbps", 0.0)) / max(capacity, 1.0), 0.0), 1.0)
+                util_inst = max(util_inst, b_util)
+
+            prev_ema = float(self._fast_ema_util.get((u, v), util_inst))
+            util_smooth = 0.50 * util_inst + 0.50 * prev_ema
+            self._fast_ema_util[(u, v)] = util_smooth
+
+            q_rec = q_stats.get(dev_name, {})
+            backlog_b = float(q_rec.get("backlog_bytes", 0.0) or 0.0)
+            q_ecn_total = int(q_rec.get("ecn_marked", 0) or 0)
+            q_drops_total = int(q_rec.get("drops", 0) or 0)
+            prev_q = self._fast_last_qdisc_state.get(dev_name, (q_ecn_total, q_drops_total))
+            ce_delta = max(q_ecn_total - prev_q[0], 0)
+            q_drop_delta = max(q_drops_total - prev_q[1], 0)
+            self._fast_last_qdisc_state[dev_name] = (q_ecn_total, q_drops_total)
+            if b_rec:
+                ce_delta = max(ce_delta, int(b_rec.get("ce_packets", 0) or 0))
+
+            fast_links.append({
+                "src_node": src_name,
+                "dst_node": dst_name,
+                "link_type": link_type,
+                "capacity_mbps": capacity,
+                "utilization_pct": round(util_smooth * 100.0, 2),
+                "tx_dropped_delta": float(d_drop),
+                "qdisc_drops_delta": float(q_drop_delta),
+                "tx_errors_delta": float(d_err),
+                "backlog_bytes": backlog_b,
+                "ce_packets_delta": float(ce_delta),
+                "tx_packets_delta": float(max(d_pkts, 1)),
+            })
+
+            # Tính điểm sức khỏe cổng uplink phục vụ WCMP động cho Mice Group Table (hằng số cản 0.01 tăng độ nhạy dải tải thấp)
+            q_norm_w = min(max(backlog_b / q_scale, 0.0), 1.0)
+            ecn_norm_w = min(max(float(ce_delta) / (max(d_pkts, 1) * 0.20), 0.0), 1.0)
+            drop_norm_w = min((float(d_drop) + float(q_drop_delta)) / 100.0, 1.0)
+            cong_cost = util_smooth + 0.35 * q_norm_w + 0.25 * ecn_norm_w + 2.0 * drop_norm_w
+            wcmp_port_scores.setdefault(str(int(u)), {})[str(int(src_port))] = round(1.0 / max(0.01, 0.01 + cong_cost), 4)
+
+        if fast_links:
+            self.ai_bridge.update_graph_state(fast_links, list(self._cached_health_records))
+            self._last_fast_graph_ts = time.time()
+            # Cập nhật WCMP Mice Group Table định kỳ mỗi 3.0s (tránh invalidation kernel megaflow quá dày)
+            if wcmp_port_scores and (now - getattr(self, "_last_wcmp_push_ts", 0.0)) >= 3.0:
+                self._last_wcmp_push_ts = now
+                self.ai_bridge.send_wcmp_weights(wcmp_port_scores)
+
+    def _fast_graph_synthesizer_loop(self):
+        """Luồng tổng hợp đồ thị 6D tốc độ cao (100ms định kỳ hoặc thức dậy ở 0-10ms khi có Event)."""
+        while getattr(self, "_fast_graph_running", True):
+            self._graph_wakeup_evt.wait(timeout=0.10)
+            self._graph_wakeup_evt.clear()
+            try:
+                self._synthesize_fast_graph_once()
+            except Exception:
+                pass
+
     def collect_and_save_all(self):
         """
         Tác dụng  : Điều phối chu kỳ thu thập viễn trắc và lưu trữ dữ liệu đồng thời.
@@ -3269,6 +3599,7 @@ class ComprehensiveManagementPlane:
         device_records, health_records, port_stats_by_dpid = self.collect_device_telemetry(
             active_dpids, now_str, dt, raw_port_stats_map=raw_port_stats_map, switch_flows_map=switch_flows_map
         )
+        self._cached_health_records = list(health_records)
         if device_records:
             pd.DataFrame(device_records).to_csv(self.device_csv, mode="a", header=False, index=False)
         if health_records:
@@ -3277,13 +3608,15 @@ class ComprehensiveManagementPlane:
         # 3. Cập nhật đồ thị liên kết topo
         self.update_topology_graph()
 
-        # 4. Thu thập Telemetry Liên kết (Throughput, Utilization %, Drops)
+        # 4. Thu thập Telemetry Liên kết (Throughput, Utilization %, Drops, Queue/ECN)
         link_records = self.collect_link_telemetry(active_dpids, port_stats_by_dpid, now_str, dt)
         if link_records:
-            pd.DataFrame(link_records).to_csv(self.link_csv, mode="a", header=False, index=False)
+            pd.DataFrame(link_records).reindex(columns=LINK_CSV_HEADERS, fill_value=0).to_csv(
+                self.link_csv, mode="a", header=False, index=False
+            )
 
-        # Cập nhật ma trận đồ thị G_t mới nhất cho ZmqAiBridgeClient
-        if getattr(self, "ai_bridge", None) is not None:
+        # Fallback: chỉ cập nhật ma trận đồ thị G_t ở vòng chậm nếu FastGraphSynthesizer chưa chạy trong 0.25s qua
+        if getattr(self, "ai_bridge", None) is not None and (time.time() - getattr(self, "_last_fast_graph_ts", 0.0)) > 0.25:
             self.ai_bridge.update_graph_state(link_records, health_records)
 
         # 5. Ghép cặp Bi-flow & Lần vết đường đi Hop-by-Hop (10 Features cho AI Classifier)
@@ -3381,6 +3714,9 @@ def main():
             time.sleep(sleep_time)
     except KeyboardInterrupt:
         # [CHANGED] Giải phóng tài nguyên session, threads và eBPF an toàn khi người dùng dừng bằng Ctrl+C
+        collector._fast_graph_running = False
+        if hasattr(collector, "_graph_wakeup_evt"):
+            collector._graph_wakeup_evt.set()
         if hasattr(collector, 'session'):
             collector.session.close()
         if collector.ebpf_manager:

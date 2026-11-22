@@ -125,6 +125,11 @@ DUAL_SCALE_15_FEATURE_COLS = [
 
 DUAL_SCALE_13_FEATURE_COLS = DUAL_SCALE_15_FEATURE_COLS[:13]
 
+DUAL_SCALE_22_NO_TOT_FEATURE_COLS = [
+    c for c in DUAL_SCALE_FEATURE_COLS
+    if c not in ("tot_obs_bytes", "tot_obs_pkts", "tail_finished_early")
+]
+
 
 def _populate_derived_feature_columns(X: pd.DataFrame) -> pd.DataFrame:
     """Tính đồng nhất các đặc trưng dẫn xuất (Ratio, framing, gia tốc 4ms, PSH ratio, tích lũy tail) cho cả Offline và Online."""
@@ -357,6 +362,8 @@ def load_and_preprocess_dataset(
             target_features = DUAL_SCALE_15_FEATURE_COLS
         elif f_set_lower in ["dual_scale_13", "dual_scale_top13"]:
             target_features = DUAL_SCALE_13_FEATURE_COLS
+        elif f_set_lower in ["dual_scale_22", "dual_scale_no_tot", "dual_scale_behavioral"]:
+            target_features = DUAL_SCALE_22_NO_TOT_FEATURE_COLS
         elif f_set_lower in ["dual_scale", "dual_scale_23ms", "micro_tail"]:
             target_features = DUAL_SCALE_FEATURE_COLS
 
