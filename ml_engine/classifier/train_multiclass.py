@@ -35,13 +35,15 @@ from sklearn.metrics import (
     auc,
     average_precision_score,
     balanced_accuracy_score,
+    brier_score_loss,
     classification_report,
     confusion_matrix,
+    f1_score,
     fbeta_score,
     precision_recall_curve,
     roc_curve,
 )
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.preprocessing import label_binarize
 import lightgbm as lgb
 import xgboost as xgb
@@ -54,10 +56,12 @@ from parameters.loader import load_classifier_parameters
 from reporting_utils import export_confusion_and_classification_summary, extract_metrics_bundle
 
 DEFAULT_DATASET = os.path.abspath(
-    os.path.join(BASE_DIR, "..", "..", "results", "2026-11-12_12-10", "early_8ms_labeled_dataset.csv")
+    os.path.join(BASE_DIR, "..", "..", "results", "2026-12-03_14-48", "early_8ms_labeled_dataset.csv")
 )
 DEFAULT_PARAM_FILE = os.path.join(BASE_DIR, "parameters", "tiered_3class.json")
-OUTPUT_DIR = os.path.abspath(os.path.join(BASE_DIR, "results", "tiered_3class"))
+OUTPUT_DIR = os.path.abspath(
+    os.path.join(BASE_DIR, "results", f"tiered_3class_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}")
+)
 MODELS_DIR = os.path.join(BASE_DIR, "models")
 CLASS_NAMES = [
     "True Elephant (>=64KB >20ms)",
@@ -69,6 +73,7 @@ CLASS_SHORT_LABELS = ["Elephant (>=64K)", "Med/Burst (16-64K)", "Small (<16K)"]
 
 def measure_latency_multiclass(model, X_test, num_iterations=2000):
     sample_df = X_test.iloc[[0]]
+    sample_np = np.ascontiguousarray(sample_df.values, dtype=np.float32)
     times_us = []
     # Warm-up 100 vòng
     for _ in range(100):
@@ -78,6 +83,27 @@ def measure_latency_multiclass(model, X_test, num_iterations=2000):
         _ = model.predict_proba(sample_df)
         dt_us = (time.perf_counter_ns() - t0) / 1000.0
         times_us.append(dt_us)
+
+    # Đo trực tiếp đường suy luận C-API NumPy 1D dùng trong Production (ai_inference_server.py)
+    c_times_us = []
+    booster_lgb = getattr(model, "booster_", None)
+    booster_xgb = None if booster_lgb is not None else (model.get_booster() if hasattr(model, "get_booster") else None)
+    if booster_lgb is not None:
+        pred_fn = lambda: booster_lgb.predict(sample_np, num_threads=1)
+    elif booster_xgb is not None:
+        import xgboost as xgb
+        dm = xgb.DMatrix(sample_np)
+        pred_fn = lambda: booster_xgb.inplace_predict(sample_np) if hasattr(booster_xgb, "inplace_predict") else booster_xgb.predict(dm)
+    else:
+        pred_fn = lambda: model.predict_proba(sample_np)
+
+    for _ in range(100):
+        _ = pred_fn()
+    for _ in range(num_iterations):
+        t0 = time.perf_counter_ns()
+        _ = pred_fn()
+        c_times_us.append((time.perf_counter_ns() - t0) / 1000.0)
+
     return {
         "mean_us": round(float(np.mean(times_us)), 2),
         "std_us": round(float(np.std(times_us)), 2),
@@ -87,6 +113,9 @@ def measure_latency_multiclass(model, X_test, num_iterations=2000):
         "p90_us": round(float(np.percentile(times_us, 90)), 2),
         "p95_us": round(float(np.percentile(times_us, 95)), 2),
         "p99_us": round(float(np.percentile(times_us, 99)), 2),
+        "c_api_mean_us": round(float(np.mean(c_times_us)), 2),
+        "c_api_p95_us": round(float(np.percentile(c_times_us, 95)), 2),
+        "c_api_p99_us": round(float(np.percentile(c_times_us, 99)), 2),
     }
 
 
@@ -94,6 +123,83 @@ def apply_elephant_threshold(probs: np.ndarray, threshold: float) -> np.ndarray:
     """Chuyển xác suất 3 lớp thành nhãn (0, 1, 2) nhất quán với logic inference ngưỡng Class 0 = True Elephant."""
     non_ele_preds = np.argmax(probs[:, 1:], axis=1) + 1
     return np.where(probs[:, 0] >= float(threshold), 0, non_ele_preds)
+
+
+def compute_ece_brier(y_bin: np.ndarray, probs_c0: np.ndarray, n_bins: int = 10):
+    """Tính Expected Calibration Error (ECE) và Brier Score cho Class 0 (Elephant)."""
+    y_b = np.asarray(y_bin, dtype=int)
+    p = np.clip(np.asarray(probs_c0, dtype=np.float64), 0.0, 1.0)
+    brier = float(brier_score_loss(y_b, p))
+    bins = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    n = max(len(y_b), 1)
+    bin_confs, bin_accs = [], []
+    for b0, b1 in zip(bins[:-1], bins[1:]):
+        mask = (p >= b0) & (p < b1 if b1 < 1.0 else p <= b1)
+        if mask.any():
+            acc = float(y_b[mask].mean())
+            conf = float(p[mask].mean())
+            ece += (float(mask.sum()) / float(n)) * abs(acc - conf)
+            bin_confs.append(conf)
+            bin_accs.append(acc)
+    return round(float(ece), 5), round(float(brier), 5), bin_confs, bin_accs
+
+
+def compute_subgroup_metrics(y_true: np.ndarray, preds: np.ndarray, probs_c0: np.ndarray, subgroup_df: pd.DataFrame) -> dict:
+    """Tính phân rã hiệu năng trên TCP-Push, TCP-Pull, UDP và Calibration (ECE, Brier)."""
+    y_arr = np.asarray(y_true, dtype=int)
+    pred_ele = (np.asarray(preds, dtype=int) == 0).astype(int)
+    y_bin = (y_arr == 0).astype(int)
+    ece, brier, b_conf, b_acc = compute_ece_brier(y_bin, probs_c0)
+
+    if subgroup_df is None or len(subgroup_df) != len(y_arr):
+        return {
+            "pull_recall_pct": 0.0, "push_recall_pct": 0.0, "udp_recall_pct": 0.0,
+            "sm_safe_pct": round(float((pred_ele[y_arr == 2] == 0).mean() * 100.0) if (y_arr == 2).any() else 100.0, 3),
+            "ece": ece, "brier_score": brier, "bin_confs": b_conf, "bin_accs": b_acc, "subgroups": [],
+        }
+
+    proto = pd.to_numeric(subgroup_df["protocol"], errors="coerce").fillna(6).astype(int).values
+    is_pull = subgroup_df["is_pull"].astype(bool).values
+    masks = [
+        ("TCP-Push", (proto == 6) & (~is_pull)),
+        ("TCP-Pull", (proto == 6) & is_pull),
+        ("UDP", (proto == 17)),
+        ("All-Flows", np.ones(len(y_arr), dtype=bool)),
+    ]
+    sub_rows = []
+    rec_map = {}
+    for name, m in masks:
+        m_ele = m & (y_arr == 0)
+        n_tot = int(m.sum())
+        n_ele = int(m_ele.sum())
+        tp = int((pred_ele[m_ele] == 1).sum()) if n_ele > 0 else 0
+        fp = int((pred_ele[m & (y_arr != 0)] == 1).sum()) if (m & (y_arr != 0)).any() else 0
+        rec = (tp / max(n_ele, 1)) * 100.0 if n_ele > 0 else 100.0
+        prec = (tp / max(tp + fp, 1)) * 100.0 if (tp + fp) > 0 else 0.0
+        f1 = (2 * prec * rec / max(prec + rec, 1e-9)) if (prec + rec) > 0 else 0.0
+        rec_map[name] = round(float(rec), 2)
+        sub_rows.append({
+            "subgroup": name,
+            "total_flows": n_tot,
+            "elephant_count": n_ele,
+            "precision_pct": round(float(prec), 2),
+            "recall_pct": round(float(rec), 2),
+            "f1_pct": round(float(f1), 2),
+        })
+    sm_m = (y_arr == 2)
+    sm_safe = float((pred_ele[sm_m] == 0).mean() * 100.0) if sm_m.any() else 100.0
+    return {
+        "pull_recall_pct": rec_map["TCP-Pull"],
+        "push_recall_pct": rec_map["TCP-Push"],
+        "udp_recall_pct": rec_map["UDP"],
+        "sm_safe_pct": round(sm_safe, 3),
+        "ece": ece,
+        "brier_score": brier,
+        "bin_confs": b_conf,
+        "bin_accs": b_acc,
+        "subgroups": sub_rows,
+    }
 
 
 def tune_threshold_and_record_history(
@@ -104,11 +210,14 @@ def tune_threshold_and_record_history(
     sample_weight_train,
     random_state: int = 42,
     beta: float = 0.68,
+    subgroup_train: pd.DataFrame = None,
+    min_pull_recall: float = 0.985,
+    min_sm_safe: float = 0.996,
 ):
     """
-    Tách 15% validation từ X_train (không rò rỉ X_test) để:
-    1) Ghi nhận lịch sử hội tụ Loss/Accuracy qua từng epoch phục vụ vẽ Learning Curve.
-    2) Tìm ngưỡng optimal_threshold_ tối ưu F_beta cho P(Class 0 = True Elephant).
+    1) Tách 15% validation từ X_train để ghi lịch sử hội tụ Loss/Accuracy qua từng epoch.
+    2) Chạy 5-Fold Stratified Pooled OOF trên X_train để tìm 1 ngưỡng optimal_threshold_ duy nhất
+       tối ưu F1 Class 0 dưới ràng buộc bảo vệ Client-Pull Recall & Small-Mice Safe (P0.4).
     """
     empty_hist = pd.DataFrame(columns=["epoch", "train_loss", "val_loss", "train_error_pct", "val_error_pct", "train_accuracy_pct", "val_accuracy_pct"])
     if len(X_train) < 60 or len(np.unique(y_train)) < 3 or np.min(np.bincount(np.asarray(y_train, dtype=int))) < 4:
@@ -175,16 +284,61 @@ def tune_threshold_and_record_history(
     if val_probs.shape[1] < 3:
         return 0.5, df_hist
 
-    ele_probs = val_probs[:, 0]
+    # 2. 5-Fold Stratified Pooled OOF trên X_train để hiệu chỉnh ngưỡng toàn cục có ràng buộc (P0.4)
+    y_tr_np = np.asarray(y_train, dtype=int)
+    oof_p0 = np.zeros(len(X_train), dtype=np.float64)
+    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=random_state)
+    for tr_i, va_i in skf.split(X_train, y_tr_np):
+        X_f_tr, X_f_va = X_train.iloc[tr_i], X_train.iloc[va_i]
+        y_f_tr = y_tr_np[tr_i]
+        sw_f = sample_weight_train[tr_i] if sample_weight_train is not None else None
+        if model_name == "LightGBM":
+            clf_f = lgb.LGBMClassifier(**params)
+        else:
+            xgb_pf = dict(params)
+            clf_f = xgb.XGBClassifier(**xgb_pf)
+        if sw_f is not None:
+            clf_f.fit(X_f_tr, y_f_tr, sample_weight=sw_f)
+        else:
+            clf_f.fit(X_f_tr, y_f_tr)
+        oof_p0[va_i] = clf_f.predict_proba(X_f_va)[:, 0]
+
+    y_bin_all = (y_tr_np == 0).astype(int)
+    has_sub = subgroup_train is not None and len(subgroup_train) == len(y_tr_np)
+    pull_mask_ele = (
+        (subgroup_train["is_pull"].astype(bool).values & (y_tr_np == 0))
+        if has_sub else (y_tr_np == 0)
+    )
+    sm_mask = (y_tr_np == 2)
+
     best_thr, best_score = 0.5, -1.0
-    for thr in np.linspace(0.30, 0.80, 26):
-        pred_bin = (ele_probs >= thr).astype(int)
+    found_feasible = False
+    for thr in np.linspace(0.15, 0.70, 111):
+        pred_bin = (oof_p0 >= thr).astype(int)
         if np.sum(pred_bin) == 0:
             continue
-        score = float(fbeta_score(y_val_bin, pred_bin, beta=beta, zero_division=0))
-        if score > best_score:
-            best_score = score
-            best_thr = float(round(thr, 3))
+        pull_rec = float(pred_bin[pull_mask_ele].mean()) if pull_mask_ele.any() else 1.0
+        sm_safe = float((pred_bin[sm_mask] == 0).mean()) if sm_mask.any() else 1.0
+        if pull_rec >= float(min_pull_recall) and sm_safe >= float(min_sm_safe):
+            score = float(f1_score(y_bin_all, pred_bin, zero_division=0))
+            if not found_feasible or score > best_score:
+                found_feasible = True
+                best_score = score
+                best_thr = float(round(thr, 3))
+
+    if not found_feasible:
+        print(
+            f"[!] Cảnh báo ({model_name}): Không có ngưỡng thỏa đồng thời PullRec>={min_pull_recall:.3f} & SM>={min_sm_safe:.3f}; "
+            f"fallback sang tối ưu F_beta (beta={beta}) trên Pooled OOF."
+        )
+        for thr in np.linspace(0.15, 0.75, 121):
+            pred_bin = (oof_p0 >= thr).astype(int)
+            if np.sum(pred_bin) == 0:
+                continue
+            score = float(fbeta_score(y_bin_all, pred_bin, beta=beta, zero_division=0))
+            if score > best_score:
+                best_score = score
+                best_thr = float(round(thr, 3))
     return best_thr, df_hist
 
 
@@ -556,6 +710,8 @@ def main():
     random_state = int(data_cfg.get("random_state", 42))
     tier = data_cfg.get("classification_tier", "3class")
     beta = float(data_cfg.get("beta", 0.68))
+    min_pull_recall = float(data_cfg.get("min_pull_recall", 0.985))
+    min_sm_safe = float(data_cfg.get("min_sm_safe", 0.996))
 
     print("\n" + "=" * 85)
     print(f" HUẤN LUYỆN & ĐỐI CHUẨN MÔ HÌNH 3 PHÂN TẦNG ({raw_param_cfg.get('parameter_set_id', 'TIERED_3CLASS')})")
@@ -563,7 +719,7 @@ def main():
     print(f" - Dataset         : {args.dataset}")
     print(f" - Feature Set     : {feature_set} | Balance: {balance_strategy} | Tier: {tier}")
 
-    # 1. Nạp dữ liệu 3 phân tầng
+    # 1. Nạp dữ liệu 3 phân tầng + metadata phân nhóm (không đưa vào X)
     print("[*] Đang nạp dữ liệu và phân tầng nhãn 3 lớp (0: True Elephant, 1: Medium/Microburst, 2: Small Mice)...")
     prep = load_and_preprocess_dataset(
         dataset_path=args.dataset,
@@ -572,9 +728,12 @@ def main():
         balance_strategy=balance_strategy,
         feature_set=feature_set,
         classification_tier=tier,
+        return_subgroups=True,
     )
     X_train, X_test = prep["X_train"], prep["X_test"]
     y_train, y_test = prep["y_train"], prep["y_test"]
+    subgroup_train = prep.get("subgroup_train")
+    subgroup_test = prep.get("subgroup_test")
     sample_weight_train = prep.get("sample_weight_train")
     feature_cols = prep.get("feature_cols", list(X_train.columns))
 
@@ -608,10 +767,12 @@ def main():
     xgb_params["objective"] = "multi:softprob"
     fit_kwargs = {"sample_weight": sample_weight_train} if sample_weight_train is not None else {}
 
-    # 2. Huấn luyện LightGBM Multiclass + ghi lịch sử epoch & tinh chỉnh ngưỡng trên 15% validation nội bộ
-    print("\n[*] Đang huấn luyện mô hình LightGBM Multiclass & tìm ngưỡng Elephant tối ưu...")
+    # 2. Huấn luyện LightGBM Multiclass + ghi lịch sử epoch & tinh chỉnh ngưỡng trên Pooled OOF
+    print("\n[*] Đang huấn luyện mô hình LightGBM Multiclass & tìm ngưỡng Elephant Pooled OOF tối ưu...")
     lgb_thresh, df_lgb_hist = tune_threshold_and_record_history(
-        "LightGBM", lgb_params, X_train, y_train, sample_weight_train, random_state=random_state, beta=beta
+        "LightGBM", lgb_params, X_train, y_train, sample_weight_train,
+        random_state=random_state, beta=beta, subgroup_train=subgroup_train,
+        min_pull_recall=min_pull_recall, min_sm_safe=min_sm_safe,
     )
     if not df_lgb_hist.empty:
         df_lgb_hist.to_csv(os.path.join(args.output_dir, "lightgbm_training_history.csv"), index=False, encoding="utf-8")
@@ -626,10 +787,12 @@ def main():
     lgb_clf.feature_set_name_ = feature_set
     print(f"[+] LightGBM hoàn thành huấn luyện trong {t_lgb:.2f}s (optimal_threshold_={lgb_thresh})")
 
-    # 3. Huấn luyện XGBoost Multiclass + ghi lịch sử epoch & tinh chỉnh ngưỡng trên 15% validation nội bộ
-    print("\n[*] Đang huấn luyện mô hình XGBoost Multiclass & tìm ngưỡng Elephant tối ưu...")
+    # 3. Huấn luyện XGBoost Multiclass + ghi lịch sử epoch & tinh chỉnh ngưỡng trên Pooled OOF
+    print("\n[*] Đang huấn luyện mô hình XGBoost Multiclass & tìm ngưỡng Elephant Pooled OOF tối ưu...")
     xgb_thresh, df_xgb_hist = tune_threshold_and_record_history(
-        "XGBoost", xgb_params, X_train, y_train, sample_weight_train, random_state=random_state, beta=beta
+        "XGBoost", xgb_params, X_train, y_train, sample_weight_train,
+        random_state=random_state, beta=beta, subgroup_train=subgroup_train,
+        min_pull_recall=min_pull_recall, min_sm_safe=min_sm_safe,
     )
     if not df_xgb_hist.empty:
         df_xgb_hist.to_csv(os.path.join(args.output_dir, "xgboost_training_history.csv"), index=False, encoding="utf-8")
@@ -769,7 +932,7 @@ def main():
     pd.DataFrame([xgb_lat]).to_csv(os.path.join(args.output_dir, "xgboost_latency_profile.csv"), index=False, encoding="utf-8")
     lat_rows = [
         {"metric": m, "XGBoost_us": xgb_lat[m], "LightGBM_us": lgb_lat[m], "diff_us": round(float(lgb_lat[m] - xgb_lat[m]), 2), "faster_model": "LightGBM" if lgb_lat[m] <= xgb_lat[m] else "XGBoost"}
-        for m in ["mean_us", "std_us", "min_us", "max_us", "p50_us", "p90_us", "p95_us", "p99_us"]
+        for m in ["mean_us", "std_us", "min_us", "max_us", "p50_us", "p90_us", "p95_us", "p99_us", "c_api_mean_us", "c_api_p95_us", "c_api_p99_us"]
     ]
     pd.DataFrame(lat_rows).to_csv(os.path.join(args.output_dir, "inference_latency_benchmark.csv"), index=False, encoding="utf-8")
 
@@ -791,15 +954,61 @@ def main():
     lgb_fp_red = round((lgb_fp_050 - lgb_ele["fp_total"]) / max(lgb_fp_050, 1) * 100.0, 2)
     xgb_fp_red = round((xgb_fp_050 - xgb_ele["fp_total"]) / max(xgb_fp_050, 1) * 100.0, 2)
 
-    for m_name, fname, m_roc, m_pr, m_ele, m_mice_p, m_acc, m_mf1, m_bal, m_thr, m_fp_r, m_lat, m_sz, m_dur in [
-        ("LightGBM", "lightgbm_evaluation_result.json", macro_aucs["LightGBM"], pr_aucs["LightGBM"], lgb_ele, lgb_mice_prec, lgb_acc, lgb_macro_f1, lgb_bal_acc, lgb_thresh, lgb_fp_red, lgb_lat, lgb_size_kb, t_lgb),
-        ("XGBoost", "xgboost_evaluation_result.json", macro_aucs["XGBoost"], pr_aucs["XGBoost"], xgb_ele, xgb_mice_prec, xgb_acc, xgb_macro_f1, xgb_bal_acc, xgb_thresh, xgb_fp_red, xgb_lat, xgb_size_kb, t_xgb),
+    lgb_sub = compute_subgroup_metrics(y_test_arr, lgb_preds, lgb_probs[:, 0], subgroup_test)
+    xgb_sub = compute_subgroup_metrics(y_test_arr, xgb_preds, xgb_probs[:, 0], subgroup_test)
+
+    sub_csv_rows = []
+    for m_lbl, s_res in [("LightGBM", lgb_sub), ("XGBoost", xgb_sub)]:
+        for sr in s_res["subgroups"]:
+            sub_csv_rows.append({"model": m_lbl, **sr, "ece": s_res["ece"], "brier_score": s_res["brier_score"]})
+    if sub_csv_rows:
+        pd.DataFrame(sub_csv_rows).to_csv(
+            os.path.join(args.output_dir, "subgroup_calibration_report.csv"), index=False, encoding="utf-8"
+        )
+
+    # Biểu đồ Calibration + Subgroup Recall (TCP-Push / TCP-Pull / UDP)
+    fig_cs, (ax_cal, ax_sub) = plt.subplots(1, 2, figsize=(13.5, 4.8), dpi=300)
+    ax_cal.plot([0, 1], [0, 1], "k--", lw=1.2, label="Hiệu chuẩn Lý tưởng")
+    if lgb_sub["bin_confs"]:
+        ax_cal.plot(lgb_sub["bin_confs"], lgb_sub["bin_accs"], marker="o", lw=2.0, color="#2980b9",
+                    label=f"LightGBM (ECE={lgb_sub['ece']:.4f}, Brier={lgb_sub['brier_score']:.4f})")
+    if xgb_sub["bin_confs"]:
+        ax_cal.plot(xgb_sub["bin_confs"], xgb_sub["bin_accs"], marker="s", lw=2.0, color="#e67e22",
+                    label=f"XGBoost (ECE={xgb_sub['ece']:.4f}, Brier={xgb_sub['brier_score']:.4f})")
+    ax_cal.set_title("Độ Hiệu chuẩn Xác suất Class 0 (Reliability Diagram)", fontsize=11, fontweight="bold")
+    ax_cal.set_xlabel("Xác suất dự đoán trung bình P(Elephant)")
+    ax_cal.set_ylabel("Tỷ lệ Elephant thực tế")
+    ax_cal.legend(fontsize=8.5)
+    ax_cal.grid(alpha=0.25)
+
+    sub_names = ["TCP-Push", "TCP-Pull", "UDP"]
+    x_s = np.arange(len(sub_names))
+    lgb_recs = [lgb_sub["push_recall_pct"], lgb_sub["pull_recall_pct"], lgb_sub["udp_recall_pct"]]
+    xgb_recs = [xgb_sub["push_recall_pct"], xgb_sub["pull_recall_pct"], xgb_sub["udp_recall_pct"]]
+    ax_sub.bar(x_s - 0.18, lgb_recs, width=0.35, color="#2980b9", label="LightGBM")
+    ax_sub.bar(x_s + 0.18, xgb_recs, width=0.35, color="#e67e22", label="XGBoost")
+    ax_sub.axhline(98.5, color="#27ae60", ls="--", lw=1.1, label="Mục tiêu Pull Recall (98.5%)")
+    ax_sub.set_xticks(x_s)
+    ax_sub.set_xticklabels(sub_names, fontweight="bold")
+    ax_sub.set_ylim(max(0.0, min(lgb_recs + xgb_recs) - 5.0), 101.0)
+    ax_sub.set_ylabel("Elephant Recall (%)")
+    ax_sub.set_title("Phân rã Recall theo Giao thức & Chiều Lưu lượng", fontsize=11, fontweight="bold")
+    ax_sub.legend(fontsize=8.5)
+    ax_sub.grid(axis="y", alpha=0.25)
+    fig_cs.tight_layout()
+    fig_cs.savefig(os.path.join(args.output_dir, "calibration_and_subgroup_audit.png"), dpi=300, bbox_inches="tight")
+    plt.close(fig_cs)
+
+    for m_name, fname, m_roc, m_pr, m_ele, m_mice_p, m_acc, m_mf1, m_bal, m_thr, m_fp_r, m_lat, m_sz, m_dur, m_sub in [
+        ("LightGBM", "lightgbm_evaluation_result.json", macro_aucs["LightGBM"], pr_aucs["LightGBM"], lgb_ele, lgb_mice_prec, lgb_acc, lgb_macro_f1, lgb_bal_acc, lgb_thresh, lgb_fp_red, lgb_lat, lgb_size_kb, t_lgb, lgb_sub),
+        ("XGBoost", "xgboost_evaluation_result.json", macro_aucs["XGBoost"], pr_aucs["XGBoost"], xgb_ele, xgb_mice_prec, xgb_acc, xgb_macro_f1, xgb_bal_acc, xgb_thresh, xgb_fp_red, xgb_lat, xgb_size_kb, t_xgb, xgb_sub),
     ]:
         eval_payload = {
             "model_name": m_name,
             "parameter_set_id": param_id,
             "classification_tier": tier,
             "feature_set": feature_set,
+            "num_features": len(feature_cols),
             "optimal_threshold": m_thr,
             "roc_auc": m_roc,
             "pr_auc": m_pr,
@@ -807,6 +1016,12 @@ def main():
             "elephant_recall_pct": m_ele["recall_pct"],
             "elephant_precision_pct": m_ele["precision_pct"],
             "elephant_f1_pct": m_ele["f1_pct"],
+            "pull_recall_pct": m_sub["pull_recall_pct"],
+            "push_recall_pct": m_sub["push_recall_pct"],
+            "udp_recall_pct": m_sub["udp_recall_pct"],
+            "sm_safe_pct": m_sub["sm_safe_pct"],
+            "ece": m_sub["ece"],
+            "brier_score": m_sub["brier_score"],
             "mice_precision_pct": m_mice_p,
             "macro_f1_pct": m_mf1,
             "balanced_accuracy_pct": m_bal,
@@ -822,6 +1037,11 @@ def main():
         {"metric": "ROC-AUC Score", "XGBoost": macro_aucs["XGBoost"], "LightGBM": macro_aucs["LightGBM"], "winner": "LightGBM" if macro_aucs["LightGBM"] >= macro_aucs["XGBoost"] else "XGBoost"},
         {"metric": "PR-AUC (Average Precision)", "XGBoost": pr_aucs["XGBoost"], "LightGBM": pr_aucs["LightGBM"], "winner": "LightGBM" if pr_aucs["LightGBM"] >= pr_aucs["XGBoost"] else "XGBoost"},
         {"metric": "Elephant Recall (%)", "XGBoost": xgb_ele["recall_pct"], "LightGBM": lgb_ele["recall_pct"], "winner": "LightGBM" if lgb_ele["recall_pct"] >= xgb_ele["recall_pct"] else "XGBoost"},
+        {"metric": "TCP-Pull Recall (%)", "XGBoost": xgb_sub["pull_recall_pct"], "LightGBM": lgb_sub["pull_recall_pct"], "winner": "LightGBM" if lgb_sub["pull_recall_pct"] >= xgb_sub["pull_recall_pct"] else "XGBoost"},
+        {"metric": "TCP-Push Recall (%)", "XGBoost": xgb_sub["push_recall_pct"], "LightGBM": lgb_sub["push_recall_pct"], "winner": "LightGBM" if lgb_sub["push_recall_pct"] >= xgb_sub["push_recall_pct"] else "XGBoost"},
+        {"metric": "UDP Recall (%)", "XGBoost": xgb_sub["udp_recall_pct"], "LightGBM": lgb_sub["udp_recall_pct"], "winner": "LightGBM" if lgb_sub["udp_recall_pct"] >= xgb_sub["udp_recall_pct"] else "XGBoost"},
+        {"metric": "Calibration ECE", "XGBoost": xgb_sub["ece"], "LightGBM": lgb_sub["ece"], "winner": "LightGBM" if lgb_sub["ece"] <= xgb_sub["ece"] else "XGBoost"},
+        {"metric": "Calibration Brier Score", "XGBoost": xgb_sub["brier_score"], "LightGBM": lgb_sub["brier_score"], "winner": "LightGBM" if lgb_sub["brier_score"] <= xgb_sub["brier_score"] else "XGBoost"},
         {"metric": "Mice Precision (%)", "XGBoost": xgb_mice_prec, "LightGBM": lgb_mice_prec, "winner": "LightGBM" if lgb_mice_prec >= xgb_mice_prec else "XGBoost"},
         {"metric": "Elephant Precision (%)", "XGBoost": xgb_ele["precision_pct"], "LightGBM": lgb_ele["precision_pct"], "winner": "LightGBM" if lgb_ele["precision_pct"] >= xgb_ele["precision_pct"] else "XGBoost"},
         {"metric": "Elephant F1-Score (%)", "XGBoost": xgb_ele["f1_pct"], "LightGBM": lgb_ele["f1_pct"], "winner": "LightGBM" if lgb_ele["f1_pct"] >= xgb_ele["f1_pct"] else "XGBoost"},
@@ -889,7 +1109,11 @@ def main():
 | Elephant PR-AUC | {pr_aucs['XGBoost']:.4f} | {pr_aucs['LightGBM']:.4f} |
 | Elephant Precision (%) | {xgb_ele['precision_pct']:.2f}% | {lgb_ele['precision_pct']:.2f}% |
 | Elephant Recall (%) | {xgb_ele['recall_pct']:.2f}% | {lgb_ele['recall_pct']:.2f}% |
+| TCP-Pull Recall (%) | {xgb_sub['pull_recall_pct']:.2f}% | {lgb_sub['pull_recall_pct']:.2f}% |
+| TCP-Push Recall (%) | {xgb_sub['push_recall_pct']:.2f}% | {lgb_sub['push_recall_pct']:.2f}% |
+| UDP Recall (%) | {xgb_sub['udp_recall_pct']:.2f}% | {lgb_sub['udp_recall_pct']:.2f}% |
 | Elephant F1-Score (%) | {xgb_ele['f1_pct']:.2f}% | {lgb_ele['f1_pct']:.2f}% |
+| Calibration ECE / Brier | {xgb_sub['ece']:.4f} / {xgb_sub['brier_score']:.4f} | {lgb_sub['ece']:.4f} / {lgb_sub['brier_score']:.4f} |
 | Small Mice (Class 2) Precision (%) | {xgb_mice_prec:.2f}% | {lgb_mice_prec:.2f}% |
 | Overall Accuracy (%) | {xgb_acc:.2f}% | {lgb_acc:.2f}% |
 | Balanced Accuracy (%) | {xgb_bal_acc:.2f}% | {lgb_bal_acc:.2f}% |

@@ -142,14 +142,35 @@ class MultiTierEcmpController(app_manager.RyuApp):
                     "port": uplinks_count + h
                 }
 
-        # Đọc động thông tin node Internet từ topology_config.json (10.0.0.254, cắm vào Core switch c1 - DPID 33, Port 1)
+        # Đọc động thông tin node Internet từ topology_config.json (10.0.0.254, dual-homed vào toàn bộ Core c1, c2 - Port 1)
         inet_cfg = cfg_data.get("hosts", {}).get("inet_node", {})
         inet_raw_ip = inet_cfg.get("ip", DEFAULT_INET_IP)
         inet_ip = inet_raw_ip.split("/")[0]
         inet_mac = inet_cfg.get("mac", DEFAULT_INET_MAC)
-        self.host_db[inet_ip] = {"mac": inet_mac, "dpid": DEFAULT_INET_DPID, "port": DEFAULT_INET_PORT}
+        core_cfg = cfg_data.get("switches", {}).get("core", {})
+        core_cnt = max(int(core_cfg.get("count", 2) or 2), 1)
+        try:
+            core_base = int(str(core_cfg.get("dpid_base", "0000000000000020")), 16)
+        except Exception:
+            core_base = DEFAULT_INET_DPID - 1
+        inet_dpids = [core_base + idx for idx in range(1, core_cnt + 1)] or [DEFAULT_INET_DPID]
+        inet_ports_by_dpid = {int(d): DEFAULT_INET_PORT for d in inet_dpids}
+        inet_entry = {
+            "mac": inet_mac,
+            "dpid": inet_dpids[0],
+            "port": DEFAULT_INET_PORT,
+            "dpids": list(inet_dpids),
+            "ports_by_dpid": dict(inet_ports_by_dpid),
+        }
+        self.host_db[inet_ip] = dict(inet_entry)
         if inet_ip != LEGACY_INET_IP:
-            self.host_db[LEGACY_INET_IP] = {"mac": inet_mac, "dpid": DEFAULT_INET_DPID, "port": DEFAULT_INET_PORT}
+            self.host_db[LEGACY_INET_IP] = {
+                "mac": inet_mac,
+                "dpid": inet_dpids[0],
+                "port": DEFAULT_INET_PORT,
+                "dpids": list(inet_dpids),
+                "ports_by_dpid": dict(inet_ports_by_dpid),
+            }
 
         self.group_id_map = {ip: idx + 1 for idx, ip in enumerate(self.host_db.keys())}
         self.installed_groups = set()     # Lưu tập hợp (dpid, group_id)
@@ -222,7 +243,7 @@ class MultiTierEcmpController(app_manager.RyuApp):
         self.pending_tcp_tap_tails = {}     # (dpid, sig) -> tail_item (Beat 2 Zero-FlowStats trong RAM)
         self.tcp_tail_harvested = set()     # set((dpid, sig)) đã xong Beat 2 (~16ms)
         self.tcp_tap_cut_deadlines = {}     # (dpid, sig) -> (cut_ts, flow_key, dp, s_ip, d_ip, s_pt, d_pt, proto)
-        self.tap_candidate_cut_timeout_sec = 0.060
+        self.tap_candidate_cut_timeout_sec = 0.100
         self.zero_flowstats_tcp_enabled = True
 
         # [CHANGED] Cấu hình Two-Stage Gated Steering bảo vệ TCAM switch và triệt tiêu Microburst Ghost Rules
@@ -234,6 +255,8 @@ class MultiTierEcmpController(app_manager.RyuApp):
         self.gated_flowmod_idle_timeout = 60
         self.elephant_candidates = {}       # flow_key -> dict(src_dpid, src_ip, dst_ip, src_port, dst_port, proto, ...)
         self.gated_steered_flows = set()   # flow_key đã kích hoạt FlowMod bẻ lái thành công
+        self.steered_biflow_meta = {}       # biflow_sig -> metadata bảo toàn tới khi luật Priority 1000 (0x1000) hết hạn
+        self._egress_flow_removed_count = 0
         self.flow_total_bytes = {}          # flow_key -> int total accumulated bytes
         self.flow_gate_meta = {}            # flow_key -> dict(delta_bytes, fin_rst_seen, finished_early, last_ts)
         self.pending_steer_barriers = {}    # (dpid, barrier_xid) -> steer_context_dict (WP12 TTS)
@@ -344,11 +367,24 @@ class MultiTierEcmpController(app_manager.RyuApp):
         dpid = datapath.id
         self.datapaths[dpid] = datapath
 
-        # VÁ LỖI QUAN TRỌNG: Xóa sạch trạng thái installed_groups của DPID này trong RAM Controller
-        # để đảm bảo khi Switch kết nối lại, lệnh GroupMod gửi xuống luôn là OFPGC_ADD
+        # VÁ LỖI QUAN TRỌNG (P0.2.4): Chỉ dọn trạng thái thuộc đúng DPID vừa reconnect,
+        # TUYỆT ĐỐI không .clear() toàn mạng làm mất trạng thái 13 switch còn lại.
         self.installed_groups = {item for item in self.installed_groups if item[0] != dpid}
         self.group_meta = {k: v for k, v in self.group_meta.items() if k[0] != dpid}
-        self.installed_biflows.clear()
+        self.installed_biflows = {
+            k: v for k, v in self.installed_biflows.items()
+            if not (isinstance(v, dict) and int(v.get("ingress_dpid", -1)) == int(dpid))
+        }
+        if isinstance(getattr(self, "steered_biflow_meta", None), dict):
+            self.steered_biflow_meta = {
+                k: v for k, v in self.steered_biflow_meta.items()
+                if not (isinstance(v, dict) and int(v.get("eff_src_dpid", -1)) == int(dpid))
+            }
+        self.cut_through_promoted = {k for k in self.cut_through_promoted if k[0] != dpid}
+        self.harvested_flows = {k for k in self.harvested_flows if k[0] != dpid}
+        self.dormant_flows = {k: v for k, v in self.dormant_flows.items() if k[0] != dpid}
+        self.awakened_flows = {k: v for k, v in self.awakened_flows.items() if k[0] != dpid}
+        self.early_micro_stats = {k: v for k, v in self.early_micro_stats.items() if k[0] != dpid}
 
         # Xóa các Group Table cũ còn tồn đọng trên switch phần cứng
         del_mod = parser.OFPGroupMod(
@@ -378,7 +414,17 @@ class MultiTierEcmpController(app_manager.RyuApp):
         # 2. Table 0 - Priority 50: Bắt gói khởi tạo luồng TCP/UDP mới từ cổng cắm Host (Access Switch)
         # Gửi gói đầu tiên (TCP SYN / UDP Pkt #1) lên Controller để nạp luật 5-tuple Priority 150
         # trước khi quá trình truyền tải payload bắt đầu, đảm bảo OVS đếm chính xác 100% sbytes/dbytes
-        host_ports = [info["port"] for ip, info in self.host_db.items() if info["dpid"] == dpid]
+        host_ports = []
+        for ip, info in self.host_db.items():
+            p_map = info.get("ports_by_dpid")
+            if isinstance(p_map, dict) and dpid in p_map:
+                hp_val = p_map[dpid]
+            elif info.get("dpid") == dpid:
+                hp_val = info.get("port")
+            else:
+                continue
+            if hp_val and hp_val not in host_ports:
+                host_ports.append(hp_val)
         for hp in host_ports:
             for l4_proto in (inet.IPPROTO_TCP, inet.IPPROTO_UDP):
                 m_hp = parser.OFPMatch(in_port=hp, eth_type=ether.ETH_TYPE_IP, ip_proto=l4_proto)
@@ -557,19 +603,24 @@ class MultiTierEcmpController(app_manager.RyuApp):
             return
         parser = datapath.ofproto_parser
         for ip, info in self.host_db.items():
-            if info["dpid"] == dpid:
+            p_map = info.get("ports_by_dpid")
+            if isinstance(p_map, dict) and dpid in p_map:
+                host_port = p_map[dpid]
+            elif info.get("dpid") == dpid:
                 host_port = info["port"]
-                m_ip = parser.OFPMatch(eth_type=ether.ETH_TYPE_IP, ipv4_dst=ip)
-                self.add_flow(
-                    datapath,
-                    priority=100,
-                    match=m_ip,
-                    actions=[parser.OFPActionOutput(host_port)],
-                    table_id=1
-                )
-                self.logger.info(
-                    f"[+] Cài luật cục bộ trên Switch DPID={dpid} (Table 1) cho Host {ip} -> Port {host_port}"
-                )
+            else:
+                continue
+            m_ip = parser.OFPMatch(eth_type=ether.ETH_TYPE_IP, ipv4_dst=ip)
+            self.add_flow(
+                datapath,
+                priority=100,
+                match=m_ip,
+                actions=[parser.OFPActionOutput(host_port)],
+                table_id=1
+            )
+            self.logger.info(
+                f"[+] Cài luật cục bộ trên Switch DPID={dpid} (Table 1) cho Host {ip} -> Port {host_port}"
+            )
 
     def add_flow(
         self,
@@ -708,6 +759,16 @@ class MultiTierEcmpController(app_manager.RyuApp):
                     return  # Đây là cổng nối switch khác, không học host tại đây
 
         current = self.host_db.get(ip)
+        if current and isinstance(current.get("ports_by_dpid"), dict) and dpid in current["ports_by_dpid"]:
+            # Bảo toàn trạng thái dual-homing (ví dụ node inet cắm song song vào c1 và c2)
+            if current["ports_by_dpid"][dpid] == in_port:
+                return
+            current["ports_by_dpid"][dpid] = in_port
+            if current.get("dpid") == dpid:
+                current["port"] = in_port
+            self.install_local_host_rules(dpid)
+            self.install_ecmp_for_single_host(ip)
+            return
         if not current or current["dpid"] != dpid or current["port"] != in_port:
             self.host_db[ip] = {"mac": mac, "dpid": dpid, "port": in_port}
             if ip not in self.group_id_map:
@@ -1199,20 +1260,171 @@ class MultiTierEcmpController(app_manager.RyuApp):
         proto = int(m.get("ip_proto") or m.get("nw_proto") or 0)
         s_pt = int(m.get("tcp_src") or m.get("udp_src") or m.get("tp_src") or 0)
         d_pt = int(m.get("tcp_dst") or m.get("udp_dst") or m.get("tp_dst") or 0)
+        cookie = int(getattr(msg, "cookie", 0) or 0)
 
-        # Bù trôi idle_timeout (2.0s) khi bị xóa do hết hạn IDLE_TIMEOUT
+        now_ts = time.time()
+        now_str_us = datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d %H:%M:%S.%f")
+        now_ts_ms = int(now_ts * 1000)
+
+        # Bù trôi idle_timeout khi bị xóa do hết hạn IDLE_TIMEOUT (2.0s cho 0x150, idle_to cho 0x1000/0x950)
         dur_raw = float(msg.duration_sec) + float(msg.duration_nsec) / 1e9
         if msg.reason == dp.ofproto.OFPRR_IDLE_TIMEOUT:
-            idle_to = float(msg.idle_timeout) if hasattr(msg, 'idle_timeout') and msg.idle_timeout > 0 else 2.0
+            default_idle = float(getattr(self, "gated_flowmod_idle_timeout", 60)) if cookie in (0x1000, 0x950) else 2.0
+            idle_to = float(msg.idle_timeout) if hasattr(msg, "idle_timeout") and msg.idle_timeout > 0 else default_idle
             true_dur = max(dur_raw - idle_to, 0.001)
+            t_end_true = max(now_ts - idle_to, 0.0)
         else:
             true_dur = max(dur_raw, 0.001)
+            t_end_true = now_ts
 
-        # [CHANGED] Bảo toàn installed_biflows qua sự kiện FlowRemoved thứ nhất để cả 2 chiều
-        # (chiều đi & chiều về) đều lấy được chính xác orig_src_ip, orig_dst_ip, flow_instance_id.
+        biflow_sig = tuple(sorted([(s_ip, s_pt), (d_ip, d_pt)])) + (proto,) if (s_pt > 0 and d_pt > 0) else None
+        steered_meta_map = getattr(self, "steered_biflow_meta", None)
+        if not isinstance(steered_meta_map, dict):
+            steered_meta_map = {}
+            self.steered_biflow_meta = steered_meta_map
+
+        # Nhánh 1: Luật Egress NFV Proxy (Priority 950, cookie=0x950) — phát sự kiện giám sát, KHÔNG cộng đè byte vào 0x1000
+        if cookie == 0x950:
+            self._egress_flow_removed_count = int(getattr(self, "_egress_flow_removed_count", 0)) + 1
+            meta_ref = (self.installed_biflows.get(biflow_sig) if biflow_sig else None) or (
+                steered_meta_map.get(biflow_sig) if biflow_sig else None
+            )
+            if isinstance(meta_ref, dict):
+                flow_instance_id = meta_ref.get(
+                    "flow_instance_id",
+                    f"flow_{min(s_ip, d_ip)}_{min(s_pt, d_pt)}_{max(s_ip, d_ip)}_{max(s_pt, d_pt)}_{proto}_{now_ts_ms}",
+                )
+                orig_src_ip = meta_ref.get("src_ip", s_ip)
+                orig_dst_ip = meta_ref.get("dst_ip", d_ip)
+                orig_src_pt = meta_ref.get("src_port", s_pt)
+                orig_dst_pt = meta_ref.get("dst_port", d_pt)
+                t_birth = float(meta_ref.get("t_birth", max(t_end_true - true_dur, 0.0)))
+            else:
+                flow_instance_id = f"flow_{min(s_ip, d_ip)}_{min(s_pt, d_pt)}_{max(s_ip, d_ip)}_{max(s_pt, d_pt)}_{proto}_{now_ts_ms}"
+                orig_src_ip, orig_dst_ip, orig_src_pt, orig_dst_pt = s_ip, d_ip, s_pt, d_pt
+                t_birth = max(t_end_true - true_dur, 0.0)
+            eg_rec = {
+                "type": "FLOW_REMOVED",
+                "cookie": 0x950,
+                "is_steered_rule": False,
+                "is_egress_rule": True,
+                "expect_steered_followup": False,
+                "flow_instance_id": flow_instance_id,
+                "orig_src_ip": orig_src_ip,
+                "orig_dst_ip": orig_dst_ip,
+                "orig_src_port": orig_src_pt,
+                "orig_dst_port": orig_dst_pt,
+                "dpid": dpid,
+                "src_ip": s_ip,
+                "dst_ip": d_ip,
+                "src_port": s_pt,
+                "dst_port": d_pt,
+                "proto": proto,
+                "bytes": int(msg.byte_count),
+                "pkts": int(msg.packet_count),
+                "dur": round(true_dur, 6),
+                "reason": int(msg.reason),
+                "timestamp": now_ts,
+                "t_end_epoch": round(t_end_true, 6),
+                "timestamp_str": now_str_us,
+                "timestamp_epoch_ms": now_ts_ms,
+                "start_time_epoch": round(t_birth, 6),
+                "start_time_str": datetime.fromtimestamp(t_birth).strftime("%Y-%m-%d %H:%M:%S.%f"),
+            }
+            try:
+                self.telemetry_queue.put_nowait(eg_rec)
+            except Exception:
+                pass
+            return
+
+        # Nhánh 2: Luật Ingress bẻ lái Voi (Priority 1000, cookie=0x1000) — báo toàn bộ byte/packet hậu bẻ lái
+        if cookie == 0x1000:
+            steered_meta = steered_meta_map.pop(biflow_sig, None) if biflow_sig else None
+            biflow_info = (self.installed_biflows.get(biflow_sig) if biflow_sig else None) or steered_meta
+            eff_dst_dpid = int(steered_meta.get("eff_dst_dpid", 0)) if isinstance(steered_meta, dict) else int(
+                self.host_db.get(d_ip, {}).get("dpid", 0)
+            )
+            if hasattr(self, "_delete_proxy_flow_rule"):
+                self._delete_proxy_flow_rule(
+                    src_dpid=dpid,
+                    dst_dpid=eff_dst_dpid,
+                    src_ip=s_ip,
+                    dst_ip=d_ip,
+                    src_port=s_pt,
+                    dst_port=d_pt,
+                    proto=proto,
+                )
+            for clean_dpid in {dpid, eff_dst_dpid}:
+                if clean_dpid <= 0:
+                    continue
+                for fk_pair in (
+                    (clean_dpid, s_ip, d_ip, s_pt, d_pt, proto),
+                    (clean_dpid, d_ip, s_ip, d_pt, s_pt, proto),
+                ):
+                    self.elephant_candidates.pop(fk_pair, None)
+                    self.flow_total_bytes.pop(fk_pair, None)
+                    self.flow_gate_meta.pop(fk_pair, None)
+                    self.gated_steered_flows.discard(fk_pair)
+
+            if isinstance(biflow_info, dict) and "t_birth" in biflow_info:
+                t_birth = float(biflow_info["t_birth"])
+            else:
+                t_birth = max(t_end_true - true_dur, 0.0)
+            start_time_epoch = round(t_birth, 6)
+            eff_dur = max(t_end_true - t_birth, true_dur, 0.001)
+
+            if isinstance(biflow_info, dict):
+                flow_instance_id = biflow_info.get(
+                    "flow_instance_id",
+                    f"flow_{min(s_ip, d_ip)}_{min(s_pt, d_pt)}_{max(s_ip, d_ip)}_{max(s_pt, d_pt)}_{proto}_{now_ts_ms}",
+                )
+                orig_src_ip = biflow_info.get("src_ip", s_ip)
+                orig_dst_ip = biflow_info.get("dst_ip", d_ip)
+                orig_src_pt = biflow_info.get("src_port", s_pt)
+                orig_dst_pt = biflow_info.get("dst_port", d_pt)
+            else:
+                flow_instance_id = f"flow_{min(s_ip, d_ip)}_{min(s_pt, d_pt)}_{max(s_ip, d_ip)}_{max(s_pt, d_pt)}_{proto}_{now_ts_ms}"
+                orig_src_ip, orig_dst_ip, orig_src_pt, orig_dst_pt = s_ip, d_ip, s_pt, d_pt
+
+            event_rec = {
+                "type": "FLOW_REMOVED",
+                "cookie": 0x1000,
+                "is_steered_rule": True,
+                "is_egress_rule": False,
+                "expect_steered_followup": False,
+                "flow_instance_id": flow_instance_id,
+                "orig_src_ip": orig_src_ip,
+                "orig_dst_ip": orig_dst_ip,
+                "orig_src_port": orig_src_pt,
+                "orig_dst_port": orig_dst_pt,
+                "dpid": dpid,
+                "src_ip": s_ip,
+                "dst_ip": d_ip,
+                "src_port": s_pt,
+                "dst_port": d_pt,
+                "proto": proto,
+                "bytes": int(msg.byte_count),
+                "pkts": int(msg.packet_count),
+                "dur": round(eff_dur, 6),
+                "reason": int(msg.reason),
+                "timestamp": now_ts,
+                "t_end_epoch": round(t_end_true, 6),
+                "timestamp_str": now_str_us,
+                "timestamp_epoch_ms": now_ts_ms,
+                "start_time_epoch": start_time_epoch,
+                "start_time_str": datetime.fromtimestamp(start_time_epoch).strftime("%Y-%m-%d %H:%M:%S.%f"),
+            }
+            try:
+                self.telemetry_queue.put_nowait(event_rec)
+            except Exception:
+                pass
+            return
+
+        # Nhánh 3: Luật 5-tuple cơ sở (Priority 150, cookie=0x150 hoặc 0)
+        # Bảo toàn installed_biflows qua sự kiện FlowRemoved thứ nhất để cả 2 chiều đều lấy đúng orig_src_ip & flow_instance_id
+        has_active_steer = bool(biflow_sig and biflow_sig in steered_meta_map)
         biflow_info = None
-        if s_pt > 0 and d_pt > 0:
-            biflow_sig = tuple(sorted([(s_ip, s_pt), (d_ip, d_pt)])) + (proto,)
+        if biflow_sig is not None:
             biflow_info = self.installed_biflows.get(biflow_sig)
             if isinstance(biflow_info, dict):
                 biflow_info["removed_dirs"] = int(biflow_info.get("removed_dirs", 0)) + 1
@@ -1223,15 +1435,19 @@ class MultiTierEcmpController(app_manager.RyuApp):
                     self.awakened_flows.pop((dpid, biflow_sig), None)
                     self.early_micro_stats.pop((dpid, biflow_sig), None)
                     self.harvested_flows.discard((dpid, biflow_sig))
-            # Dọn dẹp trạng thái Two-Stage Gated Steering khi luồng kết thúc
-            for fk_pair in (
-                (dpid, s_ip, d_ip, s_pt, d_pt, proto),
-                (dpid, d_ip, s_ip, d_pt, s_pt, proto),
-            ):
-                self.elephant_candidates.pop(fk_pair, None)
-                self.flow_total_bytes.pop(fk_pair, None)
-                self.flow_gate_meta.pop(fk_pair, None)
-                self.gated_steered_flows.discard(fk_pair)
+            elif has_active_steer:
+                biflow_info = steered_meta_map.get(biflow_sig)
+
+            # Chỉ xóa trạng thái Two-Stage Gated Steering khi luồng KHÔNG còn chạy trên luật Priority 1000
+            if not has_active_steer:
+                for fk_pair in (
+                    (dpid, s_ip, d_ip, s_pt, d_pt, proto),
+                    (dpid, d_ip, s_ip, d_pt, s_pt, proto),
+                ):
+                    self.elephant_candidates.pop(fk_pair, None)
+                    self.flow_total_bytes.pop(fk_pair, None)
+                    self.flow_gate_meta.pop(fk_pair, None)
+                    self.gated_steered_flows.discard(fk_pair)
             # Nếu luồng cực ngắn chưa kịp bắn early probe thì dọn dẹp
             sw_probes = self.pending_early_probes.get(dpid)
             if sw_probes:
@@ -1243,15 +1459,11 @@ class MultiTierEcmpController(app_manager.RyuApp):
                 if tail_item:
                     self._apply_tail_stats_and_emit(tail_item, None, time.time(), finished_early=True)
 
-        now_ts = time.time()
-        now_str_us = datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d %H:%M:%S.%f")
-        now_ts_ms = int(now_ts * 1000)
-
         # [DEFENSIVE] Trích xuất mốc sinh luồng t_birth ở độ phân giải Microsecond với cơ chế Fallback phòng thủ
         if biflow_info and isinstance(biflow_info, dict) and "t_birth" in biflow_info:
             t_birth = float(biflow_info["t_birth"])
         else:
-            t_birth = max(now_ts - true_dur, 0.0)
+            t_birth = max(t_end_true - true_dur, 0.0)
         start_time_epoch = round(t_birth, 6)
 
         if biflow_info and isinstance(biflow_info, dict):
@@ -1278,13 +1490,17 @@ class MultiTierEcmpController(app_manager.RyuApp):
         total_bytes = max(int(msg.byte_count) + int(pi_bytes), int(tap_bytes))
         total_pkts = max(int(msg.packet_count) + int(pi_pkts), int(tap_pkts))
 
-        # Dọn dẹp an toàn các bảng tra cứu Gated Steering khi luồng kết thúc (tránh rò rỉ RAM)
-        self.elephant_candidates.pop(acct_key, None)
-        self.flow_total_bytes.pop(acct_key, None)
-        self.gated_steered_flows.discard(acct_key)
+        if not has_active_steer:
+            self.elephant_candidates.pop(acct_key, None)
+            self.flow_total_bytes.pop(acct_key, None)
+            self.gated_steered_flows.discard(acct_key)
 
         event_rec = {
             "type": "FLOW_REMOVED",
+            "cookie": cookie if cookie else 0x150,
+            "is_steered_rule": False,
+            "is_egress_rule": False,
+            "expect_steered_followup": has_active_steer,
             "flow_instance_id": flow_instance_id,
             "orig_src_ip": orig_src_ip,
             "orig_dst_ip": orig_dst_ip,
@@ -1301,6 +1517,7 @@ class MultiTierEcmpController(app_manager.RyuApp):
             "dur": round(true_dur, 6),
             "reason": int(msg.reason),
             "timestamp": now_ts,
+            "t_end_epoch": round(t_end_true, 6),
             "timestamp_str": now_str_us,
             "timestamp_epoch_ms": now_ts_ms,
             "start_time_epoch": start_time_epoch,
@@ -2570,22 +2787,37 @@ class MultiTierEcmpController(app_manager.RyuApp):
         if not host_info:
             return
 
-        dst_dpid = host_info["dpid"]
+        target_dpids = [int(d) for d in (host_info.get("dpids") or [host_info["dpid"]])]
         group_id = self.group_id_map.get(dst_ip)
         if not group_id:
             return
 
         for src_dpid, datapath in self.datapaths.items():
-            if src_dpid == dst_dpid:
+            if src_dpid in target_dpids:
                 continue
 
-            if not (self.topo_graph.has_node(src_dpid) and self.topo_graph.has_node(dst_dpid)):
+            if not self.topo_graph.has_node(src_dpid):
                 continue
 
-            try:
-                all_paths = list(nx.all_shortest_paths(self.topo_graph, source=src_dpid, target=dst_dpid))
-            except Exception:
-                # [CHANGED] Bỏ qua nếu giữa 2 switch chưa có đường đi liên thông trên đồ thị
+            all_paths = []
+            best_hop_len = None
+            for t_dpid in target_dpids:
+                if not self.topo_graph.has_node(t_dpid):
+                    continue
+                try:
+                    sp = list(nx.all_shortest_paths(self.topo_graph, source=src_dpid, target=t_dpid))
+                except Exception:
+                    continue
+                if not sp:
+                    continue
+                cur_len = len(sp[0])
+                if best_hop_len is None or cur_len < best_hop_len:
+                    best_hop_len = cur_len
+                    all_paths = list(sp)
+                elif cur_len == best_hop_len:
+                    all_paths.extend(sp)
+
+            if not all_paths:
                 continue
 
             next_hop_ports = {self.topo_graph[src_dpid][p[1]]["port"] for p in all_paths if len(p) > 1}
@@ -2777,11 +3009,88 @@ class MultiTierEcmpController(app_manager.RyuApp):
                         match=m_mid,
                         actions=[parser_mid.OFPActionOutput(out_port)],
                         idle_timeout=idle_to,
+                        flags=0,
                         table_id=0,
+                        cookie=0x1001,
                     )
                     seen_sw_port.add(cur_dpid)
                     installed += 1
         return installed
+
+    def _register_steered_flow_accounting(
+        self, src_dpid, dst_dpid, src_ip, dst_ip, src_port, dst_port, proto, idle_to
+    ):
+        """
+        Ghi nhận metadata cho luồng Voi đã cài Priority 1000 (cookie=0x1000) và đẩy sự kiện
+        FLOW_STEER_ACTIVE sang BiFlowStitcher để giữ cộng dồn đầy đủ (0x150 + 0x1000).
+        """
+        if not (src_ip and dst_ip and int(src_port or 0) > 0 and int(dst_port or 0) > 0):
+            return
+        now_ts = time.time()
+        biflow_sig = tuple(sorted([(src_ip, int(src_port)), (dst_ip, int(dst_port))])) + (int(proto),)
+        bf_map = getattr(self, "installed_biflows", {})
+        base_info = bf_map.get(biflow_sig) if isinstance(bf_map, dict) else None
+        if isinstance(base_info, dict):
+            meta = {
+                "flow_instance_id": base_info.get(
+                    "flow_instance_id",
+                    f"flow_{src_ip}_{int(src_port)}_{dst_ip}_{int(dst_port)}_{int(proto)}_{int(now_ts * 1000)}",
+                ),
+                "src_ip": base_info.get("src_ip", src_ip),
+                "dst_ip": base_info.get("dst_ip", dst_ip),
+                "src_port": int(base_info.get("src_port", src_port)),
+                "dst_port": int(base_info.get("dst_port", dst_port)),
+                "proto": int(proto),
+                "t_birth": float(base_info.get("t_birth", now_ts)),
+                "ingress_dpid": int(base_info.get("ingress_dpid", src_dpid)),
+                "eff_src_dpid": int(src_dpid),
+                "eff_dst_dpid": int(dst_dpid),
+                "steered_dir": (src_ip, int(src_port), dst_ip, int(dst_port)),
+                "idle_timeout": int(idle_to),
+                "t_steered": now_ts,
+            }
+        else:
+            meta = {
+                "flow_instance_id": f"flow_{src_ip}_{int(src_port)}_{dst_ip}_{int(dst_port)}_{int(proto)}_{int(now_ts * 1000)}",
+                "src_ip": src_ip,
+                "dst_ip": dst_ip,
+                "src_port": int(src_port),
+                "dst_port": int(dst_port),
+                "proto": int(proto),
+                "t_birth": now_ts,
+                "ingress_dpid": int(src_dpid),
+                "eff_src_dpid": int(src_dpid),
+                "eff_dst_dpid": int(dst_dpid),
+                "steered_dir": (src_ip, int(src_port), dst_ip, int(dst_port)),
+                "idle_timeout": int(idle_to),
+                "t_steered": now_ts,
+            }
+        if not isinstance(getattr(self, "steered_biflow_meta", None), dict):
+            self.steered_biflow_meta = {}
+        self.steered_biflow_meta[biflow_sig] = meta
+        q = getattr(self, "telemetry_queue", None)
+        if q is not None:
+            try:
+                q.put_nowait({
+                    "type": "FLOW_STEER_ACTIVE",
+                    "flow_instance_id": meta["flow_instance_id"],
+                    "src_ip": src_ip,
+                    "dst_ip": dst_ip,
+                    "src_port": int(src_port),
+                    "dst_port": int(dst_port),
+                    "orig_src_ip": meta["src_ip"],
+                    "orig_dst_ip": meta["dst_ip"],
+                    "orig_src_port": meta["src_port"],
+                    "orig_dst_port": meta["dst_port"],
+                    "proto": int(proto),
+                    "eff_src_dpid": int(src_dpid),
+                    "eff_dst_dpid": int(dst_dpid),
+                    "idle_timeout": int(idle_to),
+                    "t_birth": meta["t_birth"],
+                    "timestamp": now_ts,
+                })
+            except Exception:
+                pass
 
     def _push_proxy_flow_rule(
         self, src_dpid, dst_dpid, src_ip, dst_ip, src_port, dst_port, proto,
@@ -2844,6 +3153,34 @@ class MultiTierEcmpController(app_manager.RyuApp):
         except Exception:
             pass
 
+    def _delete_proxy_flow_rule(
+        self, src_dpid, dst_dpid, src_ip, dst_ip, src_port, dst_port, proto
+    ):
+        """Gửi bản tin UDP JSON DELETE_FLOW tới nfv_proxy (:6656) khi luật Priority 1000 (0x1000) hết hạn."""
+        sock = getattr(self, "_proxy_ctrl_sock", None)
+        if not sock:
+            return
+        payload = {
+            "cmd": "DELETE_FLOW",
+            "src_dpid": int(src_dpid),
+            "dst_dpid": int(dst_dpid),
+            "five_tuple": {
+                "src_ip": src_ip,
+                "dst_ip": dst_ip,
+                "src_port": int(src_port),
+                "dst_port": int(dst_port),
+                "proto": int(proto),
+            },
+            "timestamp": time.time(),
+        }
+        try:
+            sock.sendto(
+                json.dumps(payload).encode("utf-8"),
+                (self.proxy_control_host, self.proxy_control_port),
+            )
+        except Exception:
+            pass
+
     def steer_elephant_flow(
         self, src_dpid, src_ip, dst_ip, src_port, dst_port, proto,
         selected_uplink_port=0, path_weights=None, explicit_paths=None
@@ -2864,66 +3201,33 @@ class MultiTierEcmpController(app_manager.RyuApp):
         src_host_port = src_host_info.get("port") if int(src_host_info.get("dpid", 0)) == int(src_dpid) else None
 
         # Lưu lượng Intra-Rack (cùng Access Switch) đi 1 hop trực tiếp, không đẩy ra proxy/uplink
+        # Trả False để không gửi OFPBarrierRequest giả và không ghi dòng rác vào time_to_steer_11_stages.csv
         if dst_dpid > 0 and dst_dpid == int(src_dpid):
-            return True
+            return False
 
         parser = datapath.ofproto_parser
+        ofproto = datapath.ofproto
         idle_to = int(getattr(self, "gated_flowmod_idle_timeout", 60))
         prio = int(getattr(self, "gated_flowmod_priority", 1000))
         proxy_port = self._get_proxy_port(src_dpid) if getattr(self, "nfv_proxy_enabled", False) else None
 
         if proxy_port and src_host_port:
-            # 1. Đảm bảo luật Priority 1010/1020 tách từ proxy-int chống loop
-            self._ensure_proxy_split_rules(datapath, src_dpid)
-
-            # 2. Ingress Rule (Priority 1000): Ràng buộc in_port = src_host_port -> proxy-int
+            # 0. Kiểm tra và xây dựng match Ingress trước khi lập trình Data Plane
             match_in = self._build_l4_match(
                 parser, proto, src_ip, dst_ip, src_port, dst_port, in_port=src_host_port
             )
             if not match_in:
                 return False
-            self.add_flow(
-                datapath,
-                priority=prio,
-                match=match_in,
-                actions=[parser.OFPActionOutput(proxy_port)],
-                idle_timeout=idle_to,
-                table_id=0
-            )
 
-            # 3. Egress Rule (Priority 950) trên dst_dpid: đón gói từ Uplink đẩy vào dst proxy-int để Reassemble
+            # Đảm bảo luật Priority 1010/1020 tách từ proxy-int chống loop trên cả Ingress và Egress
+            self._ensure_proxy_split_rules(datapath, src_dpid)
             dst_dp = self.datapaths.get(dst_dpid) if dst_dpid > 0 else None
             dst_proxy_port = self._get_proxy_port(dst_dpid) if dst_dp else None
             if dst_dp and dst_proxy_port and dst_host_port > 0:
                 self._ensure_proxy_split_rules(dst_dp, dst_dpid)
-                dst_parser = dst_dp.ofproto_parser
-                for u_port in self._get_switch_uplink_ports(dst_dpid):
-                    m_eg_in = self._build_l4_match(
-                        dst_parser, proto, src_ip, dst_ip, src_port, dst_port, in_port=u_port
-                    )
-                    if m_eg_in:
-                        self.add_flow(
-                            dst_dp,
-                            priority=950,
-                            match=m_eg_in,
-                            actions=[dst_parser.OFPActionOutput(dst_proxy_port)],
-                            idle_timeout=idle_to,
-                            table_id=0
-                        )
 
-            # 4. Cài đặt luật End-to-End tại các Switch trung gian (Aggregation & Core) nếu có explicit_paths
-            mid_rules = self._install_end_to_end_hop_rules(
-                explicit_paths=explicit_paths,
-                proto=proto,
-                src_ip=src_ip,
-                dst_ip=dst_ip,
-                src_port=src_port,
-                dst_port=dst_port,
-                idle_to=idle_to,
-                prio=prio,
-            )
-
-            # 5. Đẩy trọng số phân tải GAT+PPO cho daemon nfv_proxy
+            # [MAKE-BEFORE-BREAK - P0.2.2]
+            # Bước 1: Đẩy trọng số phân tải & vai trò INGRESS/EGRESS cho daemon nfv_proxy (:6656) TRƯỚC TIÊN
             self._push_proxy_flow_rule(
                 src_dpid=src_dpid,
                 dst_dpid=dst_dpid,
@@ -2937,9 +3241,63 @@ class MultiTierEcmpController(app_manager.RyuApp):
                 dst_host_port=dst_host_port,
                 explicit_paths=explicit_paths,
             )
+
+            # Bước 2: Cài đặt Egress Rule (Priority 950, cookie=0x950) trên dst_dpid đón gói từ Uplink -> dst proxy-int
+            if dst_dp and dst_proxy_port and dst_host_port > 0:
+                dst_parser = dst_dp.ofproto_parser
+                dst_ofproto = dst_dp.ofproto
+                for u_port in self._get_switch_uplink_ports(dst_dpid):
+                    m_eg_in = self._build_l4_match(
+                        dst_parser, proto, src_ip, dst_ip, src_port, dst_port, in_port=u_port
+                    )
+                    if m_eg_in:
+                        self.add_flow(
+                            dst_dp,
+                            priority=950,
+                            match=m_eg_in,
+                            actions=[dst_parser.OFPActionOutput(dst_proxy_port)],
+                            idle_timeout=idle_to,
+                            flags=dst_ofproto.OFPFF_SEND_FLOW_REM,
+                            table_id=0,
+                            cookie=0x950,
+                        )
+
+            # Bước 3: Cài đặt luật End-to-End tại các Switch trung gian (Aggregation & Core) nếu có explicit_paths
+            mid_rules = self._install_end_to_end_hop_rules(
+                explicit_paths=explicit_paths,
+                proto=proto,
+                src_ip=src_ip,
+                dst_ip=dst_ip,
+                src_port=src_port,
+                dst_port=dst_port,
+                idle_to=idle_to,
+                prio=prio,
+            )
+
+            # Bước 4 (SAU CÙNG): Bật Ingress Rule (Priority 1000, cookie=0x1000) dẫn lưu lượng host vào proxy-int
+            self.add_flow(
+                datapath,
+                priority=prio,
+                match=match_in,
+                actions=[parser.OFPActionOutput(proxy_port)],
+                idle_timeout=idle_to,
+                flags=ofproto.OFPFF_SEND_FLOW_REM,
+                table_id=0,
+                cookie=0x1000,
+            )
+            self._register_steered_flow_accounting(
+                src_dpid=src_dpid,
+                dst_dpid=dst_dpid,
+                src_ip=src_ip,
+                dst_ip=dst_ip,
+                src_port=src_port,
+                dst_port=dst_port,
+                proto=proto,
+                idle_to=idle_to,
+            )
             self.logger.info(
                 f"[STEER-PROXY] Luồng Voi {src_ip}:{src_port} -> {dst_ip}:{dst_port} (DPID {src_dpid}->{dst_dpid}) "
-                f"đã bẻ lái an toàn qua proxy-int (in_port={src_host_port} -> Port {proxy_port}, "
+                f"đã bẻ lái an toàn (Make-Before-Break) qua proxy-int (in_port={src_host_port} -> Port {proxy_port}, "
                 f"mid_e2e_rules={mid_rules}, weights={path_weights})."
             )
             return True
@@ -2964,7 +3322,9 @@ class MultiTierEcmpController(app_manager.RyuApp):
                 match=match_fb,
                 actions=[parser.OFPActionOutput(target_port)],
                 idle_timeout=idle_to,
-                table_id=0
+                flags=ofproto.OFPFF_SEND_FLOW_REM,
+                table_id=0,
+                cookie=0x1000,
             )
             if best_branch:
                 self._install_end_to_end_hop_rules(
@@ -2977,6 +3337,16 @@ class MultiTierEcmpController(app_manager.RyuApp):
                     idle_to=idle_to,
                     prio=prio,
                 )
+            self._register_steered_flow_accounting(
+                src_dpid=src_dpid,
+                dst_dpid=dst_dpid,
+                src_ip=src_ip,
+                dst_ip=dst_ip,
+                src_port=src_port,
+                dst_port=dst_port,
+                proto=proto,
+                idle_to=idle_to,
+            )
             self.logger.info(
                 f"[STEER-UPLINK] Luồng Voi {src_ip}:{src_port} -> {dst_ip}:{dst_port} trên DPID={src_dpid} "
                 f"đã chuyển hướng trực tiếp ra uplink Port {target_port}."
@@ -2988,23 +3358,44 @@ class MultiTierEcmpController(app_manager.RyuApp):
 
     def execute_steer_with_barrier(self, steer_ctx):
         """
-        Cài đặt luật bẻ lái và gửi ngay OFPBarrierRequest để đo chính xác mốc T10/T11 (WP12 Time-to-Steer).
+        Cài đặt luật bẻ lái (hỗ trợ cả Forward Push tại src_dpid và Reverse Pull tại dst_dpid)
+        và gửi ngay OFPBarrierRequest để đo chính xác mốc T10/T11 (WP12 Time-to-Steer).
         """
         if not isinstance(steer_ctx, dict):
             return False
         t10_flowmod_sent = time.time()
-        src_dpid = int(steer_ctx.get("src_dpid", 0))
-        datapath = self.datapaths.get(src_dpid)
+        orig_src_dpid = int(steer_ctx.get("src_dpid", 0))
+        orig_src_ip = steer_ctx.get("src_ip")
+        orig_dst_ip = steer_ctx.get("dst_ip")
+        orig_src_port = int(steer_ctx.get("src_port", 0))
+        orig_dst_port = int(steer_ctx.get("dst_port", 0))
+        proto = int(steer_ctx.get("proto", 6))
+        steer_dir = str(steer_ctx.get("steer_direction", "forward")).lower()
+
+        eff_src_dpid = orig_src_dpid
+        eff_src_ip, eff_dst_ip = orig_src_ip, orig_dst_ip
+        eff_src_port, eff_dst_port = orig_src_port, orig_dst_port
+
+        if steer_dir == "reverse":
+            cand_rev_dpid = int(
+                steer_ctx.get("dst_dpid") or self.host_db.get(orig_dst_ip, {}).get("dpid", 0)
+            )
+            if cand_rev_dpid > 0 and cand_rev_dpid != orig_src_dpid and cand_rev_dpid in self.datapaths:
+                eff_src_dpid = cand_rev_dpid
+                eff_src_ip, eff_dst_ip = orig_dst_ip, orig_src_ip
+                eff_src_port, eff_dst_port = orig_dst_port, orig_src_port
+
+        datapath = self.datapaths.get(eff_src_dpid)
         if not datapath:
             return False
 
         ok = self.steer_elephant_flow(
-            src_dpid=src_dpid,
-            src_ip=steer_ctx.get("src_ip"),
-            dst_ip=steer_ctx.get("dst_ip"),
-            src_port=int(steer_ctx.get("src_port", 0)),
-            dst_port=int(steer_ctx.get("dst_port", 0)),
-            proto=int(steer_ctx.get("proto", 6)),
+            src_dpid=eff_src_dpid,
+            src_ip=eff_src_ip,
+            dst_ip=eff_dst_ip,
+            src_port=eff_src_port,
+            dst_port=eff_dst_port,
+            proto=proto,
             selected_uplink_port=int(steer_ctx.get("selected_uplink_port", 0)),
             path_weights=steer_ctx.get("path_weights"),
             explicit_paths=steer_ctx.get("explicit_paths"),
@@ -3021,7 +3412,7 @@ class MultiTierEcmpController(app_manager.RyuApp):
             ts_env = dict(ctx_copy.get("timestamps_envelope") or {})
             ts_env["t10_flowmod_sent"] = t10_flowmod_sent
             ctx_copy["timestamps_envelope"] = ts_env
-            self.pending_steer_barriers[(src_dpid, barrier_xid)] = ctx_copy
+            self.pending_steer_barriers[(eff_src_dpid, barrier_xid)] = ctx_copy
             datapath.send_msg(barrier_req)
         except Exception:
             pass
@@ -3054,14 +3445,25 @@ class MultiTierEcmpController(app_manager.RyuApp):
         dt_gat_ppo = float(sw.get("dt_gat_ppo", 0.0))
         dt_ai = dt_cls + dt_gat_ppo
         t9_recv = env.get("t9_ai_reply_recv")
+        t9b_ryu = env.get("t9b_ryu_steer_recv")
         if t9_recv is not None and float(t9_recv) >= t6:
-            dt_net_one_way = max(0.0, ((float(t9_recv) - t6) - dt_ai) / 2.0)
+            # Tách bạch chính xác Stage 7 (nửa RTT ZeroMQ :5555) khỏi Stage 10 (IPC :6655 + hàng đợi Ryu + Gate)
+            t9_recv_f = float(t9_recv)
+            dt_net_one_way = max(0.0, ((t9_recv_f - t6) - dt_ai) / 2.0)
+            t7 = t6 + dt_net_one_way
+            t8 = t7 + dt_cls
+            t9 = t8 + dt_gat_ppo
+        elif t9b_ryu is not None and float(t9b_ryu) >= t6:
+            t9b_f = float(t9b_ryu)
+            dt_net_one_way = max(0.0, ((t9b_f - t6) - dt_ai) / 2.0)
+            t7 = t6 + dt_net_one_way
+            t8 = t7 + dt_cls
+            t9 = t8 + dt_gat_ppo
         else:
             dt_net_one_way = max(0.0, ((t10 - t6) - dt_ai) / 2.0)
-
-        t7 = t6 + dt_net_one_way
-        t8 = t7 + dt_cls
-        t9 = t8 + dt_gat_ppo
+            t7 = t6 + dt_net_one_way
+            t8 = t7 + dt_cls
+            t9 = t8 + dt_gat_ppo
 
         tts_record = {
             "type": "TIME_TO_STEER_COMPLETED",
@@ -3122,7 +3524,15 @@ class MultiTierEcmpController(app_manager.RyuApp):
         gate_thresh = int(getattr(self, "gated_byte_threshold", 32768))
         if int(total_bytes) < gate_thresh:
             return False
-        if getattr(self, "gated_require_active_delta", True) and delta_bytes is not None and int(delta_bytes) <= 0:
+        # Giữ chặn active delta cho vùng 32-48KB (chống Ghost Rules), nhưng cho phép thăng cấp
+        # nếu đã >= 48KB và chưa FIN/RST (tránh bỏ sót luồng 64-120KB khi bộ đếm OVS trễ 1 nhịp)
+        strong_gate_thresh = max(gate_thresh + 16384, 49152)
+        if (
+            getattr(self, "gated_require_active_delta", True)
+            and int(total_bytes) < strong_gate_thresh
+            and delta_bytes is not None
+            and int(delta_bytes) <= 0
+        ):
             return False
 
         self.logger.info(
@@ -3223,24 +3633,32 @@ class MultiTierEcmpController(app_manager.RyuApp):
             return False
 
         src_dpid = int(ft.get("src_dpid") or self.host_db.get(src_ip, {}).get("dpid", 0))
+        dst_dpid = int(ft.get("dst_dpid") or self.host_db.get(dst_ip, {}).get("dpid", 0))
         src_port = int(ft.get("src_port", 0))
         dst_port = int(ft.get("dst_port", 0))
         proto = int(ft.get("proto", 0))
         uplink_port = int(ai_dec.get("selected_uplink_port", 0))
         if src_dpid <= 0 or src_port <= 0 or dst_port <= 0:
             return False
+        # Chặn tuyệt đối Intra-Rack 1-hop ngay từ Stage 1
+        if dst_dpid > 0 and src_dpid == dst_dpid:
+            return False
 
         flow_key = (src_dpid, src_ip, dst_ip, src_port, dst_port, proto)
         ts_env = dict(steer_msg.get("timestamps_envelope") or {})
-        ts_env.setdefault("t9_ai_reply_recv", time.time())
+        t_ryu_recv = time.time()
+        ts_env["t9b_ryu_steer_recv"] = t_ryu_recv
+        ts_env.setdefault("t9_ai_reply_recv", t_ryu_recv)
         steer_ctx = {
             "flow_instance_id": steer_msg.get("flow_instance_id", "unknown"),
             "src_dpid": src_dpid,
+            "dst_dpid": dst_dpid,
             "src_ip": src_ip,
             "dst_ip": dst_ip,
             "src_port": src_port,
             "dst_port": dst_port,
             "proto": proto,
+            "steer_direction": str(ai_dec.get("steer_direction", "forward")),
             "selected_uplink_port": uplink_port,
             "path_weights": ai_dec.get("path_weights") or {},
             "explicit_paths": ai_dec.get("explicit_paths") or [],
@@ -3261,13 +3679,16 @@ class MultiTierEcmpController(app_manager.RyuApp):
                 dl_map.pop((src_dpid, sig_cand), None)
             self.logger.info(
                 f"[GATED-STAGE1] Gắn cờ Elephant Candidate cho {src_ip}:{src_port} -> {dst_ip}:{dst_port} "
-                f"trên DPID={src_dpid} (Chờ Gate {self.gated_byte_threshold}B)."
+                f"trên DPID={src_dpid}->{dst_dpid} (dir={steer_ctx['steer_direction']}, chờ Gate {self.gated_byte_threshold}B)."
             )
 
             current_bytes = self._get_flow_current_bytes(src_dpid, src_ip, dst_ip, src_port, dst_port, proto)
             meta = self.flow_gate_meta.get(flow_key, {})
             delta_b = meta.get("delta_bytes", current_bytes if current_bytes > 0 else 0)
             fin_flag = bool(meta.get("fin_rst_seen", 0) or meta.get("finished_early", 0))
+            # Nếu luồng đã vượt mốc 32KB ngay lúc AI trả kết quả và chưa FIN/RST -> thăng cấp tức thì
+            if current_bytes >= int(getattr(self, "gated_byte_threshold", 32768)) and not fin_flag:
+                delta_b = max(int(delta_b or 0), current_bytes)
             self._try_promote_gated_candidate(
                 flow_key,
                 total_bytes=current_bytes,

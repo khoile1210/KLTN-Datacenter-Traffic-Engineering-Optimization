@@ -322,8 +322,12 @@ class EBPFTelemetryManager:
             return 0
         try:
             arr = self.bpf["softirq_metric_array"]
+            if hasattr(arr, "sum"):
+                return int(arr.sum(arr.Key(0)).value)
             val = arr[0]
-            return val.value if val else 0
+            if isinstance(val, (list, tuple)):
+                return sum(int(getattr(v, "value", v)) for v in val)
+            return int(getattr(val, "value", val)) if val else 0
         except Exception:
             return 0
 

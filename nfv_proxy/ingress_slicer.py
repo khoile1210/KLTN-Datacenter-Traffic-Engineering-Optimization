@@ -4,6 +4,7 @@ Splits steered Elephant streams along 64KB Flowcell boundaries (Presto SIGCOMM 2
 using Weighted Deficit Round-Robin (WDRR) driven by GAT+PPO path weights and 802.1Q in_port isolation.
 """
 
+import time
 from typing import Dict, List, Optional, Tuple
 from .flowcell_protocol import INGRESS_VLAN_BASE, ParsedPacket, inject_vlan_tag
 
@@ -20,9 +21,15 @@ class _IngressFlowState:
         "bytes_in_cell",
         "cell_seq",
         "total_bytes",
+        "last_seen_ts",
     )
 
-    def __init__(self, uplink_weights: Dict[int, float], initial_port: Optional[int] = None):
+    def __init__(
+        self,
+        uplink_weights: Dict[int, float],
+        initial_port: Optional[int] = None,
+        now_ts: Optional[float] = None,
+    ):
         valid = {int(p): max(float(w), 0.0) for p, w in uplink_weights.items() if int(p) > 0}
         if not valid:
             valid = {1: 0.5, 2: 0.5}
@@ -47,8 +54,9 @@ class _IngressFlowState:
         self.bytes_in_cell: int = 0
         self.cell_seq: int = 0
         self.total_bytes: int = 0
+        self.last_seen_ts: float = time.time() if now_ts is None else float(now_ts)
 
-    def update_weights(self, uplink_weights: Dict[int, float]):
+    def update_weights(self, uplink_weights: Dict[int, float], now_ts: Optional[float] = None):
         valid = {int(p): max(float(w), 0.0) for p, w in uplink_weights.items() if int(p) > 0}
         if not valid:
             return
@@ -62,6 +70,7 @@ class _IngressFlowState:
         self.weights = valid
         for p in self.uplink_ports:
             self.deficits.setdefault(p, 0.0)
+        self.last_seen_ts = time.time() if now_ts is None else float(now_ts)
 
     def pick_port_for_cell_boundary(self) -> int:
         """Select next uplink port via Smooth Weighted Deficit Round-Robin (SWRR) at 64KB Flowcell transitions."""
@@ -82,7 +91,12 @@ class IngressFlowcellSlicer:
         self.default_uplink_weights = default_uplink_weights or {1: 0.5, 2: 0.5}
         self.flow_states: Dict[FlowKey, _IngressFlowState] = {}
         self.global_init_deficits: Dict[int, float] = {}
-        self.stats = {"packets_sliced": 0, "cells_completed": 0, "bytes_sliced": 0}
+        self.stats = {
+            "packets_sliced": 0,
+            "cells_completed": 0,
+            "bytes_sliced": 0,
+            "flows_evicted_ttl": 0,
+        }
 
     def _pick_cross_flow_initial_port(self, uplink_weights: Dict[int, float]) -> int:
         """Phân phối cell #1 của các luồng mới theo SWRR toàn cục (tổng quát hóa cho 2, 3, 4+ Core)."""
@@ -98,27 +112,45 @@ class IngressFlowcellSlicer:
         self.global_init_deficits[best_p] -= 1.0
         return best_p
 
-    def upsert_flow_weights(self, flow_key: FlowKey, uplink_weights: Dict[int, float]):
+    def upsert_flow_weights(
+        self, flow_key: FlowKey, uplink_weights: Dict[int, float], now_ts: Optional[float] = None
+    ):
+        ts = time.time() if now_ts is None else float(now_ts)
         state = self.flow_states.get(flow_key)
         if state is None:
             init_p = self._pick_cross_flow_initial_port(uplink_weights)
-            self.flow_states[flow_key] = _IngressFlowState(uplink_weights, initial_port=init_p)
+            self.flow_states[flow_key] = _IngressFlowState(uplink_weights, initial_port=init_p, now_ts=ts)
         else:
-            state.update_weights(uplink_weights)
+            state.update_weights(uplink_weights, now_ts=ts)
 
     def remove_flow(self, flow_key: FlowKey):
         self.flow_states.pop(flow_key, None)
 
-    def process_packet(self, pkt: ParsedPacket) -> Optional[Tuple[bytes, int]]:
+    def evict_idle_flows(self, idle_ttl_sec: float = 65.0, now_ts: Optional[float] = None) -> int:
+        """Dọn dẹp các luồng Ingress hết hạn idle_ttl_sec để chống rò rỉ RAM."""
+        ts = time.time() if now_ts is None else float(now_ts)
+        ttl = max(float(idle_ttl_sec), 1.0)
+        stale = [fk for fk, st in self.flow_states.items() if (ts - st.last_seen_ts) >= ttl]
+        for fk in stale:
+            self.flow_states.pop(fk, None)
+        if stale:
+            self.stats["flows_evicted_ttl"] += len(stale)
+        return len(stale)
+
+    def process_packet(
+        self, pkt: ParsedPacket, now_ts: Optional[float] = None
+    ) -> Optional[Tuple[bytes, int]]:
         """
         Tag an incoming frame with VLAN (1000 + target_uplink_port) for anti-loop Priority 1010 forwarding.
         Returns (tagged_frame, chosen_uplink_port).
         """
+        ts = time.time() if now_ts is None else float(now_ts)
         state = self.flow_states.get(pkt.flow_key)
         if state is None:
             init_p = self._pick_cross_flow_initial_port(self.default_uplink_weights)
-            state = _IngressFlowState(self.default_uplink_weights, initial_port=init_p)
+            state = _IngressFlowState(self.default_uplink_weights, initial_port=init_p, now_ts=ts)
             self.flow_states[pkt.flow_key] = state
+        state.last_seen_ts = ts
 
         frame_len = len(pkt.untagged_frame)
         if state.bytes_in_cell >= self.cell_size_bytes:

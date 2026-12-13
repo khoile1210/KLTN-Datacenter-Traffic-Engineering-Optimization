@@ -58,6 +58,10 @@ class DistributedAiInferenceServer:
         online_max_delay_sec=5.0,
         online_history_path=None,
         online_checkpoint_path=None,
+        online_min_pressure_gate=0.18,
+        online_min_ckpt_updates=5,
+        online_min_ckpt_pressure=0.10,
+        online_require_commit=True,
     ):
         self.bind_addr = bind_addr
         self.use_gat_ppo = bool(use_gat_ppo)
@@ -69,10 +73,14 @@ class DistributedAiInferenceServer:
         self._decision_log_header_written = False
         self._last_decision_flush_ts = time.time()
 
-        # Tham số Pha 2a Online Fine-Tuning (Mini-batch bất đồng bộ + Actuation Delay Guard)
+        # Tham số Pha 2a Online Fine-Tuning (Causal Commit Gate + Congestion Gate + KL Anchor + Best Guard)
         self.online_batch_size = max(int(online_batch_size), 2)
         self.online_min_delay_sec = max(float(online_min_delay_sec), 0.0)
         self.online_max_delay_sec = max(float(online_max_delay_sec), self.online_min_delay_sec + 0.5)
+        self.online_min_pressure_gate = max(float(online_min_pressure_gate), 0.0)
+        self.online_min_ckpt_updates = max(int(online_min_ckpt_updates), 1)
+        self.online_min_ckpt_pressure = max(float(online_min_ckpt_pressure), 0.0)
+        self.online_require_commit = bool(online_require_commit)
         self.online_history_path = online_history_path
         self.online_checkpoint_path = online_checkpoint_path
         self._online_history_header_written = False
@@ -82,9 +90,19 @@ class DistributedAiInferenceServer:
         self._online_ema_score = None
         self._best_online_score = -1e9
         self._online_saved_count = 0
+        self._online_skipped_idle = 0
+        self._online_skipped_unsteered = 0
+        self._online_skipped_short = 0
+        self._online_causal_accepted = 0
+        self._pending_online_decisions = {}
+        self._early_committed_map = {}
+        self._early_ended_map = {}
         self._online_trainer_running = False
         self._online_trainer_thread = None
         self._trainer_agent = None
+        self._pretrained_anchor_net = None
+        self._online_kl_anchor_coef = 0.15
+        self._swap_lock = threading.Lock()
 
         # Phân tách host/port phục vụ TCP fallback khi chưa cài pyzmq
         ep_clean = bind_addr.replace("tcp://", "").strip()
@@ -240,7 +258,17 @@ class DistributedAiInferenceServer:
         if self._online_trainer_running or self.gat_ppo is None:
             return
         try:
+            # Chiếu log_sigma về 0.90 * sigma_cap TRƯỚC khi deepcopy làm anchor/trainer (P0.4-B)
+            if hasattr(self.gat_ppo, "project_log_sigma"):
+                self.gat_ppo.project_log_sigma(0.90 * 0.08)
             self._trainer_agent = copy.deepcopy(self.gat_ppo)
+            if hasattr(self._trainer_agent, "soft_reset_ret_rms_for_online"):
+                self._trainer_agent.soft_reset_ret_rms_for_online(32.0)
+            self._pretrained_anchor_net = copy.deepcopy(self.gat_ppo.net)
+            self._pretrained_anchor_net.eval()
+            for p in self._pretrained_anchor_net.parameters():
+                p.requires_grad_(False)
+            self._online_kl_anchor_coef = 0.15
             self._online_trainer_running = True
             self._online_trainer_thread = threading.Thread(
                 target=self._online_trainer_loop,
@@ -251,6 +279,7 @@ class DistributedAiInferenceServer:
             print(
                 f"[AI-SERVER] Đã bật Online Fine-Tuning bất đồng bộ "
                 f"(batch={self.online_batch_size}, delay>={self.online_min_delay_sec*1000:.0f}ms, "
+                f"pressure_gate>={self.online_min_pressure_gate:.2f}, "
                 f"ckpt={self.online_checkpoint_path or 'RAM-only'})"
             )
         except Exception as e:
@@ -258,33 +287,84 @@ class DistributedAiInferenceServer:
             self._online_trainer_running = False
 
     def _run_online_batch_update(self, batch_items):
-        """Chạy 1 lượt cập nhật Mini-Batch PPO trên shadow agent, ghi CSV hội tụ và lưu Best-on-Disk."""
+        """Chạy 1 lượt cập nhật Mini-Batch PPO (On-Policy + Mean-Only KL Anchor + Adaptive KL Guard) và lưu Best-on-Disk."""
         if not batch_items or self._trainer_agent is None:
             return
         transitions = [item["transition"] for item in batch_items]
+        kl_coef_used = float(getattr(self, "_online_kl_anchor_coef", 0.15))
+        prev_sd = {k: v.detach().cpu().clone() for k, v in self._trainer_agent.net.state_dict().items()}
         stats = self._trainer_agent.online_fine_tune_batch(
-            transitions, lr=1e-4, ppo_epochs=2, clip_eps=0.10
+            transitions,
+            lr=2e-5,
+            ppo_epochs=2,
+            clip_eps=0.10,
+            anchor_net=self._pretrained_anchor_net,
+            kl_anchor_coef=kl_coef_used,
+            sigma_cap=0.08,
+            mean_only_kl_anchor=True,
         )
         self._online_ft_steps += 1
 
         n = float(len(batch_items))
         mean_rew = sum(float(x["reward"]) for x in batch_items) / n
         mean_jains = sum(float(x["jains"]) for x in batch_items) / n
+        mean_jains_local = sum(float(x.get("jains_local", x["jains"])) for x in batch_items) / n
         mean_max_u = sum(float(x["max_util"]) for x in batch_items) / n
         mean_drop = sum(float(x["drop_rate"]) for x in batch_items) / n
         mean_q = sum(float(x["max_queue_norm"]) for x in batch_items) / n
         mean_ecn = sum(float(x["max_ecn_norm"]) for x in batch_items) / n
+        mean_cand_p = sum(float(x.get("cand_pressure", mean_max_u)) for x in batch_items) / n
 
-        raw_score = mean_rew + 2.0 * mean_jains - 2.0 * mean_drop
+        swap_lock = getattr(self, "_swap_lock", None)
+        rmode = str(getattr(getattr(self._trainer_agent, "hp", None), "reward_mode", "r0")).lower()
+        if rmode == "r4" and hasattr(self._trainer_agent, "reward_state"):
+            eps_ecn = float(getattr(self._trainer_agent.reward_state, "eps_ecn", 0.35))
+            ecn_vals = [float(x["max_ecn_norm"]) for x in batch_items]
+            ecn_viol_rate = sum(1.0 for e in ecn_vals if e >= eps_ecn) / n
+            ecn_excess = sum(max(0.0, e - eps_ecn) for e in ecn_vals) / n
+            self._trainer_agent.reward_state.update_dual(
+                mean_drop,
+                mean_ecn,
+                lr_scale=0.25,
+                ecn_viol_rate=ecn_viol_rate,
+                ecn_excess=ecn_excess,
+            )
+            if self.gat_ppo is not None and hasattr(self.gat_ppo, "reward_state"):
+                if swap_lock is not None:
+                    with swap_lock:
+                        self.gat_ppo.reward_state.load_state_dict(self._trainer_agent.reward_state.state_dict())
+                else:
+                    self.gat_ppo.reward_state.load_state_dict(self._trainer_agent.reward_state.state_dict())
+
+        # Adaptive KL Guard: giám sát cả kl_step (approx_kl) lẫn cumulative drift kl_anchor so với anchor pi_0
+        kl_step = float(stats.get("approx_kl", 0.0))
+        kl_anc = float(stats.get("kl_anchor", 0.0))
+        skip_swap = (kl_step > 0.15) or (kl_anc > 0.35)
+        if skip_swap:
+            try:
+                self._trainer_agent.net.load_state_dict(prev_sd)
+            except Exception:
+                pass
+        if kl_anc > 0.25:
+            self._online_kl_anchor_coef = min(1.0, kl_coef_used * 1.5)
+        elif kl_anc < 0.10:
+            self._online_kl_anchor_coef = max(0.05, kl_coef_used * 0.90)
+
+        raw_score = mean_rew + 1.0 * mean_jains_local - 2.0 * mean_drop
         if self._online_ema_score is None:
             self._online_ema_score = raw_score
         else:
             self._online_ema_score = 0.35 * raw_score + 0.65 * self._online_ema_score
 
         saved_best = 0
-        if self.online_checkpoint_path and (
-            (self._online_ema_score > self._best_online_score and mean_drop <= 0.05)
-            or (self._online_saved_count == 0 and mean_drop <= 0.15)
+        ckpt_eligible = (
+            not skip_swap
+            and self._online_ft_steps >= self.online_min_ckpt_updates
+            and mean_cand_p >= self.online_min_ckpt_pressure
+            and mean_drop <= 0.08
+        )
+        if self.online_checkpoint_path and ckpt_eligible and (
+            self._online_ema_score > self._best_online_score or self._online_saved_count == 0
         ):
             self._best_online_score = max(self._best_online_score, self._online_ema_score)
             try:
@@ -296,28 +376,45 @@ class DistributedAiInferenceServer:
                         "ema_score": round(float(self._online_ema_score), 4),
                         "mean_reward": round(float(mean_rew), 4),
                         "mean_jains": round(float(mean_jains), 4),
+                        "mean_jains_local": round(float(mean_jains_local), 4),
                         "mean_max_util": round(float(mean_max_u), 4),
+                        "mean_cand_pressure": round(float(mean_cand_p), 4),
                     },
                 )
                 self._online_saved_count += 1
                 saved_best = 1
             except Exception:
                 pass
-        elif self._online_ema_score > self._best_online_score:
-            self._best_online_score = self._online_ema_score
 
         # Chuẩn bị bản sao tensor CPU sạch để luồng suy luận hoán đổi nguyên tử (< 0.05 ms)
-        try:
-            sd_copy = {k: v.detach().cpu().clone() for k, v in self._trainer_agent.net.state_dict().items()}
-            self._ready_online_state_dict = sd_copy
-        except Exception:
-            pass
+        if not skip_swap:
+            try:
+                sd_copy = {k: v.detach().cpu().clone() for k, v in self._trainer_agent.net.state_dict().items()}
+                if swap_lock is not None:
+                    with swap_lock:
+                        self._ready_online_state_dict = sd_copy
+                else:
+                    self._ready_online_state_dict = sd_copy
+            except Exception:
+                pass
 
         if self.online_history_path:
+            tot_causal_seen = max(
+                int(self._online_causal_accepted)
+                + int(self._online_skipped_unsteered)
+                + int(self._online_skipped_short)
+                + int(self._online_skipped_idle),
+                1,
+            )
+            causal_valid_ratio = float(self._online_causal_accepted) / float(tot_causal_seen)
+            r_state = getattr(self._trainer_agent, "reward_state", None)
             headers = [
                 "update_step", "timestamp", "batch_size", "mean_reward", "mean_jains",
                 "mean_max_util", "mean_drop", "mean_max_queue_norm", "mean_max_ecn_norm",
                 "ema_score", "best_score", "policy_loss", "value_loss", "entropy", "saved_best_ckpt",
+                "mean_jains_local", "mean_cand_pressure", "kl_anchor", "skipped_idle_count",
+                "skipped_unsteered_count", "skipped_short_flow_count", "causal_valid_ratio",
+                "critic_r2", "sigma", "kl_anchor_coef", "lam_drop", "lam_ecn",
             ]
             row = [
                 self._online_ft_steps,
@@ -335,6 +432,18 @@ class DistributedAiInferenceServer:
                 round(float(stats.get("value_loss", 0.0)), 6),
                 round(float(stats.get("entropy", 0.0)), 6),
                 saved_best,
+                round(mean_jains_local, 4),
+                round(mean_cand_p, 4),
+                round(float(stats.get("kl_anchor", 0.0)), 6),
+                int(self._online_skipped_idle),
+                int(self._online_skipped_unsteered),
+                int(self._online_skipped_short),
+                round(causal_valid_ratio, 4),
+                round(float(stats.get("critic_r2", 0.0)), 4),
+                round(float(stats.get("sigma", 0.0)), 5),
+                round(float(kl_coef_used), 4),
+                round(float(getattr(r_state, "lam_drop", 1.5)), 4),
+                round(float(getattr(r_state, "lam_ecn", 0.5)), 4),
             ]
             try:
                 os.makedirs(os.path.dirname(os.path.abspath(self.online_history_path)), exist_ok=True)
@@ -362,8 +471,8 @@ class DistributedAiInferenceServer:
                 if batch_items is None:
                     break
                 self._run_online_batch_update(batch_items)
-            except Exception:
-                pass
+            except Exception as err:
+                print(f"[!] Lỗi luồng nền OnlineTrainer: {err}")
             finally:
                 try:
                     self._online_train_queue.task_done()
@@ -390,95 +499,364 @@ class DistributedAiInferenceServer:
             self._online_trainer_thread.join(timeout=wait_sec)
             self._online_trainer_thread = None
 
-    def _run_gat_ppo_routing(self, five_tuple: dict, graph_state_gt: dict):
+    def _ingest_causal_feedback(self, causal_fb: dict):
+        """Tiếp nhận phản hồi nhân quả piggyback (STEER_COMMITTED & FLOW_ENDED) từ management_plane."""
+        if not isinstance(causal_fb, dict):
+            return
+        for item in (causal_fb.get("committed") or []):
+            if isinstance(item, dict):
+                fid = str(item.get("flow_instance_id") or "")
+                ts_val = float(item.get("ts") or time.time())
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                fid, ts_val = str(item[0]), float(item[1])
+            else:
+                continue
+            if not fid:
+                continue
+            pend = self._pending_online_decisions.get(fid)
+            if pend is not None:
+                if pend.get("committed_ts") is None:
+                    pend["committed_ts"] = ts_val
+            else:
+                if len(self._early_committed_map) >= 512:
+                    self._early_committed_map.pop(next(iter(self._early_committed_map)))
+                self._early_committed_map[fid] = ts_val
+
+        for item in (causal_fb.get("ended") or []):
+            if isinstance(item, dict):
+                fid = str(item.get("flow_instance_id") or "")
+                ts_val = float(item.get("ts") or time.time())
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                fid, ts_val = str(item[0]), float(item[1])
+            else:
+                continue
+            if not fid:
+                continue
+            pend = self._pending_online_decisions.get(fid)
+            if pend is not None:
+                if pend.get("ended_ts") is None:
+                    pend["ended_ts"] = ts_val
+            else:
+                if len(self._early_ended_map) >= 512:
+                    self._early_ended_map.pop(next(iter(self._early_ended_map)))
+                self._early_ended_map[fid] = ts_val
+
+    def _harvest_ready_online_transitions(self, graph_state_gt: dict, now_ts: float):
+        """
+        Đóng vòng nhân quả Pha 2a (WP06 v3):
+        Chỉ chấm reward và nạp vào buffer PPO các luồng ĐÃ ĐƯỢC STEER_COMMITTED (Barrier ACK T11)
+        VÀ vẫn còn sống tối thiểu `online_min_delay_sec` (150ms) sau khi cài luật.
+        Loại bỏ hoàn toàn luồng không vượt Stage 2 Gate và luồng tắt quá sớm (< 150ms).
+        """
+        if not self.online_finetune or not self._pending_online_decisions or not graph_state_gt:
+            return
+        ea_now = graph_state_gt.get("edge_attr") or []
+        ei_now = graph_state_gt.get("edge_index") or [[], []]
+        names_now = graph_state_gt.get("node_names") or []
+        utils_now = graph_state_gt.get("edge_attr_utilization") or [float(e[0]) for e in ea_now]
+        if not utils_now:
+            return
+
+        ready_transitions = []
+        for fid, tr in list(self._pending_online_decisions.items()):
+            t_infer = float(tr.get("ts", 0.0))
+            t_commit = tr.get("committed_ts")
+            t_end = tr.get("ended_ts")
+
+            if self.online_require_commit:
+                if t_commit is None:
+                    # Không bao giờ qua Stage 2 Gate (đã kết thúc hoặc quá hạn chờ 2.0s) -> bỏ qua
+                    if t_end is not None or (now_ts - t_infer) > 2.0:
+                        self._pending_online_decisions.pop(fid, None)
+                        self._online_skipped_unsteered += 1
+                    continue
+                if t_end is not None and (float(t_end) - float(t_commit)) < self.online_min_delay_sec:
+                    # Đã steer nhưng luồng kết thúc trước khi hiệu ứng phản ánh lên telemetry -> bỏ qua
+                    self._pending_online_decisions.pop(fid, None)
+                    self._online_skipped_short += 1
+                    continue
+                dt_act = now_ts - float(t_commit)
+                if dt_act > self.online_max_delay_sec:
+                    self._pending_online_decisions.pop(fid, None)
+                    continue
+                if dt_act < self.online_min_delay_sec:
+                    continue
+                self._pending_online_decisions.pop(fid, None)
+                ready_transitions.append(tr)
+            else:
+                dt_act = now_ts - t_infer
+                if dt_act > self.online_max_delay_sec:
+                    self._pending_online_decisions.pop(fid, None)
+                    continue
+                if dt_act < self.online_min_delay_sec:
+                    continue
+                self._pending_online_decisions.pop(fid, None)
+                ready_transitions.append(tr)
+
+        if not ready_transitions:
+            return
+
+        try:
+            try:
+                from ml_engine.routing.reward_functions import (
+                    compute_multi_objective_reward,
+                    compute_online_r4_surrogate_reward,
+                    compute_online_r5_surrogate_reward,
+                    jains_fairness_index,
+                )
+            except ImportError:
+                from routing.reward_functions import (
+                    compute_multi_objective_reward,
+                    compute_online_r4_surrogate_reward,
+                    compute_online_r5_surrogate_reward,
+                    jains_fairness_index,
+                )
+        except Exception:
+            return
+
+        edge_lookup = {}
+        if names_now and len(ei_now) == 2:
+            for e_i, (u_i, v_i) in enumerate(zip(ei_now[0], ei_now[1])):
+                if e_i < len(ea_now) and 0 <= int(u_i) < len(names_now) and 0 <= int(v_i) < len(names_now):
+                    edge_lookup[(names_now[int(u_i)], names_now[int(v_i)])] = ea_now[e_i]
+
+        rmode = str(getattr(getattr(self.gat_ppo, "hp", None), "reward_mode", "r0")).lower()
+        gamma_cur = float(getattr(getattr(self.gat_ppo, "hp", None), "gamma", 0.70))
+        r4_state = getattr(self.gat_ppo, "reward_state", None)
+        max_u = float(max(utils_now))
+        for tr in ready_transitions:
+            try:
+                if not tr.get("explored", True):
+                    self._online_skipped_idle += 1
+                    continue
+                post_p_utils, post_p_queues, post_p_ecns, post_p_drops, post_p_pressures = [], [], [], [], []
+                post_dead_flags = []
+                for e_name_seq in tr.get("cand_edge_name_paths") or []:
+                    rows_p = [edge_lookup[pair] for pair in e_name_seq if pair in edge_lookup]
+                    if rows_p:
+                        pu = max(float(r[0]) for r in rows_p)
+                        pq = max((float(r[4]) for r in rows_p if len(r) >= 6), default=0.0)
+                        pe = max((float(r[5]) for r in rows_p if len(r) >= 6), default=0.0)
+                        pd_v = max((float(r[2]) for r in rows_p if len(r) >= 3), default=0.0)
+                        is_dead_p = any(float(r[1]) <= 1e-4 for r in rows_p if len(r) >= 2)
+                        post_p_utils.append(pu)
+                        post_p_queues.append(pq)
+                        post_p_ecns.append(pe)
+                        post_p_drops.append(pd_v)
+                        post_dead_flags.append(is_dead_p)
+                        post_p_pressures.append(pu + 0.35 * pq + 0.25 * pe + 0.50 * pd_v)
+
+                # Chỉ đo drop/queue/ECN trên nhánh SỐNG theo tỷ trọng phân bổ để tránh nhánh đứt làm nhiễm CMDP & checkpoint gate
+                alive_idxs = [i for i in range(len(post_p_utils)) if not post_dead_flags[i]]
+                act_raw = tr.get("action")
+                w_act_raw = [max(float(x), 0.0) for x in act_raw] if act_raw is not None else []
+                if alive_idxs:
+                    if len(w_act_raw) == len(post_p_utils):
+                        w_al_sum = sum(w_act_raw[i] for i in alive_idxs)
+                        if w_al_sum > 1e-9:
+                            mean_drop = sum((w_act_raw[i] / w_al_sum) * post_p_drops[i] for i in alive_idxs)
+                        else:
+                            mean_drop = sum(post_p_drops[i] for i in alive_idxs) / float(len(alive_idxs))
+                    else:
+                        mean_drop = sum(post_p_drops[i] for i in alive_idxs) / float(len(alive_idxs))
+                    max_q = float(max(post_p_queues[i] for i in alive_idxs))
+                    max_ecn = float(max(post_p_ecns[i] for i in alive_idxs))
+                else:
+                    mean_drop = float(sum(float(e[2]) for e in ea_now) / max(len(ea_now), 1)) if ea_now else 0.0
+                    max_q = float(max((float(e[4]) for e in ea_now if len(e) >= 6), default=0.0))
+                    max_ecn = float(max((float(e[5]) for e in ea_now if len(e) >= 6), default=0.0))
+
+                pre_pressures = tr.get("cand_pressures") or []
+                pre_alive_p = (
+                    [float(pre_pressures[i]) for i in alive_idxs if i < len(pre_pressures)]
+                    if (pre_pressures and alive_idxs)
+                    else [float(v) for v in pre_pressures]
+                )
+                post_alive_p = [post_p_pressures[i] for i in alive_idxs] if alive_idxs else post_p_pressures
+                max_cand_p = max(max(pre_alive_p, default=0.0), max(post_alive_p, default=0.0))
+                spread_p = (max(pre_alive_p) - min(pre_alive_p)) if len(pre_alive_p) >= 2 else 0.0
+                is_idle_state = (
+                    self.online_min_pressure_gate > 0.0
+                    and max_cand_p < self.online_min_pressure_gate
+                    and spread_p < 0.06
+                    and max_q < 0.05
+                )
+                if is_idle_state:
+                    self._online_skipped_idle += 1
+                    continue
+
+                if rmode in ("r2", "r4", "r5") and post_p_utils:
+                    est_dem = float(tr.get("est_demand_mbps", 5.5))
+                    cand_caps = tr.get("cand_cap_mbps") or [15.0] * len(post_p_utils)
+                    if rmode == "r5":
+                        rew, brk = compute_online_r5_surrogate_reward(
+                            post_path_utils=post_p_utils,
+                            post_path_queues=post_p_queues,
+                            post_path_ecns=post_p_ecns,
+                            action_weights=tr["action"],
+                            drop_rate=mean_drop,
+                            est_demand_mbps=est_dem,
+                            cand_cap_mbps=cand_caps,
+                            path_dead_mask=post_dead_flags or None,
+                            gamma=gamma_cur,
+                            apply_discount_scale=False,
+                        )
+                    else:
+                        rew, brk = compute_online_r4_surrogate_reward(
+                            post_path_utils=post_p_utils,
+                            post_path_queues=post_p_queues,
+                            post_path_ecns=post_p_ecns,
+                            action_weights=tr["action"],
+                            drop_rate=mean_drop,
+                            est_demand_mbps=est_dem,
+                            cand_cap_mbps=cand_caps,
+                            path_dead_mask=post_dead_flags or None,
+                            r4_state=r4_state,
+                            gamma=gamma_cur,
+                            mode=rmode,
+                            apply_discount_scale=False,  # 1-step bandit (done=True): giữ thang r_raw khớp V_offline(s) ~ r_raw
+                        )
+                    j_global = jains_fairness_index(utils_now)
+                    j_local = jains_fairness_index([post_p_utils[i] for i in range(len(post_p_utils)) if not post_dead_flags[i]] or post_p_utils)
+                else:
+                    path_u_peak = max(post_p_utils) if post_p_utils else max_u
+                    tp_proxy = float(max(0.0, 1.0 - max(0.0, path_u_peak - 0.85) - 0.5 * mean_drop))
+                    global_ov_delta = max(0.0, max_u - 0.85) - max(
+                        0.0, float(tr.get("pre_global_max_u", max_u)) - 0.85
+                    )
+                    rew, brk = compute_multi_objective_reward(
+                        tp_proxy,
+                        max_u,
+                        mean_drop,
+                        utils_now,
+                        path_utils=post_p_utils or None,
+                        max_queue_norm=max_q,
+                        max_ecn_norm=max_ecn,
+                        path_queues=post_p_queues or None,
+                        path_ecns=post_p_ecns or None,
+                        action_weights=tr["action"],
+                        global_overload_delta=global_ov_delta,
+                        use_path_local=bool(post_p_utils),
+                        path_dead_mask=post_dead_flags or None,
+                    )
+                    j_global = float(brk.get("jains_global", 1.0))
+                    j_local = float(brk.get("jains_local", 1.0))
+                self._online_causal_accepted += 1
+                self._online_batch_buf.append({
+                    "transition": {
+                        "obs": tr["obs"],
+                        "action": tr["action"],
+                        "raw_u": tr.get("raw_u"),
+                        "log_prob": tr["log_prob"],
+                        "value": tr["value"],
+                        "reward": float(rew),
+                        "done": True,
+                        "terminated": True,
+                    },
+                    "reward": float(rew),
+                    "jains": j_global,
+                    "jains_local": j_local,
+                    "cand_pressure": float(max_cand_p),
+                    "max_util": float(max_u),
+                    "drop_rate": float(mean_drop),
+                    "max_queue_norm": float(max_q),
+                    "max_ecn_norm": float(max_ecn),
+                })
+                if len(self._online_batch_buf) >= self.online_batch_size:
+                    batch_to_send = list(self._online_batch_buf)
+                    self._online_batch_buf.clear()
+                    try:
+                        self._online_train_queue.put_nowait(batch_to_send)
+                    except queue.Full:
+                        pass
+            except Exception:
+                continue
+
+    def _run_gat_ppo_routing(
+        self,
+        five_tuple: dict,
+        graph_state_gt: dict,
+        flow_instance_id: str = "unknown",
+        flow_features: dict = None,
+    ):
         """
         Bước 2 (Giai đoạn 9): Tính toán trọng số phân tải đa đường GAT+PPO và chọn cổng Uplink tối ưu.
-        Hỗ trợ Pha 2a Online Fine-Tuning bất đồng bộ (Mini-batch + Actuation Delay Guard >= 150ms + RCU Weight Swap).
-        Trả về: (path_weights: dict, selected_uplink_port: int, routing_plan: dict | None)
+        Hỗ trợ Pha 2a Causal Online Fine-Tuning bất đồng bộ (STEER_COMMITTED + >=150ms + RCU Weight Swap).
+        Trả về: (path_weights: dict, selected_uplink_port: int, routing_plan: dict | None, cand_diag: dict)
         """
+        src_dpid = int((five_tuple or {}).get("src_dpid") or 0)
+        dst_dpid = int((five_tuple or {}).get("dst_dpid") or 0)
+        if src_dpid > 0 and dst_dpid > 0 and src_dpid == dst_dpid:
+            return {}, 0, None, {}
+
         if self.gat_ppo is not None and graph_state_gt:
             try:
                 # 1. Nạp trọng số mới nhất từ luồng nền OnlineTrainer (Zero-Stall, < 0.05ms)
+                swap_lock = getattr(self, "_swap_lock", None)
+                sd = None
                 if self.online_finetune and self._ready_online_state_dict is not None:
-                    sd = self._ready_online_state_dict
-                    self._ready_online_state_dict = None
+                    if swap_lock is not None:
+                        with swap_lock:
+                            sd = self._ready_online_state_dict
+                            self._ready_online_state_dict = None
+                    else:
+                        sd = self._ready_online_state_dict
+                        self._ready_online_state_dict = None
+                if sd is not None:
                     try:
                         self.gat_ppo.net.load_state_dict(sd)
                         self.gat_ppo.net.eval()
                     except Exception:
                         pass
 
-                # 2. Chấm điểm transition đang chờ với bộ lọc độ trễ phản hồi (Actuation Delay Guard >= 150ms)
+                # 2. Thu hoạch các transition đã xác nhận nhân quả & đủ độ trễ hậu-actuation
                 now_ts = time.time()
-                if self.online_finetune and self._last_online_transition is not None:
-                    dt_act = now_ts - float(self._last_online_transition.get("ts", 0.0))
-                    if dt_act > self.online_max_delay_sec:
-                        # Quá cũ (> 5s): hủy bỏ transition để tránh gán reward sai ngữ cảnh
-                        self._last_online_transition = None
-                    elif dt_act >= self.online_min_delay_sec:
-                        try:
-                            try:
-                                from ml_engine.routing.reward_functions import compute_multi_objective_reward
-                            except ImportError:
-                                from routing.reward_functions import compute_multi_objective_reward
+                if self.online_finetune:
+                    self._harvest_ready_online_transitions(graph_state_gt, now_ts)
 
-                            ea_now = graph_state_gt.get("edge_attr") or []
-                            utils_now = graph_state_gt.get("edge_attr_utilization") or [float(e[0]) for e in ea_now]
-                            if utils_now:
-                                max_u = float(max(utils_now))
-                                mean_drop = float(sum(float(e[2]) for e in ea_now) / max(len(ea_now), 1)) if ea_now else 0.0
-                                max_q = float(max((float(e[4]) for e in ea_now if len(e) >= 6), default=0.0))
-                                max_ecn = float(max((float(e[5]) for e in ea_now if len(e) >= 6), default=0.0))
-                                tp_proxy = float(max(0.0, 1.0 - max(0.0, max_u - 0.85)))
-                                rew, brk = compute_multi_objective_reward(
-                                    tp_proxy,
-                                    max_u,
-                                    mean_drop,
-                                    utils_now,
-                                    max_queue_norm=max_q,
-                                    max_ecn_norm=max_ecn,
-                                )
-                                tr = self._last_online_transition
-                                self._last_online_transition = None
-                                self._online_batch_buf.append({
-                                    "transition": {
-                                        "obs": tr["obs"],
-                                        "action": tr["action"],
-                                        "log_prob": tr["log_prob"],
-                                        "value": tr["value"],
-                                        "reward": float(rew),
-                                        "done": True,
-                                    },
-                                    "reward": float(rew),
-                                    "jains": float(brk.get("jains_global", 1.0)),
-                                    "max_util": float(max_u),
-                                    "drop_rate": float(mean_drop),
-                                    "max_queue_norm": float(max_q),
-                                    "max_ecn_norm": float(max_ecn),
-                                })
-                                if len(self._online_batch_buf) >= self.online_batch_size:
-                                    batch_to_send = list(self._online_batch_buf)
-                                    self._online_batch_buf.clear()
-                                    try:
-                                        self._online_train_queue.put_nowait(batch_to_send)
-                                    except queue.Full:
-                                        pass
-                        except Exception:
-                            self._last_online_transition = None
-
-                # 3. Suy luận quyết định hiện tại (nhiễu khám phá có chặn <= 4% khi bật Online Fine-Tuning)
+                # 3. Suy luận quyết định hiện tại (Actor-only hot-path, thám hiểm sigma_cap <= 0.08 khi có áp suất)
+                exp_min_p = 0.0 if self.online_min_pressure_gate <= 0.0 else min(0.12, self.online_min_pressure_gate * 0.7)
                 path_weights, uplink_port, meta = self.gat_ppo.infer_path_weights(
                     graph_state_gt,
                     five_tuple,
                     return_meta=self.online_finetune,
-                    explore_noise=0.04 if self.online_finetune else 0.0,
+                    explore_noise=0.08 if self.online_finetune else 0.0,
+                    online_sigma_cap=0.08,
+                    explore_min_pressure=exp_min_p,
                 )
                 if path_weights and uplink_port:
-                    if self.online_finetune and self._last_online_transition is None and meta and "obs" in meta:
-                        meta["ts"] = now_ts
-                        self._last_online_transition = meta
+                    if self.online_finetune and meta and "obs" in meta:
+                        if not meta.get("explored", True):
+                            self._online_skipped_idle += 1
+                        else:
+                            fid_str = str(flow_instance_id or f"anon_{int(now_ts*1e6)}")
+                            ff = flow_features or {}
+                            raw_bps = max(
+                                float(ff.get("tail_byte_rate", 0.0) or 0.0),
+                                float(ff.get("byte_rate", 0.0) or 0.0),
+                                float(ff.get("Sload", 0.0) or 0.0) + float(ff.get("Dload", 0.0) or 0.0),
+                            ) * 8.0
+                            meta["est_demand_mbps"] = max(0.5, min(raw_bps / 1e6, 12.0)) if raw_bps > 0.0 else 5.5
+                            meta["ts"] = now_ts
+                            meta["committed_ts"] = self._early_committed_map.pop(fid_str, None)
+                            meta["ended_ts"] = self._early_ended_map.pop(fid_str, None)
+                            if len(self._pending_online_decisions) >= 256:
+                                self._pending_online_decisions.pop(next(iter(self._pending_online_decisions)))
+                            self._pending_online_decisions[fid_str] = meta
                     routing_plan = (meta or {}).get("routing_plan")
-                    return path_weights, int(uplink_port), routing_plan
+                    cand_diag = {
+                        "cand_max_queue_norm": (meta or {}).get("cand_max_queue_norm", 0.0),
+                        "cand_max_ecn_norm": (meta or {}).get("cand_max_ecn_norm", 0.0),
+                        "cand_util_spread": (meta or {}).get("cand_util_spread", 0.0),
+                        "best_cand_pressure": (meta or {}).get("best_cand_pressure", 0.0),
+                        "worst_cand_pressure": (meta or {}).get("worst_cand_pressure", 0.0),
+                        "weighted_chosen_pressure": (meta or {}).get("weighted_chosen_pressure", 0.0),
+                        "uniform_pressure": (meta or {}).get("uniform_pressure", 0.0),
+                        "picked_best_path": (meta or {}).get("picked_best_path", 1),
+                    }
+                    return path_weights, int(uplink_port), routing_plan, cand_diag
+                # Nếu build_live_obs trả None do Intra-Rack (src==dst) -> không rơi về fallback giả
+                return {}, 0, None, {}
             except Exception as e:
                 print(f"[!] Lỗi suy luận GAT+PPO ({e}), chuyển sang Heuristic Fallback.")
 
@@ -496,17 +874,27 @@ class DistributedAiInferenceServer:
 
         path_weights = {"path_c1": w1, "path_c2": w2}
         selected_uplink_port = 1 if w1 >= w2 else 2
-        return path_weights, selected_uplink_port, None
+        return path_weights, selected_uplink_port, None, {}
 
     def process_single_request(self, req: dict) -> dict:
-        """Xử lý 1 gói EARLY_FLOW_INFER_REQ, bấm giờ dt_cls & dt_gat_ppo và trả về STEER_DECISION_REP."""
+        """Xử lý 1 gói EARLY_FLOW_INFER_REQ / CAUSAL_FEEDBACK_SYNC và trả về phản hồi tương ứng."""
+        # 0. Tiếp nhận phản hồi nhân quả piggyback (STEER_COMMITTED & FLOW_ENDED) từ Management Plane
+        causal_fb = req.get("causal_feedback")
+        if causal_fb:
+            self._ingest_causal_feedback(causal_fb)
+
+        if req.get("msg_type") == "CAUSAL_FEEDBACK_SYNC":
+            if self.online_finetune and req.get("graph_state_gt"):
+                self._harvest_ready_online_transitions(req.get("graph_state_gt"), time.time())
+            return {"msg_type": "CAUSAL_FEEDBACK_ACK", "ok": True}
+
         flow_features = req.get("flow_features_10", {})
         five_tuple = req.get("five_tuple", {})
         graph_state = req.get("graph_state_gt", {})
         skip_classifier = bool(req.get("skip_classifier", False))
+        flow_instance_id = str(req.get("flow_instance_id", "unknown"))
 
         # 1. Bấm giờ Giai đoạn 8: Phân loại Luồng Voi (dt_cls)
-        # Nếu yêu cầu từ Lớp 2 (Hậu kiểm Switch OVS đã xác nhận >= 48KB/64KB là Voi thực tế) -> Bỏ qua Bước 1
         if skip_classifier:
             is_elephant = 1
             ele_prob = 1.0
@@ -516,22 +904,59 @@ class DistributedAiInferenceServer:
             is_elephant, ele_prob = self._run_elephant_classifier(flow_features)
             dt_cls = time.perf_counter() - t_cls_start
 
+        # Xác định chiều mang tải thực tế (Client-Push: forward vs Client-Pull: reverse Server->Client)
+        sb_f = float(flow_features.get("sbytes", 0.0) or 0.0)
+        db_f = float(flow_features.get("dbytes", 0.0) or 0.0)
+        sl_f = float(flow_features.get("Sload", 0.0) or 0.0)
+        dl_f = float(flow_features.get("Dload", 0.0) or 0.0)
+        is_pull_heavy = (db_f > sb_f * 2.0 and db_f >= 1024.0) or (dl_f > sl_f * 2.0 and db_f >= 512.0)
+        steer_direction = "reverse" if is_pull_heavy else "forward"
+
+        # Kiểm tra Intra-Rack 1-hop (cùng Access switch) để không điều hướng giả
+        src_dpid_i = int((five_tuple or {}).get("src_dpid") or 0)
+        dst_dpid_i = int((five_tuple or {}).get("dst_dpid") or 0)
+        is_intra_rack = src_dpid_i > 0 and dst_dpid_i > 0 and src_dpid_i == dst_dpid_i
+
         # 2. Bấm giờ Giai đoạn 9: Suy luận đường đi GAT+PPO (dt_gat_ppo)
         t_drl_start = time.perf_counter()
-        if is_elephant == 1:
-            path_weights, uplink_port, routing_plan = self._run_gat_ppo_routing(five_tuple, graph_state)
+        cand_diag = {}
+        if is_elephant == 1 and not is_intra_rack:
+            if steer_direction == "reverse":
+                routing_ft = {
+                    "src_dpid": five_tuple.get("dst_dpid"),
+                    "dst_dpid": five_tuple.get("src_dpid"),
+                    "src_ip": five_tuple.get("dst_ip"),
+                    "dst_ip": five_tuple.get("src_ip"),
+                    "src_port": five_tuple.get("dst_port"),
+                    "dst_port": five_tuple.get("src_port"),
+                    "proto": five_tuple.get("proto", 6),
+                }
+            else:
+                routing_ft = five_tuple
+            path_weights, uplink_port, routing_plan, cand_diag = self._run_gat_ppo_routing(
+                routing_ft, graph_state, flow_instance_id=flow_instance_id, flow_features=flow_features
+            )
+            if not path_weights or int(uplink_port or 0) <= 0:
+                is_intra_rack = True
         else:
             path_weights, uplink_port, routing_plan = {}, 0, None
         dt_gat_ppo = time.perf_counter() - t_drl_start
 
         self.total_requests += 1
-        if is_elephant == 1:
+        if is_elephant == 1 and not is_intra_rack:
             self.total_elephants += 1
 
+        effective_is_ele = int(is_elephant == 1 and not is_intra_rack)
+        action_type = (
+            "STEER_PROXY_MULTIPATH"
+            if effective_is_ele == 1
+            else ("LOCAL_INTRA_RACK" if (is_elephant == 1 and is_intra_rack) else "KEEP_ECMP")
+        )
         ai_decision = {
-            "is_elephant": int(is_elephant),
+            "is_elephant": effective_is_ele,
             "elephant_prob": float(ele_prob),
-            "action_type": "STEER_PROXY_MULTIPATH" if is_elephant else "KEEP_ECMP",
+            "action_type": action_type,
+            "steer_direction": steer_direction,
             "path_weights": path_weights,
             "selected_uplink_port": int(uplink_port),
         }
@@ -539,12 +964,12 @@ class DistributedAiInferenceServer:
             ai_decision["uplink_neighbor_weights"] = routing_plan.get("uplink_neighbor_weights", {})
             ai_decision["explicit_paths"] = routing_plan.get("explicit_paths", [])
 
-        if self.decision_log_path:
+        if self.decision_log_path and not is_intra_rack:
             self._buffer_decision_log(
                 req=req,
                 five_tuple=five_tuple,
                 graph_state=graph_state,
-                is_elephant=is_elephant,
+                is_elephant=effective_is_ele,
                 ele_prob=ele_prob,
                 action_type=ai_decision["action_type"],
                 path_weights=path_weights,
@@ -552,12 +977,14 @@ class DistributedAiInferenceServer:
                 routing_plan=routing_plan,
                 dt_cls=dt_cls,
                 dt_gat_ppo=dt_gat_ppo,
+                cand_diag=cand_diag,
+                steer_direction=steer_direction,
             )
 
         # 3. Đóng gói phản hồi kèm nguyên vẹn bì thư timestamps_envelope của Máy A
         return {
             "msg_type": "STEER_DECISION_REP",
-            "flow_instance_id": req.get("flow_instance_id", "unknown"),
+            "flow_instance_id": flow_instance_id,
             "five_tuple": five_tuple,
             "ai_decision": ai_decision,
             "ai_stopwatch_sec": {
@@ -581,6 +1008,8 @@ class DistributedAiInferenceServer:
         routing_plan,
         dt_cls,
         dt_gat_ppo,
+        cand_diag=None,
+        steer_direction="forward",
     ):
         """Ghi đệm siêu nhẹ quyết định LightGBM & GAT+PPO ra CSV (không làm chậm hot-path)."""
         w_vals = sorted([float(v) for v in (path_weights or {}).values()], reverse=True)
@@ -590,6 +1019,15 @@ class DistributedAiInferenceServer:
         ea = (graph_state or {}).get("edge_attr") or []
         max_q = round(max((float(e[4]) for e in ea if len(e) >= 6), default=0.0), 4)
         max_ecn = round(max((float(e[5]) for e in ea if len(e) >= 6), default=0.0), 4)
+        cd = cand_diag or {}
+        cand_q = round(float(cd.get("cand_max_queue_norm", 0.0)), 4)
+        cand_ecn = round(float(cd.get("cand_max_ecn_norm", 0.0)), 4)
+        cand_u_spread = round(float(cd.get("cand_util_spread", 0.0)), 4)
+        best_p = round(float(cd.get("best_cand_pressure", 0.0)), 4)
+        worst_p = round(float(cd.get("worst_cand_pressure", 0.0)), 4)
+        chosen_p = round(float(cd.get("weighted_chosen_pressure", 0.0)), 4)
+        uni_p = round(float(cd.get("uniform_pressure", 0.0)), 4)
+        picked_best = int(cd.get("picked_best_path", 1))
 
         exp_paths = (routing_plan or {}).get("explicit_paths") or []
         path_sum = " | ".join(
@@ -623,6 +1061,15 @@ class DistributedAiInferenceServer:
             path_sum,
             round(float(dt_cls) * 1000.0, 4),
             round(float(dt_gat_ppo) * 1000.0, 4),
+            cand_q,
+            cand_ecn,
+            cand_u_spread,
+            str(steer_direction),
+            best_p,
+            worst_p,
+            chosen_p,
+            uni_p,
+            picked_best,
         ])
         now = time.time()
         if len(self._decision_log_buf) >= 10 or (now - self._last_decision_flush_ts) >= 2.0:
@@ -638,6 +1085,9 @@ class DistributedAiInferenceServer:
             "selected_uplink_port", "top_weight", "secondary_weight",
             "max_queue_norm", "max_ecn_norm", "explicit_paths_summary",
             "dt_cls_ms", "dt_gat_ppo_ms",
+            "cand_max_queue_norm", "cand_max_ecn_norm", "cand_util_spread", "steer_direction",
+            "best_cand_pressure", "worst_cand_pressure", "weighted_chosen_pressure",
+            "uniform_pressure", "picked_best_path",
         ]
         try:
             log_dir = os.path.dirname(os.path.abspath(self.decision_log_path))
@@ -725,6 +1175,9 @@ def main():
     parser.add_argument("--online-batch-size", type=int, default=16, help="Số luồng Voi gom thành 1 Mini-batch PPO online (mặc định: 16)")
     parser.add_argument("--online-min-delay-ms", type=float, default=150.0, help="Ngưỡng chờ tối thiểu (ms) để Telemetry phản ánh FlowMod trước khi chấm reward")
     parser.add_argument("--online-max-delay-sec", type=float, default=5.0, help="Ngưỡng tối đa (giây) để hủy transition quá cũ")
+    parser.add_argument("--online-min-pressure-gate", type=float, default=0.18, help="Ngưỡng áp suất tối thiểu trên nhánh ứng viên để thu nhận mẫu Online FT (tránh học khi mạng rỗi)")
+    parser.add_argument("--online-min-ckpt-updates", type=int, default=5, help="Số batch tối thiểu có tải trước khi cho phép lưu online_finetuned_gat_ppo.pt")
+    parser.add_argument("--no-online-require-commit", action="store_true", help="Tắt cổng xác nhận STEER_COMMITTED (chỉ dùng cho bài test replay cũ)")
     parser.add_argument(
         "--online-history-log",
         default=os.path.join(repo_root, "results", "online_finetune_history.csv"),
@@ -764,6 +1217,9 @@ def main():
         online_max_delay_sec=args.online_max_delay_sec,
         online_history_path=(args.online_history_log or None) if args.online_finetune else None,
         online_checkpoint_path=(args.online_checkpoint_out or None) if args.online_finetune else None,
+        online_min_pressure_gate=args.online_min_pressure_gate,
+        online_min_ckpt_updates=args.online_min_ckpt_updates,
+        online_require_commit=not args.no_online_require_commit,
     )
     try:
         server.serve_forever()
@@ -771,7 +1227,9 @@ def main():
         print(
             f"\n[+] Đã dừng AI Inference Server. Tổng số luồng đã suy luận: "
             f"{server.total_requests} (Luồng Voi: {server.total_elephants}, "
-            f"Online PPO batches: {server._online_ft_steps}, Best Ckpts saved: {server._online_saved_count})."
+            f"Online PPO batches: {server._online_ft_steps}, Best Ckpts saved: {server._online_saved_count}, "
+            f"Causal accepted: {server._online_causal_accepted}, "
+            f"Skipped unsteered/short/idle: {server._online_skipped_unsteered}/{server._online_skipped_short}/{server._online_skipped_idle})."
         )
     finally:
         server.stop_online_trainer(flush_partial=True)

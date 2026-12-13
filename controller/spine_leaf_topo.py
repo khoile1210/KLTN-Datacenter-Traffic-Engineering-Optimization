@@ -288,9 +288,49 @@ def build_docker_dcn():
     for sw in core_switches + agg_switches + access_switches:
         sw.start([c0])
 
-    # Thiết lập default route cho container Internet
+    # Thiết lập default route và cấu hình dual-homing (c1 + c2) cho container Internet
     inet_gw_dev = INET_NODE.get("default_gw_dev", "inet-eth0")
     inet_host.cmd(f"ip route add default dev {inet_gw_dev}")
+    inet_ifnames = []
+    for intf in inet_host.intfList():
+        if intf.name != "lo":
+            inet_ifnames.append(intf.name)
+            if intf.name != inet_gw_dev:
+                # Phải down interface trước khi đổi MAC trong Linux kernel (tránh RTNETLINK Device or resource busy)
+                inet_host.cmd(
+                    f"ip link set dev {intf.name} down && "
+                    f"ip link set dev {intf.name} address {INET_NODE['mac']} && "
+                    f"ip link set dev {intf.name} up"
+                )
+    # Tắt rp_filter từ Root Host qua ip netns exec (Docker mount /proc/sys read-only bên trong container)
+    sysctl_args = [
+        "net.ipv4.conf.all.rp_filter=0",
+        "net.ipv4.conf.default.rp_filter=0",
+    ] + [f"net.ipv4.conf.{ifn}.rp_filter=0" for ifn in inet_ifnames]
+    try:
+        inet_pid = subprocess.check_output(
+            ["docker", "inspect", "-f", "{{.State.Pid}}", f"mn.{INET_NODE['name']}"],
+            stderr=subprocess.DEVNULL,
+        ).decode().strip()
+        if inet_pid.isdigit() and int(inet_pid) > 0:
+            os.makedirs("/var/run/netns", exist_ok=True)
+            ns_name = f"mn_{INET_NODE['name']}_{inet_pid}"
+            ns_link = f"/var/run/netns/{ns_name}"
+            if os.path.lexists(ns_link):
+                os.unlink(ns_link)
+            os.symlink(f"/proc/{inet_pid}/ns/net", ns_link)
+            try:
+                subprocess.run(
+                    ["ip", "netns", "exec", ns_name, "sysctl", "-w", *sysctl_args],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            finally:
+                if os.path.lexists(ns_link):
+                    os.unlink(ns_link)
+    except Exception:
+        inet_host.cmd("sysctl -w " + " ".join(sysctl_args) + " >/dev/null 2>&1")
 
     # Bước 5.1: Thiết lập cổng nội bộ NFV Proxy ({sw_name}-proxy-int) trên Access Leaf Switches
     proxy_ifaces = []

@@ -56,27 +56,33 @@ class NfvProxyDaemon:
         cell_size_bytes: int = 65536,
         reorder_timeout_ms: float = 4.0,
         stats_output: Optional[str] = None,
+        idle_ttl_sec: float = 65.0,
     ):
         self.interfaces = list(interfaces)
         self.ctrl_host = ctrl_host
         self.ctrl_port = int(ctrl_port)
         self.stats_output = stats_output
+        self.idle_ttl_sec = max(float(idle_ttl_sec), 1.0)
         self.running = True
 
         self.slicer = IngressFlowcellSlicer(cell_size_bytes=cell_size_bytes)
         self.reassembler = EgressSlidingReassembler(reorder_timeout_sec=reorder_timeout_ms / 1000.0)
         # Bảng định danh vai trò gói tại từng DPID: (dpid, flow_key) -> ("INGRESS" | "EGRESS")
         self.flow_roles: Dict[Tuple[int, Tuple[str, str, int, int, int]], str] = {}
+        self.flow_last_seen: Dict[Tuple[int, Tuple[str, str, int, int, int]], float] = {}
         self.egress_flow_iface: Dict[Tuple[str, str, int, int, int], str] = {}
+        self.unregistered_drops: int = 0
+        self.flows_evicted_ttl: int = 0
 
         self.selector = selectors.DefaultSelector() if hasattr(selectors, "DefaultSelector") else None
         self.raw_sockets: Dict[str, socket.socket] = {}
         self.ctrl_sock: Optional[socket.socket] = None
 
-    def handle_control_message(self, payload: dict):
+    def handle_control_message(self, payload: dict, now_ts: Optional[float] = None):
         """Xử lý lệnh UPSERT_FLOW / DELETE_FLOW gửi từ controller.py qua UDP :6656."""
         if not isinstance(payload, dict):
             return
+        ts = time.time() if now_ts is None else float(now_ts)
         cmd = str(payload.get("cmd", "")).upper()
         ft = payload.get("five_tuple") or {}
         src_ip = ft.get("src_ip")
@@ -97,8 +103,14 @@ class NfvProxyDaemon:
             self.egress_flow_iface.pop(fk, None)
             if src_dpid > 0:
                 self.flow_roles.pop((src_dpid, fk), None)
+                self.flow_last_seen.pop((src_dpid, fk), None)
             if dst_dpid > 0:
                 self.flow_roles.pop((dst_dpid, fk), None)
+                self.flow_last_seen.pop((dst_dpid, fk), None)
+            if src_dpid <= 0 and dst_dpid <= 0:
+                for rk in [k for k in self.flow_roles if k[1] == fk]:
+                    self.flow_roles.pop(rk, None)
+                    self.flow_last_seen.pop(rk, None)
             return
 
         raw_weights = payload.get("uplink_weights") or {}
@@ -107,17 +119,46 @@ class NfvProxyDaemon:
 
         if src_dpid > 0:
             self.flow_roles[(src_dpid, fk)] = "INGRESS"
+            self.flow_last_seen[(src_dpid, fk)] = ts
             if port_weights:
-                self.slicer.upsert_flow_weights(fk, port_weights)
+                self.slicer.upsert_flow_weights(fk, port_weights, now_ts=ts)
         if dst_dpid > 0 and dst_host_port > 0:
             self.flow_roles[(dst_dpid, fk)] = "EGRESS"
-            self.reassembler.register_flow(fk, dst_host_port)
+            self.flow_last_seen[(dst_dpid, fk)] = ts
+            self.reassembler.register_flow(fk, dst_host_port, now_ts=ts)
             for iface in self.interfaces:
                 if _extract_dpid_from_iface(iface, -1) == dst_dpid:
                     self.egress_flow_iface[fk] = iface
                     break
 
-    def process_raw_frame(self, dpid: int, frame: bytes) -> List[bytes]:
+    def sweep_idle_flows(self, now_ts: Optional[float] = None) -> int:
+        """Quét dọn các luồng hết hạn idle_ttl_sec (mặc định 65s) trên cả flow_roles, slicer và reassembler."""
+        ts = time.time() if now_ts is None else float(now_ts)
+        ttl = self.idle_ttl_sec
+        stale_role_keys = [
+            rk for rk in list(self.flow_roles.keys())
+            if (ts - float(self.flow_last_seen.get(rk, 0.0))) >= ttl
+        ]
+        evicted_fks = set()
+        for rk in stale_role_keys:
+            self.flow_roles.pop(rk, None)
+            self.flow_last_seen.pop(rk, None)
+            evicted_fks.add(rk[1])
+
+        active_fks = {rk[1] for rk in self.flow_roles.keys()}
+        for fk in evicted_fks:
+            if fk not in active_fks:
+                self.egress_flow_iface.pop(fk, None)
+                self.slicer.remove_flow(fk)
+                self.reassembler.remove_flow(fk)
+
+        self.slicer.evict_idle_flows(ttl, now_ts=ts)
+        self.reassembler.evict_idle_flows(ttl, now_ts=ts)
+        if stale_role_keys:
+            self.flows_evicted_ttl += len(stale_role_keys)
+        return len(stale_role_keys)
+
+    def process_raw_frame(self, dpid: int, frame: bytes, now_ts: Optional[float] = None) -> List[bytes]:
         """Xử lý thuần túy một frame nhận từ cổng proxy-int của switch dpid (không phụ thuộc socket)."""
         pkt = parse_ethernet_frame(frame)
         if pkt is None:
@@ -126,11 +167,19 @@ class NfvProxyDaemon:
         if pkt.vlan_id is not None and pkt.vlan_id >= INGRESS_VLAN_BASE:
             return []
 
-        role = self.flow_roles.get((dpid, pkt.flow_key))
+        ts = time.time() if now_ts is None else float(now_ts)
+        role_key = (dpid, pkt.flow_key)
+        role = self.flow_roles.get(role_key)
         if role == "EGRESS":
-            return self.reassembler.process_packet(pkt)
-        res = self.slicer.process_packet(pkt)
-        return [res[0]] if res is not None else []
+            self.flow_last_seen[role_key] = ts
+            return self.reassembler.process_packet(pkt, now_ts=ts)
+        if role == "INGRESS":
+            self.flow_last_seen[role_key] = ts
+            res = self.slicer.process_packet(pkt, now_ts=ts)
+            return [res[0]] if res is not None else []
+        # Phòng vệ chống bounce-back loop (P0.2.2): không gán bừa INGRESS VLAN khi role chưa đăng ký
+        self.unregistered_drops += 1
+        return []
 
     def _bind_sockets(self):
         if not hasattr(socket, "AF_PACKET"):
@@ -165,6 +214,8 @@ class NfvProxyDaemon:
         self._bind_sockets()
         print(f"[NFV-PROXY] Đã sẵn sàng trên {len(self.interfaces)} cổng: {self.interfaces} | UDP Control :{self.ctrl_port}")
         last_stat_ts = time.time()
+        last_timeout_tick = last_stat_ts
+        last_sweep_ts = last_stat_ts
         try:
             while self.running:
                 events = self.selector.select(timeout=0.001)
@@ -194,9 +245,15 @@ class NfvProxyDaemon:
                             except Exception:
                                 pass
 
-                self._flush_timeouts()
-
                 now_ts = time.time()
+                if (now_ts - last_timeout_tick) >= 0.001:
+                    last_timeout_tick = now_ts
+                    self._flush_timeouts()
+
+                if (now_ts - last_sweep_ts) >= 5.0:
+                    last_sweep_ts = now_ts
+                    self.sweep_idle_flows(now_ts=now_ts)
+
                 if self.stats_output and (now_ts - last_stat_ts) >= 2.0:
                     last_stat_ts = now_ts
                     self.dump_stats()
@@ -218,6 +275,8 @@ class NfvProxyDaemon:
             "slicer": dict(self.slicer.stats),
             "reassembler": dict(self.reassembler.stats),
             "active_flows": len(self.flow_roles),
+            "unregistered_drops": int(self.unregistered_drops),
+            "flows_evicted_ttl": int(self.flows_evicted_ttl),
         }
         try:
             with open(self.stats_output, "w", encoding="utf-8") as f:
@@ -253,6 +312,7 @@ def main():
     parser.add_argument("--ctrl-port", type=int, default=6656)
     parser.add_argument("--cell-size", type=int, default=65536)
     parser.add_argument("--reorder-timeout-ms", type=float, default=4.0)
+    parser.add_argument("--idle-ttl-sec", type=float, default=65.0)
     parser.add_argument("--stats-output", default="results/nfv_proxy_stats.json")
     args = parser.parse_args()
 
@@ -270,6 +330,7 @@ def main():
         cell_size_bytes=args.cell_size,
         reorder_timeout_ms=args.reorder_timeout_ms,
         stats_output=args.stats_output,
+        idle_ttl_sec=args.idle_ttl_sec,
     )
 
     def _sig_handler(_signum, _frame):

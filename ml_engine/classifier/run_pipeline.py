@@ -227,7 +227,7 @@ def generate_cross_experiment_master_report(
         p_name = item["profile_name"]
         p_id = item["param_id"]
 
-        # 1. Đọc kết quả train của XGBoost
+        # 1. Đọc kết quả train và eval của XGBoost
         xgb_train_json = os.path.join(p_dir, "xgboost_train_result.json")
         xgb_train = {}
         if os.path.isfile(xgb_train_json):
@@ -236,14 +236,30 @@ def generate_cross_experiment_master_report(
                     xgb_train = json.load(f)
             except Exception:
                 pass
+        xgb_eval_json = os.path.join(p_dir, "xgboost_evaluation_result.json")
+        xgb_eval = {}
+        if os.path.isfile(xgb_eval_json):
+            try:
+                with open(xgb_eval_json, "r", encoding="utf-8") as f:
+                    xgb_eval = json.load(f)
+            except Exception:
+                pass
 
-        # 2. Đọc kết quả train của LightGBM
+        # 2. Đọc kết quả train và eval của LightGBM
         lgb_train_json = os.path.join(p_dir, "lightgbm_train_result.json")
         lgb_train = {}
         if os.path.isfile(lgb_train_json):
             try:
                 with open(lgb_train_json, "r", encoding="utf-8") as f:
                     lgb_train = json.load(f)
+            except Exception:
+                pass
+        lgb_eval_json = os.path.join(p_dir, "lightgbm_evaluation_result.json")
+        lgb_eval = {}
+        if os.path.isfile(lgb_eval_json):
+            try:
+                with open(lgb_eval_json, "r", encoding="utf-8") as f:
+                    lgb_eval = json.load(f)
             except Exception:
                 pass
 
@@ -269,6 +285,7 @@ def generate_cross_experiment_master_report(
 
         for m_type in ["XGBoost", "LightGBM"]:
             tr_info = xgb_train if m_type == "XGBoost" else lgb_train
+            tr_eval = xgb_eval if m_type == "XGBoost" else lgb_eval
             idx_model = 0 if m_type == "XGBoost" else 1
             
             def get_m(k_primary, k_alt=None):
@@ -278,6 +295,11 @@ def generate_cross_experiment_master_report(
                 return parse_val(pair[idx_model]) if pair else 0.0
 
             rec_pct = get_m("Elephant Recall (%)")
+            pull_rec_pct = float(tr_eval.get("pull_recall_pct", rec_pct))
+            push_rec_pct = float(tr_eval.get("push_recall_pct", rec_pct))
+            udp_rec_pct = float(tr_eval.get("udp_recall_pct", 0.0))
+            ele_f1_pct = float(tr_eval.get("elephant_f1_pct", get_m("Elephant F1-Score (%)")))
+            ece_val = float(tr_eval.get("ece", get_m("Calibration ECE")))
             prec_pct = get_m("Mice Precision (%)")
             ele_prec_pct = get_m("Elephant Precision (%)")
             opt_tau = get_m("Ngưỡng Quyết định Tối ưu (tau*)")
@@ -286,6 +308,8 @@ def generate_cross_experiment_master_report(
             roc_auc = get_m("ROC-AUC Score", "ROC-AUC")
             pr_auc = get_m("PR-AUC (Average Precision)", "PR-AUC")
             lat_mean = get_m("Mean Inference Latency (us)", "Inference Latency Mean (µs)")
+            c_api_mean = float((tr_eval.get("latency_us") or {}).get("c_api_mean_us", lat_mean))
+            n_feats = int(tr_eval.get("num_features", tr_info.get("num_features", 25)))
             lat_std = get_m("Std Inference Latency (us)")
             lat_min = get_m("Min Inference Latency (us)")
             lat_max = get_m("Max Inference Latency (us)")
@@ -296,8 +320,19 @@ def generate_cross_experiment_master_report(
             size_kb = float(tr_info.get("model_size_kb", get_m("Model File Size (KB)", "Dung lượng Model (KB)")))
             dur_sec = float(tr_info.get("train_duration_sec", get_m("Train Duration (sec)")))
 
-            # Công thức chấm điểm tổng hợp (ưu tiên Recall Voi, ROC-AUC và độ trễ thấp)
-            score = (roc_auc * 40.0) + (rec_pct * 0.4) + (1000.0 / max(lat_mean, 1.0)) * 5.0
+            # Công thức chấm điểm tổng hợp (cân bằng PR-AUC, Elephant F1, Pull/UDP Recall, độ trễ C-API & Occam parsimony)
+            lat_bonus = min((1000.0 / max(c_api_mean, 1.0)) * 0.05, 5.0)
+            pull_pen = 5.0 * max(0.0, 98.5 - pull_rec_pct)
+            parsimony_pen = 0.08 * float(n_feats)
+            score = (
+                (pr_auc * 35.0)
+                + (ele_f1_pct * 0.45)
+                + (pull_rec_pct * 0.25)
+                + (udp_rec_pct * 0.15)
+                + lat_bonus
+                - pull_pen
+                - parsimony_pen
+            )
             model_pkl_path = os.path.join(p_dir, f"{'xgboost' if m_type == 'XGBoost' else 'lightgbm'}_model.pkl")
 
             if score > highest_score and os.path.isfile(model_pkl_path):
@@ -307,16 +342,27 @@ def generate_cross_experiment_master_report(
                     "profile_name": p_name,
                     "param_id": p_id,
                     "model_path": model_pkl_path,
+                    "num_features": n_feats,
                     "recall": rec_pct,
+                    "pull_recall": pull_rec_pct,
+                    "udp_recall": udp_rec_pct,
+                    "ele_f1": ele_f1_pct,
                     "latency": lat_mean,
+                    "c_api_latency": c_api_mean,
                     "score": score,
                 }
 
             records.append({
                 "Profile_ID": p_name,
                 "Param_Set_ID": p_id,
+                "Num_Features": n_feats,
                 "Model_Type": m_type,
                 "Elephant_Recall_Pct": rec_pct,
+                "Elephant_F1_Pct": ele_f1_pct,
+                "Pull_Recall_Pct": pull_rec_pct,
+                "Push_Recall_Pct": push_rec_pct,
+                "UDP_Recall_Pct": udp_rec_pct,
+                "Calibration_ECE": ece_val,
                 "Elephant_Precision_Pct": ele_prec_pct,
                 "Mice_Precision_Pct": prec_pct,
                 "Optimal_Tau": opt_tau,
@@ -324,6 +370,7 @@ def generate_cross_experiment_master_report(
                 "Macro_F1_Pct": f1_pct,
                 "ROC_AUC": roc_auc,
                 "PR_AUC": pr_auc,
+                "C_API_Mean_us": c_api_mean,
                 "Latency_Mean_us": lat_mean,
                 "Latency_Std_us": lat_std,
                 "Latency_Min_us": lat_min,
@@ -372,20 +419,22 @@ def generate_cross_experiment_master_report(
         f.write(f"- **Thư mục lưu trữ Batch:** `{batch_dir}`\n")
         if best_candidate:
             f.write(
-                f"- **MÔ HÌNH VÔ ĐỊCH TOÀN BATCH:** **{best_candidate['model_name']}** (Cấu hình: `{best_candidate['profile_name']}`)\n"
+                f"- **MÔ HÌNH VÔ ĐỊCH TOÀN BATCH:** **{best_candidate['model_name']}** "
+                f"(Cấu hình: `{best_candidate['profile_name']}`, `{best_candidate.get('num_features', '?')}f`)\n"
                 f"  - **Elephant Recall:** `{best_candidate['recall']:.2f}%`\n"
-                f"  - **Inference Latency Mean:** `{best_candidate['latency']:.2f} µs`\n\n"
+                f"  - **C-API Latency Mean:** `{best_candidate.get('c_api_latency', best_candidate['latency']):.2f} µs` "
+                f"(Sklearn DataFrame: `{best_candidate['latency']:.2f} µs`)\n\n"
             )
 
         f.write("## 1. Bảng Tổng Hợp Đối Chuẩn Đa Chiều Giữa Các Cấu Hình\n\n")
-        f.write("| Profile | Thuật toán | Voi Recall (%) | Voi Prec (%) | Chuột Prec (%) | Ngưỡng tau* | ROC-AUC | Trễ TB (µs) | Tối ưu Pareto |\n")
-        f.write("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n")
+        f.write("| Profile | Features | Thuật toán | Voi F1 (%) | Voi Recall (%) | Pull Rec (%) | UDP Rec (%) | PR-AUC | ECE | C-API (µs) | Sklearn (µs) | Tối ưu Pareto |\n")
+        f.write("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n")
         for _, r in df_master.iterrows():
             pareto_badge = f"**{r['Pareto_Optimal']}**" if r["Pareto_Optimal"] == "★ Pareto" else r["Pareto_Optimal"]
             f.write(
-                f"| `{r['Profile_ID']}` | **{r['Model_Type']}** | {r['Elephant_Recall_Pct']:.2f}% | "
-                f"{r.get('Elephant_Precision_Pct', 0.0):.2f}% | {r['Mice_Precision_Pct']:.2f}% | "
-                f"{r.get('Optimal_Tau', 0.5):.2f} | {r['ROC_AUC']:.4f} | "
+                f"| `{r['Profile_ID']}` | {int(r.get('Num_Features', 0))}f | **{r['Model_Type']}** | {r.get('Elephant_F1_Pct', 0.0):.2f}% | {r['Elephant_Recall_Pct']:.2f}% | "
+                f"{r.get('Pull_Recall_Pct', 0.0):.2f}% | {r.get('UDP_Recall_Pct', 0.0):.2f}% | "
+                f"{r['PR_AUC']:.4f} | {r.get('Calibration_ECE', 0.0):.4f} | {r.get('C_API_Mean_us', 0.0):.2f} | "
                 f"{r['Latency_Mean_us']:.2f} | {pareto_badge} |\n"
             )
 
@@ -438,7 +487,7 @@ def main():
         found_files = sorted([
             os.path.join(PARAMS_DIR, f)
             for f in os.listdir(PARAMS_DIR)
-            if f.endswith(".json") and os.path.isfile(os.path.join(PARAMS_DIR, f))
+            if f.endswith(".json") and f != "xai_selected_profiles.json" and os.path.isfile(os.path.join(PARAMS_DIR, f))
         ])
         if not found_files:
             print(f"[!] Không tìm thấy file .json nào trong '{PARAMS_DIR}'!")

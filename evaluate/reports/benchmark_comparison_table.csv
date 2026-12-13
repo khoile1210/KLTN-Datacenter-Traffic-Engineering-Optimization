@@ -1,6 +1,4 @@
 architecture,snapshot_dir,total_flows,mice_count,elephant_count,mice_fct_p50_ms,mice_fct_p95_ms,mice_fct_p99_ms,mice_norm_fct_mean,elephant_goodput_mbps,jains_fairness_link,jains_fairness_flow,p99_link_util_pct,peak_link_util_pct,drop_rate_pct,tcam_peak_rules,tts_total_mean_ms,tts_total_p95_ms,proxy_reordered_pkts,proxy_tx_flowcells,tcam_saved_vs_base_pct
-Old Baseline (11-15),2026-11-15_00-32,72948,60276,12672,53.0,335.0,476.0,27.72,9.671,0.2552,nan,11.97,100.0,nan,nan,nan,nan,nan,nan,nan
-Pha 2a No-Proxy (12-48),2026-11-19_12-48,36954,30755,6199,55.0,354.0,484.0,29.727,12.034,0.2626,nan,10.57,100.0,0.0,nan,211.18,460.152,0,0,nan
-Full Pre-Opt (13-45),2026-11-19_13-45,37042,30848,6194,57.0,369.65,493.53,31.435,13.148,0.2535,nan,10.08,100.0,0.0,nan,316.257,676.465,402,1269,nan
-Full Pre-WCMP (14-51),2026-11-19_14-51,24795,20694,4101,58.0,383.0,499.0,31.965,12.066,0.2647,nan,8.95,100.0,0.0,nan,309.438,667.91,89,602,nan
-Full WCMP+Opt (16-36),2026-11-19_16-36,23891,19668,4223,77.0,391.0,508.0,36.52,12.456,0.2534,nan,10.65,100.0,0.0,nan,224.007,578.186,167,699,nan
+Pure ECMP (Offline Sim),DCNGymEnv,640,640,640,13.046,47.0,47.0,11.806,5.193,0.6965,0.6965,200.0,200.0,9.3513,nan,nan,nan,nan,nan,nan
+Inverse-Util Heuristic (Offline Sim),DCNGymEnv,640,640,640,6.948,47.0,47.0,5.76,5.375,0.7905,0.7905,118.95,157.2,2.6161,nan,nan,nan,nan,nan,nan
+GAT+PPO Trained (Offline Sim),DCNGymEnv,640,640,640,7.16,34.009,47.0,5.061,5.562,0.7866,0.7866,106.06,122.34,0.074,nan,nan,nan,nan,nan,nan

@@ -16,6 +16,7 @@ Mô tả   : Module Tiền xử lý Dữ liệu & Trích xuất Đặc trưng ch
 # ==============================================================================
 # 1. Standard library
 # ==============================================================================
+import json
 import os
 import sys
 
@@ -35,6 +36,8 @@ from sklearn.model_selection import train_test_split
 # ==============================================================================
 # 3. Hằng số Đặc trưng & Cấu hình Mặc định
 # ==============================================================================
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
 DEFAULT_DATASET_PATH = os.path.abspath(
     os.path.join(
         os.path.dirname(__file__),
@@ -129,6 +132,41 @@ DUAL_SCALE_22_NO_TOT_FEATURE_COLS = [
     c for c in DUAL_SCALE_FEATURE_COLS
     if c not in ("tot_obs_bytes", "tot_obs_pkts", "tail_finished_early")
 ]
+
+# Dự phòng an toàn cho các tập XAI nếu chưa có xai_selected_profiles.json
+XAI_FALLBACK_PROFILES = {
+    "xai_minimal_1se": [
+        "fin_rst_seen", "tot_obs_bytes", "delta_bytes_tail", "tot_obs_pkts",
+        "syn_ack_rtt_ms", "tail_finished_early", "tail_byte_rate", "non_mss_data_pkts",
+        "tail_vs_early_ratio", "smeansz", "dur", "pkt_rate", "Dload",
+    ],
+    "xai_directional_guarded": [
+        "fin_rst_seen", "tot_obs_bytes", "delta_bytes_tail", "tot_obs_pkts",
+        "syn_ack_rtt_ms", "tail_finished_early", "tail_byte_rate", "non_mss_data_pkts",
+        "tail_vs_early_ratio", "smeansz", "dur", "pkt_rate", "Dload", "Ratio", "dmeansz",
+    ],
+    "xai_clean_full": [
+        "fin_rst_seen", "tot_obs_bytes", "delta_bytes_tail", "tot_obs_pkts",
+        "syn_ack_rtt_ms", "tail_finished_early", "tail_byte_rate", "non_mss_data_pkts",
+        "tail_vs_early_ratio", "smeansz", "Ratio", "dmeansz",
+    ],
+}
+
+
+def _load_xai_selected_profiles() -> dict:
+    """Đọc động danh sách đặc trưng từ parameters/xai_selected_profiles.json (P0.4)."""
+    profiles = {k: list(v) for k, v in XAI_FALLBACK_PROFILES.items()}
+    reg_path = os.path.join(BASE_DIR, "parameters", "xai_selected_profiles.json")
+    if os.path.exists(reg_path):
+        try:
+            with open(reg_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            for k, cols in (raw.get("profiles") or {}).items():
+                if isinstance(cols, list) and cols:
+                    profiles[str(k)] = [str(c) for c in cols]
+        except Exception:
+            pass
+    return profiles
 
 
 def _populate_derived_feature_columns(X: pd.DataFrame) -> pd.DataFrame:
@@ -321,6 +359,7 @@ def load_and_preprocess_dataset(
     feature_cols: list = None,
     feature_set: str = None,
     classification_tier: str = "binary",
+    return_subgroups: bool = False,
 ):
     """
     Tác dụng  : Nạp file CSV, tiền xử lý đặc trưng và chia tập Train/Test chuẩn Stratified.
@@ -366,20 +405,53 @@ def load_and_preprocess_dataset(
             target_features = DUAL_SCALE_22_NO_TOT_FEATURE_COLS
         elif f_set_lower in ["dual_scale", "dual_scale_23ms", "micro_tail"]:
             target_features = DUAL_SCALE_FEATURE_COLS
+        else:
+            xai_profiles = _load_xai_selected_profiles()
+            if f_set_lower in xai_profiles:
+                target_features = xai_profiles[f_set_lower]
+            elif f_set_lower in ["dual_scale_xai_15", "xai_15", "xai_guarded"]:
+                target_features = xai_profiles["xai_directional_guarded"]
+            elif f_set_lower in ["xai_13", "xai_minimal"]:
+                target_features = xai_profiles["xai_minimal_1se"]
+            elif f_set_lower in ["xai_clean", "xai_clean_confirmed_tentative"]:
+                target_features = xai_profiles["xai_clean_full"]
 
     X_all = extract_features_from_dataframe(df_raw, target_features)
+
+    # Tách metadata phân nhóm phục vụ hiệu chỉnh ngưỡng Pooled OOF & báo cáo TCP-Push/Pull/UDP (không đưa vào X)
+    proto_col = df_raw["protocol"] if "protocol" in df_raw.columns else pd.Series(6, index=df_raw.index)
+    proto_series = pd.to_numeric(proto_col, errors="coerce").fillna(6).astype(int)
+    sb_col = df_raw["sbytes"] if "sbytes" in df_raw.columns else pd.Series(0.0, index=df_raw.index)
+    sb_raw = pd.to_numeric(sb_col, errors="coerce").fillna(0.0)
+    db_col = df_raw["dbytes"] if "dbytes" in df_raw.columns else pd.Series(0.0, index=df_raw.index)
+    db_raw = pd.to_numeric(db_col, errors="coerce").fillna(0.0)
+    ratio_log = np.log10(np.maximum(sb_raw.values, 0.0) + 1.0) - np.log10(np.maximum(db_raw.values, 0.0) + 1.0)
+    ts_col = df_raw["start_time_epoch"] if "start_time_epoch" in df_raw.columns else pd.Series(0.0, index=df_raw.index)
+    subgroup_all = pd.DataFrame({
+        "protocol": proto_series.values,
+        "is_pull": (ratio_log < 0.0),
+        "locality": df_raw["locality"].astype(str).values if "locality" in df_raw.columns else np.full(len(df_raw), "unknown"),
+        "start_time_epoch": pd.to_numeric(ts_col, errors="coerce").fillna(0.0).values,
+    }, index=df_raw.index)
 
     # Xác định nhãn phân loại (2 lớp hoặc 3 phân tầng — cố định Class 0 = Elephant)
     tier_lower = str(classification_tier).lower()
     if tier_lower in ["3class", "multiclass", "three_tier"] and ("final_sbytes" in df_raw.columns and "final_dbytes" in df_raw.columns):
-        total_bytes = df_raw["final_sbytes"] + df_raw["final_dbytes"]
-        dur = df_raw["final_dur"] if "final_dur" in df_raw.columns else df_raw["dur"]
+        # Thống nhất chuẩn Ground-Truth toàn hệ thống (P0.1.3): max(final_sbytes, final_dbytes) >= 64KB VÀ dur > 20ms
+        max_dir_bytes = np.maximum(
+            pd.to_numeric(df_raw["final_sbytes"], errors="coerce").fillna(0),
+            pd.to_numeric(df_raw["final_dbytes"], errors="coerce").fillna(0),
+        )
+        dur = pd.to_numeric(
+            df_raw["final_dur"] if "final_dur" in df_raw.columns else df_raw["dur"],
+            errors="coerce",
+        ).fillna(0.0)
         # Phân hoạch 3 lớp (cố định Class 0 = Elephant):
-        # Class 0: True Elephant Flows (Bytes >= 64KB VÀ dur > 20ms)
-        # Class 1: Medium Flows & Microbursts (16KB <= Bytes < 64KB HOẶC Bytes >= 64KB nhưng dur <= 20ms)
+        # Class 0: True Elephant Flows (max(sbytes, dbytes) >= 64KB VÀ dur > 20ms)
+        # Class 1: Medium Flows & Microbursts (16KB <= max_dir_bytes < 64KB HOẶC >= 64KB nhưng dur <= 20ms)
         # Class 2: Small Mice (< 16KB) — Hoàn tất trong 1 RTT (IW10)
-        c0 = (total_bytes >= 65536) & (dur > 0.020)
-        c1 = (total_bytes >= 16384) & ((total_bytes < 65536) | (dur <= 0.020))
+        c0 = (max_dir_bytes >= 65536) & (dur > 0.020)
+        c1 = (max_dir_bytes >= 16384) & ((max_dir_bytes < 65536) | (dur <= 0.020))
         y_all = np.full(len(df_raw), 2, dtype=int)
         y_all[c1] = 1
         y_all[c0] = 0
@@ -393,9 +465,16 @@ def load_and_preprocess_dataset(
     mice_total = int((y_all == (2 if is_3class else 1)).sum())
 
     # Chia Stratified 80% Train / 20% Test bảo toàn tỷ lệ phân lớp tự nhiên
-    X_train, X_test, y_train, y_test = train_test_split(
-        X_all, y_all, test_size=test_size, random_state=random_state, stratify=y_all
+    idx_all = np.arange(len(X_all))
+    idx_tr, idx_te = train_test_split(
+        idx_all, test_size=test_size, random_state=random_state, stratify=y_all
     )
+    X_train = X_all.iloc[idx_tr].reset_index(drop=True)
+    X_test = X_all.iloc[idx_te].reset_index(drop=True)
+    y_train = y_all.iloc[idx_tr].reset_index(drop=True)
+    y_test = y_all.iloc[idx_te].reset_index(drop=True)
+    subgroup_train = subgroup_all.iloc[idx_tr].reset_index(drop=True)
+    subgroup_test = subgroup_all.iloc[idx_te].reset_index(drop=True)
 
     # Xử lý chiến lược cân bằng trên tập Train (Tập Test luôn giữ nguyên 100% thực tế)
     sample_weight_train = np.ones(len(y_train), dtype=np.float32)
@@ -411,6 +490,9 @@ def load_and_preprocess_dataset(
         df_bal = pd.concat([df_ele, df_mice]).sample(frac=1.0, random_state=random_state)
         y_train = df_bal["__label__"].astype(int)
         X_train = df_bal.drop(columns=["__label__"])
+        subgroup_train = subgroup_train.loc[df_bal.index].reset_index(drop=True)
+        X_train = X_train.reset_index(drop=True)
+        y_train = y_train.reset_index(drop=True)
         scale_pos_weight = float(n_target_mice / max(len(df_ele), 1))
         sample_weight_train = np.where(y_train.to_numpy() == 0, scale_pos_weight, 1.0).astype(np.float32)
     elif balance_strategy == "none":
@@ -458,13 +540,18 @@ def load_and_preprocess_dataset(
         "class_counts_test": {int(k): int(v) for k, v in y_test.value_counts().to_dict().items()},
     }
 
-    return {
+    out_dict = {
         "df_raw": df_raw,
         "X_train": X_train,
         "X_test": X_test,
         "y_train": y_train,
         "y_test": y_test,
+        "feature_cols": target_features,
         "sample_weight_train": sample_weight_train,
         "scale_pos_weight": scale_pos_weight,
         "metadata": metadata,
     }
+    if return_subgroups:
+        out_dict["subgroup_train"] = subgroup_train
+        out_dict["subgroup_test"] = subgroup_test
+    return out_dict

@@ -95,8 +95,13 @@ BPF_HASH(switch_telemetry_map, u32, struct switch_telemetry_t, 64);
 /* Perf Event Ring Buffer truyền tin Microburst lên Userspace thời gian thực */
 BPF_PERF_OUTPUT(burst_events);
 
-/* Mảng đo thời gian CPU ngắt mạng softirq NET_RX (vec == 3) */
-BPF_ARRAY(softirq_metric_array, u64, 8);
+/* Mảng Per-CPU đo thời gian CPU ngắt mạng softirq NET_RX (vec == 3), chống race condition SMP (P0.2.4) */
+BPF_PERCPU_ARRAY(softirq_metric_array, u64, 8);
+
+struct vlan_hdr_t {
+    __be16 h_vlan_TCI;
+    __be16 h_vlan_encapsulated_proto;
+};
 
 
 /* =========================================================================
@@ -109,17 +114,33 @@ int xdp_ingress_telemetry(struct xdp_md *ctx) {
     u32 ifindex = ctx->ingress_ifindex;
     u64 pkt_len = (u64)(data_end - data);
 
-    /* 1. Phân tích Ethernet Header an toàn với Verifier */
+    /* 1. Phân tích Ethernet Header + bóc tối đa 2 lớp thẻ 802.1Q / QinQ (an toàn với eBPF Verifier) */
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
         return XDP_PASS;
 
-    if (eth->h_proto != bpf_htons(ETH_P_IP))
+    u16 h_proto = eth->h_proto;
+    void *nh_ptr = (void *)(eth + 1);
+
+    #pragma unroll
+    for (int i = 0; i < 2; i++) {
+        if (h_proto == bpf_htons(ETH_P_8021Q) || h_proto == bpf_htons(ETH_P_8021AD)) {
+            struct vlan_hdr_t *vh = nh_ptr;
+            if ((void *)(vh + 1) > data_end)
+                return XDP_PASS;
+            h_proto = vh->h_vlan_encapsulated_proto;
+            nh_ptr = (void *)(vh + 1);
+        }
+    }
+
+    if (h_proto != bpf_htons(ETH_P_IP))
         return XDP_PASS; /* Chỉ đo lường gói IPv4 */
 
     /* 2. Phân tích IPv4 Header & Bit cờ ECN (RFC 3168 / RFC 8257) */
-    struct iphdr *ip = (void *)(eth + 1);
+    struct iphdr *ip = nh_ptr;
     if ((void *)(ip + 1) > data_end)
+        return XDP_PASS;
+    if (ip->ihl < 5)
         return XDP_PASS;
 
     u8 proto = ip->protocol;
@@ -293,9 +314,8 @@ int trace_softirq_exit(struct softirq_exit_args_t *args) {
             u32 key = 0;
             u64 *total = softirq_metric_array.lookup(&key);
             if (total) {
+                /* Per-CPU slot riêng biệt cho từng core -> không cần atomic lock trên SMP */
                 *total += duration;
-            } else {
-                softirq_metric_array.update(&key, &duration);
             }
             softirq_start_time.delete(&cpu);
         }

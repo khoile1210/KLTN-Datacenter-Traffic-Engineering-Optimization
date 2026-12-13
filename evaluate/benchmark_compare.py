@@ -20,6 +20,7 @@ import argparse
 import csv
 import glob
 import json
+import math
 import os
 import sys
 from typing import Dict, List, Optional, Tuple
@@ -35,7 +36,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-DEFAULT_RESULTS_ROOT = os.path.join(REPO_ROOT, "controller", "results")
+DEFAULT_RESULTS_ROOT = os.path.join(REPO_ROOT, "results")
 DEFAULT_REPORTS_DIR = os.path.join(REPO_ROOT, "evaluate", "reports")
 
 BASELINE_ARCH_ORDER = [
@@ -66,6 +67,47 @@ def two_sample_ks_stat(sample_a: np.ndarray, sample_b: np.ndarray) -> Tuple[floa
     # Chuỗi Kolmogorov Smirnov chuẩn
     p_val = 2.0 * sum(((-1) ** (k - 1)) * np.exp(-2.0 * (k * k) * (lam * lam)) for k in range(1, 6))
     return round(d_stat, 4), float(np.clip(p_val, 0.0, 1.0))
+
+
+def mann_whitney_u_stat(sample_a: np.ndarray, sample_b: np.ndarray) -> Tuple[float, float]:
+    """
+    Tính kiểm định Mann-Whitney U hai phía (có hiệu chỉnh tie) bằng thuần NumPy + math.erfc.
+    Trả về (U_stat, p_value).
+    """
+    a = np.asarray(sample_a, dtype=np.float64)
+    b = np.asarray(sample_b, dtype=np.float64)
+    n1, n2 = len(a), len(b)
+    if n1 == 0 or n2 == 0:
+        return 0.0, 1.0
+    combined = np.concatenate([a, b])
+    order = np.argsort(combined, kind="mergesort")
+    sorted_vals = combined[order]
+    n_tot = n1 + n2
+    ranks = np.empty(n_tot, dtype=np.float64)
+    tie_corr_sum = 0.0
+    i = 0
+    while i < n_tot:
+        j = i + 1
+        while j < n_tot and sorted_vals[j] == sorted_vals[i]:
+            j += 1
+        avg_rank = 0.5 * (i + 1 + j)
+        ranks[order[i:j]] = avg_rank
+        t_cnt = j - i
+        if t_cnt > 1:
+            tie_corr_sum += float(t_cnt ** 3 - t_cnt)
+        i = j
+    r1 = float(np.sum(ranks[:n1]))
+    u1 = r1 - (n1 * (n1 + 1)) / 2.0
+    u2 = float(n1 * n2) - u1
+    u_stat = min(u1, u2)
+    mu_u = (n1 * n2) / 2.0
+    denom_tie = float(n_tot * (n_tot - 1))
+    var_u = (n1 * n2 / 12.0) * ((n_tot + 1.0) - (tie_corr_sum / denom_tie if denom_tie > 0 else 0.0))
+    if var_u <= 0.0:
+        return round(u_stat, 2), 1.0
+    z = max(abs(u1 - mu_u) - 0.5, 0.0) / math.sqrt(var_u)
+    p_val = math.erfc(z / math.sqrt(2.0))
+    return round(u_stat, 2), float(np.clip(p_val, 0.0, 1.0))
 
 
 def _load_csv_safe(directory: str, filename: str) -> pd.DataFrame:
@@ -136,14 +178,17 @@ def compute_snapshot_kpis(label: str, snapshot_dir: str) -> Dict:
     }
 
     if not flows_df.empty:
-        total_b = pd.to_numeric(flows_df.get("sbytes", 0), errors="coerce").fillna(0) + pd.to_numeric(
-            flows_df.get("dbytes", 0), errors="coerce"
-        ).fillna(0)
-        dur_s = pd.to_numeric(flows_df.get("dur", 0), errors="coerce").fillna(0).clip(lower=1e-4)
+        sb = pd.to_numeric(flows_df.get("sbytes", 0), errors="coerce").fillna(0)
+        db = pd.to_numeric(flows_df.get("dbytes", 0), errors="coerce").fillna(0)
+        total_b = sb + db
+        max_dir_b = np.maximum(sb, db)
+        dur_raw_s = pd.to_numeric(flows_df.get("dur", 0), errors="coerce").fillna(0)
+        dur_s = dur_raw_s.clip(lower=1e-4)
         res["total_flows"] = int(len(flows_df))
 
-        mice_mask = total_b < 65536
-        ele_mask = total_b >= 65536
+        # Thống nhất chuẩn Ground-Truth toàn hệ thống (P0.1.3): max(sbytes, dbytes) >= 64KB VÀ dur > 20ms
+        ele_mask = (max_dir_b >= 65536) & (dur_raw_s > 0.020)
+        mice_mask = ~ele_mask
         res["mice_count"] = int(mice_mask.sum())
         res["elephant_count"] = int(ele_mask.sum())
 
@@ -180,13 +225,16 @@ def compute_snapshot_kpis(label: str, snapshot_dir: str) -> Dict:
                 res["peak_link_util_pct"] = round(float(u.max()), 2)
         if "tx_dropped_delta" in link_df.columns and "tx_packets_delta" in link_df.columns:
             drops = pd.to_numeric(link_df["tx_dropped_delta"], errors="coerce").fillna(0).sum()
+            if "qdisc_drops_delta" in link_df.columns:
+                drops += pd.to_numeric(link_df["qdisc_drops_delta"], errors="coerce").fillna(0).sum()
             pkts = pd.to_numeric(link_df["tx_packets_delta"], errors="coerce").fillna(0).sum()
             res["drop_rate_pct"] = round(float(100.0 * drops / max(drops + pkts, 1.0)), 4)
 
-    if not dev_df.empty and "tcam_rules" in dev_df.columns:
+    tcam_col = "tcam_entries" if "tcam_entries" in dev_df.columns else ("tcam_rules" if "tcam_rules" in dev_df.columns else None)
+    if not dev_df.empty and tcam_col is not None:
         sw_dev = dev_df[dev_df.get("node_type", "").astype(str).str.contains("Switch", na=False)]
         if not sw_dev.empty:
-            tcam = pd.to_numeric(sw_dev["tcam_rules"], errors="coerce").dropna()
+            tcam = pd.to_numeric(sw_dev[tcam_col], errors="coerce").dropna()
             if len(tcam) > 0:
                 res["tcam_peak_rules"] = int(tcam.max())
 
@@ -220,15 +268,27 @@ def render_comparison_outputs(rows: List[Dict], out_dir: str, mode_tag: str = "L
         else:
             r["tcam_saved_vs_base_pct"] = np.nan
 
-    # Kiểm định KS-Test giữa Baseline và các kiến trúc còn lại
+    # Kiểm định KS-Test & Mann-Whitney U giữa Baseline và các kiến trúc còn lại
     ks_notes = []
     if len(rows) >= 2:
         base_fct = rows[0].get("_mice_fct_series_ms", np.array([]))
+        base_tp = rows[0].get("_ele_tp_series_mbps", np.array([]))
         for r in rows[1:]:
             cand_fct = r.get("_mice_fct_series_ms", np.array([]))
             if len(base_fct) > 5 and len(cand_fct) > 5:
                 d, p = two_sample_ks_stat(base_fct, cand_fct)
-                ks_notes.append(f"- `{rows[0]['architecture']}` vs `{r['architecture']}` (Mice FCT): KS D = {d}, p = {p:.3e}")
+                u_stat, p_mwu = mann_whitney_u_stat(base_fct, cand_fct)
+                ks_notes.append(
+                    f"- `{rows[0]['architecture']}` vs `{r['architecture']}` (Mice FCT): "
+                    f"KS D = {d} (p = {p:.3e}) | Mann-Whitney U = {u_stat} (p = {p_mwu:.3e})"
+                )
+            cand_tp = r.get("_ele_tp_series_mbps", np.array([]))
+            if len(base_tp) > 5 and len(cand_tp) > 5:
+                u_tp, p_tp = mann_whitney_u_stat(base_tp, cand_tp)
+                ks_notes.append(
+                    f"- `{rows[0]['architecture']}` vs `{r['architecture']}` (Elephant Goodput): "
+                    f"Mann-Whitney U = {u_tp} (p = {p_tp:.3e})"
+                )
 
     # Loại bỏ mảng nội bộ trước khi lưu CSV
     export_keys = [k for k in rows[0].keys() if not k.startswith("_")]
@@ -436,11 +496,12 @@ def run_offline_sim_benchmark(out_dir: str, episodes: int = 12, seed: int = 2026
                 "p99_link_util_pct": round(float(np.percentile(max_u_list, 99)), 2),
                 "peak_link_util_pct": round(float(np.max(max_u_list)), 2),
                 "drop_rate_pct": round(float(np.mean(drop_list)), 4),
-                "tcam_peak_rules": 240 if mode_idx == 0 else 48,
-                "tts_total_mean_ms": 0.0 if mode_idx == 0 else 19.5,
-                "tts_total_p95_ms": 0.0 if mode_idx == 0 else 24.0,
-                "proxy_reordered_pkts": 0,
-                "proxy_tx_flowcells": 0,
+                # Offline DCNGymEnv không có OVS TCAM / OpenFlow Barrier -> ghi trung thực np.nan (P0.3.3)
+                "tcam_peak_rules": np.nan,
+                "tts_total_mean_ms": np.nan,
+                "tts_total_p95_ms": np.nan,
+                "proxy_reordered_pkts": np.nan,
+                "proxy_tx_flowcells": np.nan,
                 "_mice_fct_series_ms": fct_arr,
                 "_ele_tp_series_mbps": tp_arr,
             }
@@ -454,7 +515,7 @@ def main():
     parser.add_argument(
         "--runs",
         nargs="+",
-        help="Danh sách cặp Label=Thư_mục_snapshot, vd: --runs ECMP=controller/results/run_ecmp Full=controller/results/run_full",
+        help="Danh sách cặp Label=Thư_mục_snapshot, vd: --runs ECMP=results/ab_s1_ecmp Full=results/ab_s1_full",
     )
     parser.add_argument("--results-root", default=DEFAULT_RESULTS_ROOT, help="Thư mục chứa các snapshot Containernet")
     parser.add_argument("--out-dir", default=DEFAULT_REPORTS_DIR, help="Thư mục xuất bảng đối chiếu & biểu đồ")
@@ -474,7 +535,7 @@ def main():
             lbl, p = item.split("=", 1)
             parsed_runs.append((lbl.strip(), os.path.abspath(p.strip())))
     else:
-        # Tự động tìm tối đa 4 snapshot mới nhất trong controller/results/
+        # Tự động tìm tối đa 4 snapshot mới nhất trong results/
         candidates = sorted(
             [
                 d
@@ -488,7 +549,7 @@ def main():
             parsed_runs.append((os.path.basename(d), d))
 
     if not parsed_runs:
-        print("[!] Không tìm thấy thư mục snapshot thực nghiệm Containernet nào trong controller/results/.")
+        print(f"[!] Không tìm thấy thư mục snapshot thực nghiệm Containernet nào trong {args.results_root}.")
         print("    Chạy `python evaluate/benchmark_compare.py --offline-sim` để thử nghiệm trên môi trường mô phỏng,")
         print("    hoặc truyền `--runs ECMP=<dir1> Full=<dir2>` sau khi chạy Containernet trên Linux.")
         return

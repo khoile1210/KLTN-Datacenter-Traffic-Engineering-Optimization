@@ -1425,18 +1425,26 @@ def plot_nfv_proxy_and_gat_ppo_summary():
         ax2.set_title(f"Phân bố Tỷ lệ Phân rải Đa đường GAT+PPO (N={len(tw_valid):,})", fontsize=10.5, fontweight="bold")
         ax2.grid(axis="y", ls=":", alpha=0.55)
 
-        # Panel 3: Congestion awareness (max_queue_norm vs weight skew |w1 - w2|)
-        if "max_queue_norm" in ele_df.columns and "secondary_weight" in ele_df.columns:
-            q_norm = pd.to_numeric(ele_df["max_queue_norm"], errors="coerce").fillna(0.0)
+        # Panel 3: Congestion awareness (ưu tiên cand_max_queue_norm cục bộ trên nhánh ứng viên v3; fallback max_queue_norm v2)
+        if ("cand_max_queue_norm" in ele_df.columns or "max_queue_norm" in ele_df.columns) and "secondary_weight" in ele_df.columns:
+            use_cand_q = "cand_max_queue_norm" in ele_df.columns
+            q_col = "cand_max_queue_norm" if use_cand_q else "max_queue_norm"
+            ecn_col = "cand_max_ecn_norm" if "cand_max_ecn_norm" in ele_df.columns else "max_ecn_norm"
+            q_norm = pd.to_numeric(ele_df[q_col], errors="coerce").fillna(0.0)
             w1 = pd.to_numeric(ele_df["top_weight"], errors="coerce").fillna(0.5)
             w2 = pd.to_numeric(ele_df["secondary_weight"], errors="coerce").fillna(0.5)
             skew = (w1 - w2).abs()
-            ecn_norm = pd.to_numeric(ele_df.get("max_ecn_norm", 0.0), errors="coerce").fillna(0.0)
+            ecn_norm = pd.to_numeric(ele_df.get(ecn_col, 0.0), errors="coerce").fillna(0.0)
             sc = ax3.scatter(q_norm, skew, c=ecn_norm, cmap="YlOrRd", alpha=0.72, s=28, edgecolors="none")
-            plt.colorbar(sc, ax=ax3, label="max_ecn_norm")
+            plt.colorbar(sc, ax=ax3, label=ecn_col)
             ax3.axvline(0.40, color="#c0392b", ls=":", lw=1.5, label="Ngưỡng ECN K=30KB (0.40)")
             ax3.legend(loc="lower right", fontsize=8.5)
-        ax3.set_xlabel("Áp suất hàng đợi cực đại (max_queue_norm)", fontsize=10)
+        ax3.set_xlabel(
+            "Áp suất hàng đợi nhánh ứng viên (cand_max_queue_norm)"
+            if "cand_max_queue_norm" in ele_df.columns
+            else "Áp suất hàng đợi cực đại (max_queue_norm)",
+            fontsize=10,
+        )
         ax3.set_ylabel("Độ lệch trọng số bẻ tải |w1 - w2|", fontsize=10)
         ax3.set_title("Phản ứng Bẻ tải GAT+PPO theo Nghẽn Hàng đợi & ECN (6D)", fontsize=10.5, fontweight="bold")
         ax3.grid(True, ls=":", alpha=0.55)
@@ -1492,17 +1500,37 @@ def plot_online_finetune_convergence():
     steps = pd.to_numeric(df.get("update_step", pd.Series(range(1, len(df) + 1))), errors="coerce").fillna(0)
     rew = pd.to_numeric(df.get("mean_reward", 0.0), errors="coerce").fillna(0.0)
     ema_s = pd.to_numeric(df.get("ema_score", rew), errors="coerce").fillna(0.0)
-    jains = pd.to_numeric(df.get("mean_jains", 1.0), errors="coerce").fillna(1.0)
-    max_u = pd.to_numeric(df.get("mean_max_util", 0.0), errors="coerce").fillna(0.0) * 100.0
+    use_j_local = "mean_jains_local" in df.columns
+    jains = pd.to_numeric(
+        df["mean_jains_local"] if use_j_local else df.get("mean_jains", 1.0),
+        errors="coerce",
+    ).fillna(1.0)
+    use_cand_p = "mean_cand_pressure" in df.columns
+    if use_cand_p:
+        sat_series = pd.to_numeric(df["mean_cand_pressure"], errors="coerce").fillna(0.0) * 100.0
+        sat_label = "Mean Cand Pressure (%)"
+    else:
+        sat_series = pd.to_numeric(df.get("mean_max_util", 0.0), errors="coerce").fillna(0.0) * 100.0
+        sat_label = "Max Link Util (%)"
     q_norm = pd.to_numeric(df.get("mean_max_queue_norm", 0.0), errors="coerce").fillna(0.0)
     ecn_norm = pd.to_numeric(df.get("mean_max_ecn_norm", 0.0), errors="coerce").fillna(0.0)
     saved_flag = pd.to_numeric(df.get("saved_best_ckpt", 0), errors="coerce").fillna(0)
+    v_loss = pd.to_numeric(df.get("value_loss", 0.0), errors="coerce").fillna(0.0)
+    p_loss = pd.to_numeric(df.get("policy_loss", 0.0), errors="coerce").fillna(0.0)
+    m_drop = pd.to_numeric(df.get("mean_drop", 0.0), errors="coerce").fillna(0.0)
+    kl_anchor = pd.to_numeric(df["kl_anchor"], errors="coerce").fillna(0.0) if "kl_anchor" in df.columns else None
+    causal_ratio = (
+        pd.to_numeric(df["causal_valid_ratio"], errors="coerce").dropna()
+        if "causal_valid_ratio" in df.columns
+        else pd.Series(dtype=float)
+    )
 
-    fig, axes = plt.subplots(1, 3, figsize=(16.5, 4.8))
-    ax1, ax2, ax3 = axes
+    fig, axes = plt.subplots(2, 2, figsize=(15.5, 9.6))
+    ax1, ax2 = axes[0, 0], axes[0, 1]
+    ax3, ax4 = axes[1, 0], axes[1, 1]
 
     # Panel 1: Online Reward & EMA Score + Best Checkpoint Markers
-    ax1.plot(steps, rew, color="#3498db", marker="o", ms=4, alpha=0.65, lw=1.6, label="Batch Mean Reward")
+    ax1.plot(steps, rew, color="#3498db", marker="o", ms=3.5, alpha=0.65, lw=1.6, label="Batch Mean Reward")
     ax1.plot(steps, ema_s, color="#2ecc71", lw=2.4, label="EMA Quality Score")
     best_mask = saved_flag == 1
     if best_mask.any():
@@ -1510,39 +1538,261 @@ def plot_online_finetune_convergence():
             steps[best_mask], ema_s[best_mask],
             color="#e74c3c", marker="*", s=110, zorder=5, label="Saved Best Checkpoint (.pt)"
         )
-    ax1.set_title("Online Fine-Tuning Reward & EMA Score", fontsize=11, fontweight="bold")
+    p1_title = "Online Fine-Tuning Reward & EMA Score"
+    if len(causal_ratio) > 0:
+        p1_title += f"\n(Causal Accepted Ratio: {causal_ratio.iloc[-1]*100:.1f}%)"
+    ax1.set_title(p1_title, fontsize=10.8, fontweight="bold")
     ax1.set_xlabel("Mini-Batch PPO Update Step")
     ax1.set_ylabel("Reward / Score")
     ax1.legend(loc="best", fontsize=8.5)
     ax1.grid(True, ls=":", alpha=0.55)
 
-    # Panel 2: Live Jain's Index & Peak Link Util (%)
+    # Panel 2: Live Candidate-Local Jain's Index & Candidate Pressure (%)
     ax2_r = ax2.twinx()
-    l1 = ax2.plot(steps, jains, color="#27ae60", lw=2.2, marker="s", ms=3.5, label="Jain's Fairness (Left)")
-    l2 = ax2_r.plot(steps, max_u, color="#e67e22", lw=2.0, ls="--", marker="^", ms=3.5, label="Max Link Util % (Right)")
+    j_label = "Jain's Fairness Local (Left)" if use_j_local else "Jain's Fairness Global (Left)"
+    l1 = ax2.plot(steps, jains, color="#27ae60", lw=2.0, marker="s", ms=3.0, label=j_label)
+    l2 = ax2_r.plot(steps, sat_series, color="#e67e22", lw=1.8, ls="--", marker="^", ms=3.0, label=f"{sat_label} (Right)")
     ax2.set_ylim(0.0, 1.05)
     ax2.set_xlabel("Mini-Batch PPO Update Step")
-    ax2.set_ylabel("Jain's Fairness Index", color="#27ae60")
-    ax2_r.set_ylabel("Max Link Utilization (%)", color="#e67e22")
-    ax2.set_title("Live Fabric Balance & Saturation", fontsize=11, fontweight="bold")
+    ax2.set_ylabel(j_label.replace(" (Left)", ""), color="#27ae60")
+    ax2_r.set_ylabel(sat_label, color="#e67e22")
+    ax2.set_title("Live Candidate Path Balance & Pressure", fontsize=11, fontweight="bold")
     lines = l1 + l2
     ax2.legend(lines, [ln.get_label() for ln in lines], loc="lower right", fontsize=8.5)
     ax2.grid(True, ls=":", alpha=0.55)
 
-    # Panel 3: 6D Queue & ECN Pressure Evolution
-    ax3.plot(steps, q_norm, color="#8e44ad", lw=2.1, label="Mean Max queue_norm")
-    ax3.plot(steps, ecn_norm, color="#c0392b", lw=1.9, ls="--", label="Mean Max ecn_norm")
+    # Panel 3: 6D Queue, ECN Pressure & KL Anchor Drift
+    ax3.plot(steps, q_norm, color="#8e44ad", lw=2.0, label="Mean Max queue_norm")
+    ax3.plot(steps, ecn_norm, color="#c0392b", lw=1.8, ls="--", label="Mean Max ecn_norm")
+    if kl_anchor is not None:
+        ax3.plot(steps, kl_anchor, color="#2980b9", lw=1.6, ls="-.", label="KL Anchor Drift")
     ax3.axhline(0.40, color="#7f8c8d", ls=":", lw=1.3, label="ECN Threshold K=30KB (0.40)")
-    ax3.set_ylim(-0.02, 1.05)
+    ax3.set_ylim(-0.02, max(1.05, float(kl_anchor.max()) * 1.15 if kl_anchor is not None and len(kl_anchor) else 1.05))
     ax3.set_xlabel("Mini-Batch PPO Update Step")
-    ax3.set_ylabel("Normalized 6D Pressure [0..1]")
-    ax3.set_title("6D Queue & ECN Pressure During Adaptation", fontsize=11, fontweight="bold")
-    ax3.legend(loc="upper right", fontsize=8.5)
+    ax3.set_ylabel("Normalized Pressure / KL")
+    ax3.set_title("6D Queue/ECN Pressure & KL Anchor Guard", fontsize=11, fontweight="bold")
+    ax3.legend(loc="upper right", fontsize=8.2)
     ax3.grid(True, ls=":", alpha=0.55)
 
-    plt.suptitle("PHA 2a: ASYNCHRONOUS ONLINE FINE-TUNING CONVERGENCE (CONTAINERNET LIVE)", fontsize=13, fontweight="bold", y=1.01)
+    # Panel 4: GAT Actor & Critic Training Losses (Live PPO) + Packet Drop
+    ax4.plot(steps, v_loss, color="#e67e22", lw=2.1, label=f"Critic GAT Value Loss (mean={v_loss.mean():.4f})")
+    ax4.plot(steps, p_loss, color="#2980b9", lw=1.7, alpha=0.85, label=f"Actor GAT Policy Loss (mean={p_loss.mean():.4f})")
+    ax4.plot(steps, m_drop, color="#c0392b", lw=1.5, ls=":", label=f"Batch Drop Rate (mean={m_drop.mean():.4f})")
+    ax4.axhline(0.0, color="#7f8c8d", ls="--", lw=0.9)
+    ax4.set_xlabel("Mini-Batch PPO Update Step")
+    ax4.set_ylabel("Loss / Drop Rate")
+    ax4.set_title("GAT Actor & Critic Losses During Online Adaptation", fontsize=11, fontweight="bold")
+    ax4.legend(loc="upper right", fontsize=8.2)
+    ax4.grid(True, ls=":", alpha=0.55)
+
+    plt.suptitle("PHA 2a: ASYNCHRONOUS ONLINE FINE-TUNING CONVERGENCE & GAT LOSSES (LIVE)", fontsize=13, fontweight="bold", y=0.99)
     plt.tight_layout()
     out_file = os.path.join(TARGET_DIR, "chart_12_online_finetune_convergence.png")
+    safe_savefig(out_file, dpi=300, bbox_inches="tight")
+    plt.close()
+    print(f"  [+] Đã lưu: {out_file}")
+
+
+def plot_gat_routing_quality_audit():
+    """
+    Vẽ biểu đồ chart_13_gat_routing_quality_audit.png đánh giá trực tiếp chất lượng quyết định định tuyến
+    của GAT+PPO trên dữ liệu live (tương thích cả dữ liệu mới có counterfactual pressures lẫn dữ liệu cũ):
+      - Panel 1: Asymmetric Accuracy hoặc Top Weight theo cand_util_spread (tách Push forward vs Pull reverse)
+      - Panel 2: ECDF Áp suất chịu tải GAT+PPO vs Uniform 50/50 (hoặc Idle vs Congested |w1-w2|)
+      - Panel 3: Phân bố độ lệch trọng số |w1 - w2| qua 3 chế độ mạng (Idle / Moderate / High Spread)
+      - Panel 4: Phễu lọc nhân quả Online Fine-Tuning (Total -> Committed -> Causal Accepted vs Skipped)
+    """
+    dec_path = resolve_csv_path("gat_ppo_decisions.csv")
+    onl_path = resolve_csv_path("online_finetune_history.csv")
+    if not os.path.exists(dec_path):
+        print(f"[!] Bỏ qua chart_13 GAT Routing Quality Audit vì chưa tìm thấy: {dec_path}")
+        return
+    try:
+        dec_df = pd.read_csv(dec_path, low_memory=False)
+    except Exception as e:
+        print(f"[!] Lỗi đọc {dec_path}: {e}")
+        return
+    if dec_df.empty or "is_elephant" not in dec_df.columns:
+        return
+
+    ele_df = dec_df[pd.to_numeric(dec_df["is_elephant"], errors="coerce") == 1].copy()
+    if ele_df.empty:
+        return
+
+    onl_df = pd.DataFrame()
+    if os.path.exists(onl_path):
+        try:
+            onl_df = pd.read_csv(onl_path)
+        except Exception:
+            onl_df = pd.DataFrame()
+
+    print("[*] Đang vẽ chart_13_gat_routing_quality_audit.png...")
+    ele_df["w1"] = pd.to_numeric(ele_df.get("top_weight", 0.5), errors="coerce").fillna(0.5)
+    ele_df["w2"] = pd.to_numeric(ele_df.get("secondary_weight", 0.5), errors="coerce").fillna(0.5)
+    ele_df["skew"] = (ele_df["w1"] - ele_df["w2"]).abs()
+    ele_df["spread"] = pd.to_numeric(ele_df.get("cand_util_spread", 0.0), errors="coerce").fillna(0.0)
+    q_col = "cand_max_queue_norm" if "cand_max_queue_norm" in ele_df.columns else "max_queue_norm"
+    ele_df["q_val"] = pd.to_numeric(ele_df.get(q_col, 0.0), errors="coerce").fillna(0.0)
+    if "steer_direction" not in ele_df.columns:
+        ele_df["steer_direction"] = "forward"
+
+    fig, axes = plt.subplots(2, 2, figsize=(15.5, 9.8))
+    ax1, ax2, ax3, ax4 = axes[0, 0], axes[0, 1], axes[1, 0], axes[1, 1]
+
+    # Panel 1: Asymmetric Steering Accuracy (nếu có picked_best_path) hoặc Top Weight Push vs Pull
+    has_picked = "picked_best_path" in ele_df.columns and "best_cand_pressure" in ele_df.columns and "worst_cand_pressure" in ele_df.columns
+    if has_picked:
+        ele_df["picked_best"] = pd.to_numeric(ele_df["picked_best_path"], errors="coerce").fillna(0.0)
+        ele_df["p_spread"] = (
+            pd.to_numeric(ele_df["worst_cand_pressure"], errors="coerce").fillna(0.0)
+            - pd.to_numeric(ele_df["best_cand_pressure"], errors="coerce").fillna(0.0)
+        )
+        bins_p = [("Spread ≥ 0.05", 0.05), ("Spread ≥ 0.15", 0.15), ("Spread ≥ 0.30", 0.30)]
+        x_b = np.arange(len(bins_p))
+        acc_fwd, acc_rev = [], []
+        for _, th in bins_p:
+            sub_f = ele_df[(ele_df["p_spread"] >= th) & (ele_df["steer_direction"] == "forward")]
+            sub_r = ele_df[(ele_df["p_spread"] >= th) & (ele_df["steer_direction"] == "reverse")]
+            acc_fwd.append(float(sub_f["picked_best"].mean() * 100.0) if len(sub_f) > 0 else 0.0)
+            acc_rev.append(float(sub_r["picked_best"].mean() * 100.0) if len(sub_r) > 0 else 0.0)
+        ax1.bar(x_b - 0.18, acc_fwd, width=0.35, color="#2980B9", label="Push (forward)")
+        ax1.bar(x_b + 0.18, acc_rev, width=0.35, color="#16A085", label="Pull (reverse)")
+        for xi, (vf, vr) in enumerate(zip(acc_fwd, acc_rev)):
+            ax1.text(xi - 0.18, vf + 1.5, f"{vf:.1f}%", ha="center", fontsize=8.5, fontweight="bold")
+            ax1.text(xi + 0.18, vr + 1.5, f"{vr:.1f}%", ha="center", fontsize=8.5, fontweight="bold")
+        ax1.set_xticks(x_b)
+        ax1.set_xticklabels([b[0] for b in bins_p])
+        ax1.set_ylim(0, 112)
+        ax1.set_ylabel("Chọn đúng nhánh áp suất thấp nhất (%)")
+        ax1.set_title("Độ chính xác Chọn nhánh (Push vs Pull)", fontsize=11, fontweight="bold")
+        ax1.legend(loc="lower right", fontsize=8.5)
+        ax1.grid(axis="y", ls=":", alpha=0.5)
+    else:
+        regimes = [
+            ("Idle (<0.05)", ele_df["spread"] < 0.05),
+            ("Moderate (0.05-0.20)", (ele_df["spread"] >= 0.05) & (ele_df["spread"] < 0.20)),
+            ("High (≥0.20)", ele_df["spread"] >= 0.20),
+        ]
+        x_b = np.arange(len(regimes))
+        w_fwd = [float(ele_df.loc[m & (ele_df["steer_direction"] == "forward"), "w1"].mean()) if (m & (ele_df["steer_direction"] == "forward")).any() else 0.5 for _, m in regimes]
+        w_rev = [float(ele_df.loc[m & (ele_df["steer_direction"] == "reverse"), "w1"].mean()) if (m & (ele_df["steer_direction"] == "reverse")).any() else 0.5 for _, m in regimes]
+        ax1.bar(x_b - 0.18, w_fwd, width=0.35, color="#2980B9", label="Push (forward)")
+        ax1.bar(x_b + 0.18, w_rev, width=0.35, color="#16A085", label="Pull (reverse)")
+        for xi, (vf, vr) in enumerate(zip(w_fwd, w_rev)):
+            ax1.text(xi - 0.18, vf + 0.015, f"{vf:.3f}", ha="center", fontsize=8.5, fontweight="bold")
+            ax1.text(xi + 0.18, vr + 0.015, f"{vr:.3f}", ha="center", fontsize=8.5, fontweight="bold")
+        ax1.set_xticks(x_b)
+        ax1.set_xticklabels([r[0] for r in regimes])
+        ax1.set_ylim(0.45, 1.02)
+        ax1.set_ylabel("Mean Top Weight (0.5=cân bằng, 1.0=bẻ tải)")
+        ax1.set_title("Phân hóa Top Weight: Push vs Pull theo Độ lệch Tải", fontsize=11, fontweight="bold")
+        ax1.legend(loc="upper left", fontsize=8.5)
+        ax1.grid(axis="y", ls=":", alpha=0.5)
+
+    # Panel 2: Chosen vs Uniform Pressure ECDF (hoặc Idle vs Congested Skew ECDF cho dataset cũ)
+    has_pressures = "weighted_chosen_pressure" in ele_df.columns and "uniform_pressure" in ele_df.columns
+    if has_pressures:
+        cp = pd.to_numeric(ele_df["weighted_chosen_pressure"], errors="coerce").dropna()
+        up = pd.to_numeric(ele_df["uniform_pressure"], errors="coerce").dropna()
+        wp = pd.to_numeric(ele_df.get("worst_cand_pressure", up), errors="coerce").dropna()
+        for vals, col, ls, lbl in [
+            (cp, "#2ECC71", "-", f"GAT+PPO Chosen (mean={cp.mean():.3f})"),
+            (up, "#17A2B8", "-.", f"Uniform 50/50 (mean={up.mean():.3f})"),
+            (wp, "#E74C3C", "--", f"Worst Path (mean={wp.mean():.3f})"),
+        ]:
+            sv = np.sort(vals)
+            cdf = np.arange(1, len(sv) + 1) / float(max(len(sv), 1))
+            ax2.plot(sv, cdf, color=col, ls=ls, lw=2.1, label=lbl)
+        ax2.set_xlabel("Áp suất nhánh ứng viên")
+        ax2.set_ylabel("ECDF F(x)")
+        ax2.set_title("ECDF Giảm Áp suất Live: GAT+PPO vs Uniform 50/50", fontsize=11, fontweight="bold")
+        ax2.legend(loc="lower right", fontsize=8.5)
+        ax2.grid(True, ls=":", alpha=0.5)
+    else:
+        idle_sk = ele_df.loc[(ele_df["q_val"] < 0.05) & (ele_df["spread"] < 0.05), "skew"].dropna()
+        cong_sk = ele_df.loc[(ele_df["q_val"] >= 0.20) | (ele_df["spread"] >= 0.20), "skew"].dropna()
+        for vals, col, ls, lbl in [
+            (idle_sk, "#3498DB", "-", f"Idle (n={len(idle_sk):,}, mean={idle_sk.mean():.3f})"),
+            (cong_sk, "#E74C3C", "-", f"Congested/Skewed (n={len(cong_sk):,}, mean={cong_sk.mean():.3f})"),
+        ]:
+            if len(vals) > 0:
+                sv = np.sort(vals)
+                cdf = np.arange(1, len(sv) + 1) / float(len(sv))
+                ax2.plot(sv, cdf, color=col, ls=ls, lw=2.2, label=lbl)
+        ax2.set_xlabel("Độ lệch trọng số |w1 - w2|")
+        ax2.set_ylabel("ECDF F(x)")
+        ax2.set_title("Phân tách Hành vi Bẻ tải: Trạng thái Rỗi vs Nghẽn", fontsize=11, fontweight="bold")
+        ax2.legend(loc="lower right", fontsize=8.5)
+        ax2.grid(True, ls=":", alpha=0.5)
+
+    # Panel 3: Boxplot |w1 - w2| qua 3 chế độ cand_util_spread
+    m_idle = ele_df["spread"] < 0.05
+    m_mid = (ele_df["spread"] >= 0.05) & (ele_df["spread"] < 0.20)
+    m_high = ele_df["spread"] >= 0.20
+    box_data = [
+        ele_df.loc[m_idle, "skew"].values if m_idle.any() else np.array([0.0]),
+        ele_df.loc[m_mid, "skew"].values if m_mid.any() else np.array([0.0]),
+        ele_df.loc[m_high, "skew"].values if m_high.any() else np.array([0.0]),
+    ]
+    bp = ax3.boxplot(
+        box_data,
+        patch_artist=True,
+        showfliers=False,
+    )
+    ax3.set_xticks([1, 2, 3])
+    ax3.set_xticklabels([
+        f"Idle\n(<0.05)\nn={m_idle.sum():,}",
+        f"Moderate\n(0.05-0.20)\nn={m_mid.sum():,}",
+        f"High Skew\n(≥0.20)\nn={m_high.sum():,}",
+    ])
+    for patch, color in zip(bp["boxes"], ["#85C1E9", "#F8C471", "#EC7063"]):
+        patch.set_facecolor(color)
+    ax3.set_ylabel("Độ lệch trọng số |w1 - w2|")
+    ax3.set_title("Phân bố Bẻ tải |w1 - w2| theo Chênh lệch Tải Ứng viên", fontsize=11, fontweight="bold")
+    ax3.grid(axis="y", ls=":", alpha=0.5)
+
+    # Panel 4: Causal Audit Funnel (từ online_finetune_history.csv)
+    if not onl_df.empty and "skipped_unsteered_count" in onl_df.columns:
+        last_row = onl_df.iloc[-1]
+        n_updates = len(onl_df)
+        bs = float(last_row.get("batch_size", 16) or 16)
+        causal_acc = int(round(n_updates * bs))
+        skip_un = int(float(last_row.get("skipped_unsteered_count", 0) or 0))
+        skip_sh = int(float(last_row.get("skipped_short_flow_count", 0) or 0))
+        skip_id = int(float(last_row.get("skipped_idle_count", 0) or 0))
+        tot_seen = causal_acc + skip_un + skip_sh + skip_id
+        f_labels = [
+            "Tổng Voi vào\nOnline Buffer",
+            "Loại: Chưa Steer\n(Stage 2 Gate)",
+            "Loại: Rỗi\n(Idle Gate)",
+            "Loại: Ngắn\n(< 150 ms)",
+            "Học PPO Thật\n(100% Nhân quả)",
+        ]
+        f_vals = [tot_seen, skip_un, skip_id, skip_sh, causal_acc]
+        f_cols = ["#34495E", "#E67E22", "#95A5A6", "#E74C3C", "#2ECC71"]
+        y_f = np.arange(len(f_labels))
+        ax4.barh(y_f, f_vals, color=f_cols, height=0.55)
+        ax4.set_yticks(y_f)
+        ax4.set_yticklabels(f_labels, fontsize=9)
+        for yi, fv in enumerate(f_vals):
+            pct = 100.0 * fv / max(tot_seen, 1)
+            ax4.text(fv + max(tot_seen * 0.015, 1), yi, f"{fv:,} ({pct:.1f}%)", va="center", fontsize=8.8, fontweight="bold")
+        ax4.set_xlim(0, max(tot_seen * 1.24, 10))
+        ax4.set_xlabel("Số quyết định luồng Voi")
+        ax4.set_title("Phễu Lọc Nhân quả Online Fine-Tuning (WP06 v3)", fontsize=11, fontweight="bold")
+        ax4.grid(axis="x", ls=":", alpha=0.5)
+    else:
+        dir_counts = ele_df["steer_direction"].value_counts()
+        ax4.bar(dir_counts.index.astype(str), dir_counts.values, color=["#2980B9", "#16A085"], width=0.45)
+        for xi, dv in enumerate(dir_counts.values):
+            ax4.text(xi, dv + max(dir_counts.values) * 0.02, f"{dv:,}", ha="center", fontsize=9.5, fontweight="bold")
+        ax4.set_ylabel("Số luồng Voi")
+        ax4.set_title("Phân bố Chiều Điều hướng (Push vs Pull)", fontsize=11, fontweight="bold")
+        ax4.grid(axis="y", ls=":", alpha=0.5)
+
+    plt.suptitle("WP06 v3: KIỂM ĐỊNH CHẤT LƯỢNG ĐỊNH TUYẾN GAT+PPO TRÊN CONTAINERNET LIVE", fontsize=13, fontweight="bold", y=0.99)
+    plt.tight_layout()
+    out_file = os.path.join(TARGET_DIR, "chart_13_gat_routing_quality_audit.png")
     safe_savefig(out_file, dpi=300, bbox_inches="tight")
     plt.close()
     print(f"  [+] Đã lưu: {out_file}")
@@ -1617,7 +1867,10 @@ def create_summary_report():
    - Thống kê chi tiết số Flowcell 64KB, số gói OOO được NFV Proxy tái hợp, phân bố tỷ lệ tách tải GAT+PPO và độ nhạy nghẽn `queue_norm`/`ecn_norm` 6D.
 
 11. **`chart_12_online_finetune_convergence.png` (`online_finetune_history.csv`)**:
-   - Đường hội tụ Reward, EMA Quality Score, mốc lưu Best Checkpoint (`online_finetuned_gat_ppo.pt`), Jain's Fairness và áp suất 6D Queue/ECN trong Pha 2a Online Fine-Tuning.
+   - Đường hội tụ Reward, EMA Quality Score, mốc lưu Best Checkpoint (`online_finetuned_gat_ppo.pt`), Jain's Fairness Local, áp suất 6D Queue/ECN, KL Anchor và **GAT Actor/Critic Losses (`value_loss`, `policy_loss`)** trong Pha 2a Online Fine-Tuning.
+
+12. **`chart_13_gat_routing_quality_audit.png` (`gat_ppo_decisions.csv` & `online_finetune_history.csv`)**:
+   - Kiểm định chất lượng định tuyến GAT+PPO live: Độ chính xác chọn nhánh (Push vs Pull), ECDF giảm áp suất so với `Uniform 50/50`, phân bố bẻ tải `|w1 - w2|` theo `cand_util_spread`, và Phễu lọc nhân quả Online FT.
 """
     with open(report_file, "w", encoding="utf-8") as f:
         f.write(content)
@@ -1654,6 +1907,7 @@ def main():
     plot_time_to_steer_11_stages()
     plot_nfv_proxy_and_gat_ppo_summary()
     plot_online_finetune_convergence()
+    plot_gat_routing_quality_audit()
 
     # 2. Chạy kiểm định thống kê học thuật KS-Test và lưu biểu đồ vào TARGET_DIR
     kstest_script = os.path.join(os.path.dirname(__file__), "validate_workload_kstest.py")

@@ -208,6 +208,7 @@ class TestPhase1ConfigsAndGraph(unittest.TestCase):
             ofproto = types.ModuleType("ryu.ofproto")
             ofproto.ether = types.ModuleType("ryu.ofproto.ether")
             ofproto.ether.ETH_TYPE_IP = 0x0800
+            ofproto.ether.ETH_TYPE_ARP = 0x0806
             ofproto.inet = types.ModuleType("ryu.ofproto.inet")
             ofproto.inet.IPPROTO_TCP = 6
             ofproto.inet.IPPROTO_UDP = 17
@@ -747,7 +748,10 @@ class TestPhase3GatPpoAndAiServer(unittest.TestCase):
 
         # Kiểm thử Suy luận E2E LightGBM + GAT+PPO trên Server thật + đo độ trễ
         env_std = DCNGymEnv(domain_randomization=False, seed=42)
-        obs, _ = env_std.reset(seed=42)
+        env_std.reset(seed=42)
+        env_std.edge_dead_mask[:] = False
+        env_std.edge_cap_mbps[:] = env_std.base_edge_cap_mbps
+        obs = env_std.get_observation()
         req = {
             "msg_type": "EARLY_FLOW_INFER_REQ",
             "flow_instance_id": "test_flow_e2e",
@@ -823,6 +827,315 @@ class TestPhase3GatPpoAndAiServer(unittest.TestCase):
         mean_gat_ms = float(np.mean(lat_gat))
         print(f"    [Perf] GAT+PPO (6D + End-to-End) mean latency = {mean_gat_ms:.3f} ms (gate < 2.5 ms)")
         self.assertLess(mean_gat_ms, 5.0)
+
+    def test_gat_ppo_symmetry_breaking_and_gat_ablation(self):
+        import copy
+        import torch
+        from ml_engine.routing.dcn_env import DCNGymEnv
+        from ml_engine.routing.ppo_agent import PPOAgent
+
+        ckpt = os.path.join(REPO_ROOT, "ml_engine", "routing", "saved_checkpoints", "best_gat_ppo_policy.pt")
+        agent = PPOAgent.load_checkpoint(ckpt)
+        env = DCNGymEnv(max_steps_per_episode=32, domain_randomization=False, seed=42)
+        env.reset(seed=42)
+
+        def _set_uniform_fabric(u_level: float):
+            env.edge_bg_mbps[:] = u_level * env.edge_cap_mbps
+            env.edge_ele_mbps[:] = 0.0
+            env.edge_drops[:] = 0.0
+            env.edge_queue_norm[:] = 0.0
+            env.edge_ecn_norm[:] = 0.0
+
+        p0_edges = env.current_demand["candidate_paths"][0]
+        p1_edges = env.current_demand["candidate_paths"][1]
+
+        # G1: Nghẽn bất đối xứng 88% (q=0.70, ecn=0.50) vs 10%
+        _set_uniform_fabric(0.10)
+        for e in p0_edges:
+            env.edge_ele_mbps[e] = 0.78 * env.edge_cap_mbps[e]
+            env.edge_queue_norm[e] = 0.70
+            env.edge_ecn_norm[e] = 0.50
+            env.edge_drops[e] = 5.0
+        w_g1, _, _ = agent.select_action(env.get_observation(), deterministic=True)
+        self.assertGreaterEqual(float(w_g1[1]), 0.80)
+        self.assertLessEqual(float(w_g1[0]), 0.20)
+
+        # G1-Reversed: Đảo ngược 10% vs 88% (chứng minh không thiên kiến thứ tự nhánh)
+        _set_uniform_fabric(0.10)
+        for e in p1_edges:
+            env.edge_ele_mbps[e] = 0.78 * env.edge_cap_mbps[e]
+            env.edge_queue_norm[e] = 0.70
+            env.edge_ecn_norm[e] = 0.50
+        w_rev, _, _ = agent.select_action(env.get_observation(), deterministic=True)
+        self.assertGreaterEqual(float(w_rev[0]), 0.80)
+
+        # G2: Queue/ECN-Only (cùng util=25%, chỉ nhánh 0 phình hàng đợi q=0.85, ecn=0.75)
+        _set_uniform_fabric(0.25)
+        for e in p0_edges:
+            env.edge_queue_norm[e] = 0.85
+            env.edge_ecn_norm[e] = 0.75
+        w_qonly, _, _ = agent.select_action(env.get_observation(), deterministic=True)
+        self.assertGreaterEqual(float(w_qonly[1]), 0.65)
+
+        # Cân bằng nhẹ 15% vs 15% -> giữ quanh 50/50
+        _set_uniform_fabric(0.15)
+        w_bal, _, _ = agent.select_action(env.get_observation(), deterministic=True)
+        self.assertLess(abs(float(w_bal[0]) - float(w_bal[1])), 0.08)
+
+        # G4: Ablation đa chặng (tắt actor_gat.gat1/gat2 khi các cạnh lân cận Agg0 nghẽn)
+        agent_nogat = copy.deepcopy(agent)
+        with torch.no_grad():
+            for name, param in agent_nogat.net.actor_gat.named_parameters():
+                if "gat1" in name or "gat2" in name:
+                    param.zero_()
+        _set_uniform_fabric(0.15)
+        obs_base = env.get_observation()
+        n0 = int(obs_base["candidate_next_nodes"][0])
+        for e_i, (u_i, v_i) in enumerate(zip(env.edge_src, env.edge_dst)):
+            if (u_i == n0 or v_i == n0) and e_i not in obs_base["candidate_uplink_edges"]:
+                env.edge_ele_mbps[e_i] = 0.70 * env.edge_cap_mbps[e_i]
+        obs_mh = env.get_observation()
+        w_full, _, _ = agent.select_action(obs_mh, deterministic=True)
+        w_nogat, _, _ = agent_nogat.select_action(obs_mh, deterministic=True)
+        self.assertGreater(float(w_full[1]), float(w_nogat[1]) + 0.10)
+
+    def test_v3_acceptance_gates_dead_link_severe_capacity_and_multik(self):
+        """Kiểm định 4 cổng nghiệm thu lõi v3: G1 Dead Link, G2 Severe 95%, G3 Capacity 50%, G4 Zero-Shot K=2,3,4."""
+        from ml_engine.routing.dcn_env import DCNGymEnv
+        from ml_engine.routing.ppo_agent import PPOAgent
+        from ml_engine.routing.water_filling_oracle import compute_water_filling_weights
+
+        ckpt = os.path.join(REPO_ROOT, "ml_engine", "routing", "saved_checkpoints", "best_gat_ppo_policy.pt")
+        agent = PPOAgent.load_checkpoint(ckpt)
+        env = DCNGymEnv(max_steps_per_episode=32, domain_randomization=False, seed=42)
+        env.reset(seed=42)
+        p0 = env.current_demand["candidate_paths"][0]
+        p1 = env.current_demand["candidate_paths"][1]
+
+        def _reset_fabric(bg_u=0.05):
+            env.reset(seed=42)
+            env.edge_dead_mask[:] = False
+            env.edge_cap_mbps[:] = env.base_edge_cap_mbps
+            env.edge_bg_mbps[:] = bg_u * env.edge_cap_mbps
+            env.edge_ele_mbps[:] = 0.0
+            env.edge_drops[:] = 0.0
+            env.edge_queue_norm[:] = 0.0
+            env.edge_ecn_norm[:] = 0.0
+
+        # G1: Dead Link Failover (u=1, cap=0, q=1, ecn=1, drop=100 vs 10%) -> w_dead <= 0.001
+        _reset_fabric(0.05)
+        for e in p0:
+            env.edge_dead_mask[e] = True
+            env.edge_cap_mbps[e] = 0.0
+            env.edge_bg_mbps[e] = 0.0
+            env.edge_drops[e] = 100.0
+            env.edge_queue_norm[e] = 1.0
+            env.edge_ecn_norm[e] = 1.0
+        for e in p1:
+            env.edge_bg_mbps[e] = 0.10 * env.edge_cap_mbps[e]
+        w_dead, _, _ = agent.select_action(env.get_observation(), deterministic=True)
+        self.assertLessEqual(float(w_dead[0]), 0.001)
+        self.assertGreaterEqual(float(w_dead[1]), 0.999)
+
+        # G2: Nghẽn cực đại (95% q=0.9 ecn=0.9 drop=20 vs 5%) -> >= 95/5
+        _reset_fabric(0.05)
+        for e in p0:
+            env.edge_bg_mbps[e] = 0.95 * env.edge_cap_mbps[e]
+            env.edge_queue_norm[e] = 0.90
+            env.edge_ecn_norm[e] = 0.90
+            env.edge_drops[e] = 20.0
+        w_sev, _, _ = agent.select_action(env.get_observation(), deterministic=True)
+        self.assertGreaterEqual(float(w_sev[1]), 0.95)
+        self.assertLessEqual(float(w_sev[0]), 0.05)
+
+        # G3: Lệch dung lượng (cap 50% vs 100%, cùng util=30%) -> |w1-w2| >= 0.30, w_deg <= 0.35
+        _reset_fabric(0.05)
+        for e in p0:
+            env.edge_cap_mbps[e] *= 0.50
+            env.edge_bg_mbps[e] = 0.30 * env.edge_cap_mbps[e]
+        for e in p1:
+            env.edge_bg_mbps[e] = 0.30 * env.edge_cap_mbps[e]
+        w_cap, _, _ = agent.select_action(env.get_observation(), deterministic=True)
+        self.assertLessEqual(float(w_cap[0]), 0.35)
+        self.assertGreaterEqual(float(w_cap[1] - w_cap[0]), 0.30)
+
+        # G4a: Zero-Shot K=3 và K=4 (nhánh 0 nghẽn 90%, q=0.8, ecn=0.7 vs nhánh khác 5%) -> w[0] < 0.08
+        env_r = DCNGymEnv(max_steps_per_episode=16, domain_randomization=True, seed=7)
+        for target_k in (3, 4):
+            found = 0
+            for s in range(400):
+                o, _ = env_r.reset(seed=8000 + s)
+                if len(o["candidate_paths"]) == target_k:
+                    env_r.edge_dead_mask[:] = False
+                    env_r.edge_cap_mbps[:] = env_r.base_edge_cap_mbps
+                    env_r.edge_bg_mbps[:] = 0.05 * env_r.edge_cap_mbps
+                    env_r.edge_ele_mbps[:] = 0.0
+                    env_r.edge_drops[:] = 0.0
+                    env_r.edge_queue_norm[:] = 0.0
+                    env_r.edge_ecn_norm[:] = 0.0
+                    c_paths = env_r.current_demand["candidate_paths"]
+                    excl_p0 = [e for e in c_paths[0] if all(e not in c_paths[j] for j in range(1, target_k))]
+                    if not excl_p0:
+                        excl_p0 = [c_paths[0][0]]
+                    for e in excl_p0:
+                        env_r.edge_ele_mbps[e] = 0.85 * env_r.edge_cap_mbps[e]
+                        env_r.edge_queue_norm[e] = 0.80
+                        env_r.edge_ecn_norm[e] = 0.70
+                    wk, _, _ = agent.select_action(env_r.get_observation(), deterministic=True)
+                    self.assertEqual(len(wk), target_k)
+                    self.assertLess(float(wk[0]), 0.08, f"K={target_k} rò tải vào nhánh 90%: {wk}")
+                    found += 1
+                    if found >= 2:
+                        break
+            self.assertGreaterEqual(found, 2, f"DCNGymEnv không sinh đủ topo K={target_k}")
+
+        # G4b: Oracle Gap >= 98% trên Canonical eval_env (12 eps chuẩn) so với Water-Filling Oracle
+        eval_env = DCNGymEnv(max_steps_per_episode=32, domain_randomization=False, seed=2000)
+        ppo_rs, wf_rs, uni_rs = [], [], []
+        for ep in range(12):
+            for mode, bucket in (("ppo", ppo_rs), ("wf", wf_rs), ("uni", uni_rs)):
+                o, _ = eval_env.reset(seed=2000 + ep)
+                done = False
+                while not done:
+                    if mode == "ppo":
+                        w, _, _ = agent.select_action(o, deterministic=True)
+                    elif mode == "wf":
+                        w = compute_water_filling_weights(o, demand_mbps=5.5, alive_floor=0.0)
+                    else:
+                        k = len(o["candidate_paths"])
+                        w = np.full(k, 1.0 / k, dtype=np.float32)
+                    o, r, term, trunc, _ = eval_env.step(w)
+                    bucket.append(r)
+                    done = term or trunc
+        gap_pct = 100.0 * (float(np.mean(ppo_rs)) - float(np.mean(uni_rs))) / max(
+            float(np.mean(wf_rs)) - float(np.mean(uni_rs)), 1e-6
+        )
+        print(f"    [Gate G4] GAT+PPO v3 Oracle Gap = {gap_pct:.2f}% (gate >= 98.0%)")
+        self.assertGreaterEqual(gap_pct, 98.0)
+
+    def test_v3_causal_online_ft_and_pull_reverse_and_intrarack_block(self):
+        """Kiểm định G5 (Causal Online FT 100%) và G6 (Client-Pull Reverse Steering + Intra-Rack Drop)."""
+        from ml_engine.ai_inference_server import DistributedAiInferenceServer
+        from ml_engine.routing.dcn_env import DCNGymEnv
+
+        env = DCNGymEnv(max_steps_per_episode=16, domain_randomization=False, seed=42)
+        env.reset(seed=42)
+        # Đặt nghẽn rõ rệt trên đường nhánh để vượt ngưỡng online_min_pressure_gate=0.18
+        env.edge_bg_mbps[:] = 0.05 * env.edge_cap_mbps
+        env.edge_ele_mbps[:] = 0.0
+        for e in env.current_demand["candidate_paths"][0]:
+            env.edge_ele_mbps[e] = 0.65 * env.edge_cap_mbps[e]
+            env.edge_queue_norm[e] = 0.55
+            env.edge_ecn_norm[e] = 0.35
+        obs = env.get_observation()
+        gs = {
+            "node_names": obs["node_names"],
+            "node_features": obs["node_features"].tolist(),
+            "edge_index": obs["edge_index"].tolist(),
+            "edge_attr": obs["edge_attr"].tolist(),
+            "edge_attr_utilization": obs["edge_attr_utilization"].tolist(),
+        }
+
+        tmp_dir = tempfile.mkdtemp()
+        try:
+            dec_csv = os.path.join(tmp_dir, "dec.csv")
+            srv = DistributedAiInferenceServer(
+                bind_addr="tcp://127.0.0.1:15557",
+                use_gat_ppo=True,
+                online_finetune=True,
+                online_batch_size=8,
+                online_min_delay_sec=0.15,
+                online_min_pressure_gate=0.18,
+                online_require_commit=True,
+                decision_log_path=dec_csv,
+            )
+            try:
+                # G6a: Intra-Rack (src_dpid == dst_dpid == 1) -> PHẢI bị chặn, không trả path_weights giả
+                rep_intra = srv.process_single_request({
+                    "msg_type": "EARLY_FLOW_INFER_REQ",
+                    "flow_instance_id": "fid_intra",
+                    "skip_classifier": True,
+                    "five_tuple": {
+                        "src_dpid": 1, "dst_dpid": 1,
+                        "src_ip": "10.0.0.1", "dst_ip": "10.0.0.2",
+                        "src_port": 50001, "dst_port": 5201, "proto": 6,
+                    },
+                    "flow_features_10": {"sbytes": 20000, "dbytes": 500, "Sload": 2e6, "Dload": 5e4},
+                    "graph_state_gt": gs,
+                })
+                self.assertEqual(rep_intra["ai_decision"]["is_elephant"], 0)
+                self.assertEqual(rep_intra["ai_decision"]["action_type"], "LOCAL_INTRA_RACK")
+                self.assertEqual(rep_intra["ai_decision"]["path_weights"], {})
+
+                # G6b: Client-Pull (dbytes >> sbytes) -> steer_direction == "reverse" & explicit_paths xuất phát từ dst_dpid (a6)
+                rep_pull = srv.process_single_request({
+                    "msg_type": "EARLY_FLOW_INFER_REQ",
+                    "flow_instance_id": "fid_pull_valid",
+                    "skip_classifier": True,
+                    "five_tuple": {
+                        "src_dpid": 1, "dst_dpid": 6,
+                        "src_ip": "10.0.0.1", "dst_ip": "10.0.0.21",
+                        "src_port": 50002, "dst_port": 5201, "proto": 6,
+                    },
+                    "flow_features_10": {"sbytes": 220, "dbytes": 45000, "Sload": 2.5e4, "Dload": 5.5e6},
+                    "graph_state_gt": gs,
+                })
+                self.assertEqual(rep_pull["ai_decision"]["is_elephant"], 1)
+                self.assertEqual(rep_pull["ai_decision"]["steer_direction"], "reverse")
+                exp_pull = rep_pull["ai_decision"].get("explicit_paths") or []
+                self.assertGreaterEqual(len(exp_pull), 2)
+                self.assertEqual(exp_pull[0]["hops"][0], "a6")
+                self.assertEqual(exp_pull[0]["hops"][-1], "a1")
+
+                # G5: Causal Online FT Gate:
+                # 1. fid_unsteered: chưa bao giờ committed và đã kết thúc -> phải bị loại
+                # 2. fid_short: committed nhưng kết thúc sau 50ms (< 150ms) -> phải bị loại
+                # 3. fid_pull_valid: committed và sống >= 200ms -> DUY NHẤT được thu nhận vào buffer!
+                for fid_name in ("fid_unsteered", "fid_short"):
+                    srv.process_single_request({
+                        "msg_type": "EARLY_FLOW_INFER_REQ",
+                        "flow_instance_id": fid_name,
+                        "skip_classifier": True,
+                        "five_tuple": {
+                            "src_dpid": 1, "dst_dpid": 6,
+                            "src_ip": "10.0.0.1", "dst_ip": "10.0.0.21",
+                            "src_port": 50010, "dst_port": 5201, "proto": 6,
+                        },
+                        "flow_features_10": {"sbytes": 40000, "dbytes": 500, "Sload": 5e6, "Dload": 5e4},
+                        "graph_state_gt": gs,
+                    })
+
+                t_base = time.time() - 0.30
+                srv.process_single_request({
+                    "msg_type": "CAUSAL_FEEDBACK_SYNC",
+                    "graph_state_gt": gs,
+                    "causal_feedback": {
+                        "committed": [
+                            {"flow_instance_id": "fid_short", "ts": t_base},
+                            {"flow_instance_id": "fid_pull_valid", "ts": t_base},
+                        ],
+                        "ended": [
+                            {"flow_instance_id": "fid_unsteered", "ts": t_base + 0.05},
+                            {"flow_instance_id": "fid_short", "ts": t_base + 0.05},
+                        ],
+                    },
+                })
+                self.assertEqual(srv._online_skipped_unsteered, 1)
+                self.assertEqual(srv._online_skipped_short, 1)
+                self.assertEqual(srv._online_causal_accepted, 1)
+                self.assertEqual(len(srv._online_batch_buf), 1)
+
+                # Kiểm tra cột P4 cand_max_queue_norm và steer_direction trong CSV
+                srv.flush_decision_logs()
+                with open(dec_csv, "r", encoding="utf-8") as f:
+                    hdr = f.readline().strip().split(",")
+                self.assertIn("cand_max_queue_norm", hdr)
+                self.assertIn("cand_max_ecn_norm", hdr)
+                self.assertIn("steer_direction", hdr)
+            finally:
+                srv.stop_online_trainer(flush_partial=False)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 class TestPhase4BenchmarkSuite(unittest.TestCase):
@@ -922,6 +1235,9 @@ class TestPhase4BenchmarkSuite(unittest.TestCase):
                 online_min_delay_sec=0.15,
                 online_history_path=online_hist,
                 online_checkpoint_path=online_ckpt,
+                online_min_pressure_gate=0.0,
+                online_min_ckpt_updates=1,
+                online_min_ckpt_pressure=0.0,
             )
             try:
                 ft_req = {
@@ -942,22 +1258,93 @@ class TestPhase4BenchmarkSuite(unittest.TestCase):
                     },
                     "skip_classifier": True,
                 }
-                # 1. Yêu cầu quá sát (< 150ms): Guard phải chặn chưa chấm reward
+                # 1. Yêu cầu quá sát (< 150ms) và chưa commit: Guard phải chặn chưa chấm reward
                 srv_ft.process_single_request(ft_req)
                 srv_ft.process_single_request(ft_req)
                 self.assertEqual(len(srv_ft._online_batch_buf), 0)
 
-                # 2. Giả lập các đợt cách nhau >= 200ms để gom đủ 1 mini-batch (4 transitions)
-                for _ in range(4):
-                    if srv_ft._last_online_transition is not None:
-                        srv_ft._last_online_transition["ts"] -= 0.25
-                    srv_ft.process_single_request(ft_req)
+                # 2. Giả lập 4 luồng đã STEER_COMMITTED cách nhau >= 250ms để gom đủ 1 mini-batch (4 transitions)
+                t_commit_past = time.time() - 0.30
+                for idx_ft in range(4):
+                    req_i = dict(ft_req)
+                    req_i["flow_instance_id"] = f"ft_causal_{idx_ft}"
+                    srv_ft.process_single_request(req_i)
+                srv_ft.process_single_request({
+                    "msg_type": "CAUSAL_FEEDBACK_SYNC",
+                    "graph_state_gt": ft_req["graph_state_gt"],
+                    "causal_feedback": {
+                        "committed": [
+                            {"flow_instance_id": f"ft_causal_{idx_ft}", "ts": t_commit_past}
+                            for idx_ft in range(4)
+                        ],
+                        "ended": [],
+                    },
+                })
             finally:
                 srv_ft.stop_online_trainer(flush_partial=True, wait_sec=5.0)
 
             self.assertGreaterEqual(srv_ft._online_ft_steps, 1)
             self.assertTrue(os.path.exists(online_hist))
             self.assertTrue(os.path.exists(online_ckpt))
+
+            # G5: Kiểm thử Miễn nhiễm Nhiễu Nền (mạng rỗi < 5% dù đã committed vẫn không được update hay lưu checkpoint)
+            idle_hist = os.path.join(tmp_dir, "idle_online_history.csv")
+            idle_ckpt = os.path.join(tmp_dir, "idle_online_ckpt.pt")
+            env_idle = DCNGymEnv(domain_randomization=False, seed=42)
+            env_idle.reset(seed=42)
+            env_idle.edge_dead_mask[:] = False
+            env_idle.edge_cap_mbps[:] = env_idle.base_edge_cap_mbps
+            env_idle.edge_bg_mbps[:] = 0.03 * env_idle.edge_cap_mbps
+            env_idle.edge_ele_mbps[:] = 0.0
+            env_idle.edge_drops[:] = 0.0
+            env_idle.edge_queue_norm[:] = 0.0
+            env_idle.edge_ecn_norm[:] = 0.0
+            obs_idle = env_idle.get_observation()
+            srv_idle = DistributedAiInferenceServer(
+                bind_addr="tcp://127.0.0.1:15559",
+                use_gat_ppo=True,
+                online_finetune=True,
+                online_batch_size=4,
+                online_min_delay_sec=0.15,
+                online_history_path=idle_hist,
+                online_checkpoint_path=idle_ckpt,
+            )
+            idle_req = {
+                "msg_type": "EARLY_FLOW_INFER_REQ",
+                "flow_instance_id": "idle_ft_test",
+                "five_tuple": ft_req["five_tuple"],
+                "flow_features_10": ft_req["flow_features_10"],
+                "graph_state_gt": {
+                    "node_names": obs_idle["node_names"],
+                    "node_features": obs_idle["node_features"].tolist(),
+                    "edge_index": obs_idle["edge_index"].tolist(),
+                    "edge_attr": obs_idle["edge_attr"].tolist(),
+                    "edge_attr_utilization": obs_idle["edge_attr_utilization"].tolist(),
+                },
+                "skip_classifier": True,
+            }
+            try:
+                t_idle_past = time.time() - 0.30
+                for idx_id in range(6):
+                    req_id = dict(idle_req)
+                    req_id["flow_instance_id"] = f"idle_ft_{idx_id}"
+                    srv_idle.process_single_request(req_id)
+                srv_idle.process_single_request({
+                    "msg_type": "CAUSAL_FEEDBACK_SYNC",
+                    "graph_state_gt": idle_req["graph_state_gt"],
+                    "causal_feedback": {
+                        "committed": [
+                            {"flow_instance_id": f"idle_ft_{idx_id}", "ts": t_idle_past}
+                            for idx_id in range(6)
+                        ],
+                        "ended": [],
+                    },
+                })
+            finally:
+                srv_idle.stop_online_trainer(flush_partial=True, wait_sec=5.0)
+            self.assertEqual(srv_idle._online_ft_steps, 0)
+            self.assertGreaterEqual(srv_idle._online_skipped_idle, 4)
+            self.assertFalse(os.path.exists(idle_ckpt))
 
             old_target, old_results = viz.TARGET_DIR, viz.RESULTS_DIR
             try:
@@ -970,6 +1357,779 @@ class TestPhase4BenchmarkSuite(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(tmp_dir, "chart_12_online_finetune_convergence.png")))
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+class TestPhase5P0IntegrityGates(unittest.TestCase):
+    """5 cổng kiểm định P0 mới (Tests 13-17): Valley-Free, Agg Disjoint, Make-Before-Break, NFV Proxy TTL/FIN, Priority 1000 Accounting & KPI."""
+
+    def _build_clean_graph_state(self):
+        from ml_engine.routing.dcn_env import DCNGymEnv
+
+        env = DCNGymEnv(domain_randomization=False, seed=42)
+        env.reset(seed=42)
+        env.edge_dead_mask[:] = False
+        env.edge_cap_mbps[:] = env.base_edge_cap_mbps
+        env.edge_bg_mbps[:] = 0.12 * env.edge_cap_mbps
+        env.edge_ele_mbps[:] = 0.0
+        env.edge_drops[:] = 0.0
+        env.edge_queue_norm[:] = 0.0
+        env.edge_ecn_norm[:] = 0.0
+        obs = env.get_observation()
+        graph_gt = {
+            "node_names": list(obs["node_names"]),
+            "node_features": obs["node_features"].tolist(),
+            "edge_index": obs["edge_index"].tolist(),
+            "edge_attr": obs["edge_attr"].tolist(),
+            "edge_attr_utilization": obs["edge_attr_utilization"].tolist(),
+        }
+        return env, graph_gt
+
+    def test_13_p0_valley_free_extra_dc_reverse(self):
+        """Test 13 (P0.2.1): Extra-DC Reverse (c1/c2 -> a*) PHẢI 100% Clos Valley-Free (2-hop, 0 đường vòng 4-hop)."""
+        from ml_engine.routing.ppo_agent import PPOAgent
+
+        ckpt = os.path.join(REPO_ROOT, "ml_engine", "routing", "saved_checkpoints", "best_gat_ppo_policy.pt")
+        agent = PPOAgent.load_checkpoint(ckpt)
+        _, graph_gt = self._build_clean_graph_state()
+
+        # Core c1 (DPID 33) -> Access a2 (DPID 2, Cluster 1: ag1, ag2)
+        obs_c1_a2 = agent.build_live_obs_from_graph_state(
+            graph_gt,
+            {"src_dpid": 33, "dst_dpid": 2, "src_ip": "10.0.0.254", "dst_ip": "10.0.0.6"},
+        )
+        self.assertIsNotNone(obs_c1_a2)
+        paths_c1 = obs_c1_a2["candidate_node_paths"]
+        self.assertEqual(len(paths_c1), 2, f"c1->a2 chỉ được có 2 nhánh Cluster 1, nhận: {paths_c1}")
+        for p in paths_c1:
+            self.assertEqual(len(p), 3, f"Phát hiện đường vòng vi phạm Clos Valley-Free: {p}")
+            self.assertEqual(p[0], "c1")
+            self.assertIn(p[1], ("ag1", "ag2"))
+            self.assertEqual(p[2], "a2")
+
+        # Core c2 (DPID 34) -> Access a6 (DPID 6, Cluster 2: ag3, ag4)
+        obs_c2_a6 = agent.build_live_obs_from_graph_state(
+            graph_gt,
+            {"src_dpid": 34, "dst_dpid": 6, "src_ip": "10.0.0.254", "dst_ip": "10.0.0.21"},
+        )
+        self.assertIsNotNone(obs_c2_a6)
+        paths_c2 = obs_c2_a6["candidate_node_paths"]
+        self.assertEqual(len(paths_c2), 2)
+        for p in paths_c2:
+            self.assertEqual(len(p), 3, f"Phát hiện đường vòng vi phạm Clos Valley-Free: {p}")
+            self.assertEqual(p[0], "c2")
+            self.assertIn(p[1], ("ag3", "ag4"))
+            self.assertEqual(p[2], "a6")
+
+    def test_14_p0_inter_cluster_disjoint_dst_agg(self):
+        """Test 14 (P0.2.1): Cặp nhánh Inter-Cluster PHẢI tách rời cả Core lẫn Agg đích khi còn sống, và tự gộp khi 1 Agg chết."""
+        from ml_engine.routing.ppo_agent import PPOAgent
+
+        ckpt = os.path.join(REPO_ROOT, "ml_engine", "routing", "saved_checkpoints", "best_gat_ppo_policy.pt")
+        agent = PPOAgent.load_checkpoint(ckpt)
+        _, graph_gt = self._build_clean_graph_state()
+
+        names = graph_gt["node_names"]
+        ei = graph_gt["edge_index"]
+        ea = graph_gt["edge_attr"]
+        # Ép ag3->a5 thấp tải hơn ag4->a5: không có overlap_pen_agg=2.0 cả 2 nhánh sẽ đụng cùng ag3!
+        for e_i in range(len(ei[0])):
+            u, v = names[ei[0][e_i]], names[ei[1][e_i]]
+            if (u, v) == ("ag3", "a5"):
+                ea[e_i][0] = 0.08
+            elif (u, v) == ("ag4", "a5"):
+                ea[e_i][0] = 0.25
+
+        obs_ic = agent.build_live_obs_from_graph_state(
+            graph_gt,
+            {"src_dpid": 1, "dst_dpid": 5, "src_ip": "10.0.0.1", "dst_ip": "10.0.0.17"},
+        )
+        self.assertIsNotNone(obs_ic)
+        paths = obs_ic["candidate_node_paths"]
+        self.assertEqual(len(paths), 2)
+        self.assertEqual(len(paths[0]), 5)
+        self.assertEqual(len(paths[1]), 5)
+        src_aggs = {paths[0][1], paths[1][1]}
+        cores = {paths[0][2], paths[1][2]}
+        dst_aggs = {paths[0][3], paths[1][3]}
+        self.assertEqual(src_aggs, {"ag1", "ag2"})
+        self.assertEqual(cores, {"c1", "c2"})
+        self.assertEqual(dst_aggs, {"ag3", "ag4"}, f"2 nhánh Inter-Cluster bị đụng cùng Agg đích: {paths}")
+
+        # Đánh sập liên kết ag4->a5 (cap_norm=0, util=1.0) -> nhánh 2 phải chuyển sang ag3 còn sống
+        for e_i in range(len(ei[0])):
+            u, v = names[ei[0][e_i]], names[ei[1][e_i]]
+            if (u, v) == ("ag4", "a5"):
+                ea[e_i][0] = 1.0
+                ea[e_i][1] = 0.0
+        obs_fail = agent.build_live_obs_from_graph_state(
+            graph_gt,
+            {"src_dpid": 1, "dst_dpid": 5, "src_ip": "10.0.0.1", "dst_ip": "10.0.0.17"},
+        )
+        self.assertIsNotNone(obs_fail)
+        self.assertTrue(all(p[3] == "ag3" for p in obs_fail["candidate_node_paths"]))
+
+    def test_15_p0_make_before_break_delete_flow_and_reconnect_scope(self):
+        """Test 15 (P0.1.1 + P0.2.2 + P0.2.3a + P0.2.4a): Make-Before-Break, flags/cookie 0x1000/0x950, DELETE_FLOW & reconnect scoping."""
+        import logging
+        import queue
+        import networkx as nx
+        import controller.controller as ctrl_mod
+
+        ctrl = ctrl_mod.MultiTierEcmpController.__new__(ctrl_mod.MultiTierEcmpController)
+        ctrl.logger = logging.getLogger("verify_p0_mbb")
+        ctrl.nfv_proxy_enabled = True
+        ctrl.gated_flowmod_idle_timeout = 60
+        ctrl.gated_flowmod_priority = 1000
+        ctrl.proxy_ports = {1: 99, 5: 99}
+        ctrl.host_db = {
+            "10.0.0.1": {"mac": "00:00:00:00:01:01", "dpid": 1, "port": 3},
+            "10.0.0.17": {"mac": "00:00:00:00:05:01", "dpid": 5, "port": 3},
+        }
+        ctrl.sw_name_to_dpid = {"a1": 1, "a5": 5, "ag1": 17, "ag3": 19, "c1": 33}
+        ctrl.topo_graph = nx.DiGraph()
+        ctrl.topo_graph.add_edge(1, 17, port=1)
+        ctrl.topo_graph.add_edge(17, 33, port=1)
+        ctrl.topo_graph.add_edge(33, 19, port=3)
+        ctrl.topo_graph.add_edge(19, 5, port=3)
+        ctrl.topo_graph.add_edge(5, 19, port=1)
+        ctrl.installed_biflows = {
+            (("10.0.0.1", 55000), ("10.0.0.17", 5201), 6): {
+                "flow_instance_id": "flow_p0_mbb_1",
+                "src_ip": "10.0.0.1",
+                "dst_ip": "10.0.0.17",
+                "src_port": 55000,
+                "dst_port": 5201,
+                "proto": 6,
+                "ingress_dpid": 1,
+                "t_birth": 1000.0,
+                "removed_dirs": 0,
+            },
+            (("10.0.0.5", 55001), ("10.0.0.17", 5201), 6): {
+                "flow_instance_id": "flow_other_switch",
+                "src_ip": "10.0.0.5",
+                "dst_ip": "10.0.0.17",
+                "src_port": 55001,
+                "dst_port": 5201,
+                "proto": 6,
+                "ingress_dpid": 2,
+                "t_birth": 1000.0,
+                "removed_dirs": 0,
+            },
+        }
+        ctrl.steered_biflow_meta = {}
+        ctrl.installed_groups = {(1, 1), (2, 1)}
+        ctrl.group_meta = {(1, 1): {}, (2, 1): {}}
+        ctrl.cut_through_promoted = {(1, "s1"), (2, "s2")}
+        ctrl.harvested_flows = {(1, "s1"), (2, "s2")}
+        ctrl.dormant_flows = {(1, "s1"): 1, (2, "s2"): 1}
+        ctrl.awakened_flows = {(1, "s1"): 1, (2, "s2"): 1}
+        ctrl.early_micro_stats = {(1, "s1"): 1, (2, "s2"): 1}
+        ctrl.elephant_candidates = {}
+        ctrl.flow_total_bytes = {}
+        ctrl.flow_gate_meta = {}
+        ctrl.gated_steered_flows = set()
+        ctrl.packet_in_accounting = {}
+        ctrl.early_tap_accounting = {}
+        ctrl.pending_early_probes = {}
+        ctrl.pending_tail_probes = {}
+        ctrl.telemetry_queue = queue.Queue()
+        ctrl._installed_proxy_uplink_rules = set()
+        ctrl._installed_egress_proxy_rules = set()
+
+        def _make_dp(dpid_val):
+            ofp = types.SimpleNamespace(
+                OFPFF_SEND_FLOW_REM=1,
+                OFPRR_IDLE_TIMEOUT=0,
+                OFPIT_APPLY_ACTIONS=4,
+                OFPGC_DELETE=2,
+                OFPGT_SELECT=1,
+                OFPG_ALL=0xFFFFFFFC,
+                OFPP_CONTROLLER=0xFFFFFFFD,
+                OFPCML_NO_BUFFER=0xFFFF,
+            )
+            prs = types.SimpleNamespace(
+                OFPMatch=lambda **kw: kw,
+                OFPActionOutput=lambda p, *a: ("OUT", p),
+                OFPInstructionActions=lambda t, acts: ("ACT", acts),
+                OFPInstructionGotoTable=lambda tid: ("GOTO", tid),
+                OFPGroupMod=lambda **kw: kw,
+                OFPPortDescStatsRequest=lambda dp, f: ("PDESC", dp.id),
+                OFPFlowMod=lambda **kw: kw,
+            )
+            return types.SimpleNamespace(id=dpid_val, ofproto=ofp, ofproto_parser=prs, send_msg=lambda m: None)
+
+        ctrl.datapaths = {d: _make_dp(d) for d in (1, 5, 17, 19, 33)}
+
+        call_seq = []
+        deleted_proxy_calls = []
+
+        ctrl._ensure_proxy_split_rules = lambda dp, dpid: call_seq.append(("SPLIT", dpid))
+        ctrl._push_proxy_flow_rule = lambda **kw: call_seq.append(("PUSH_PROXY", kw["src_dpid"], kw["dst_dpid"]))
+        ctrl._delete_proxy_flow_rule = lambda **kw: deleted_proxy_calls.append(kw)
+        ctrl.add_flow = lambda dp, priority, match, actions, instructions=None, idle_timeout=0, hard_timeout=0, flags=0, table_id=0, cookie=0: call_seq.append(
+            ("ADD_FLOW", dp.id, priority, cookie, flags)
+        )
+
+        ok = ctrl.steer_elephant_flow(
+            src_dpid=1, src_ip="10.0.0.1", dst_ip="10.0.0.17",
+            src_port=55000, dst_port=5201, proto=6,
+            selected_uplink_port=1,
+            path_weights={"1": 1.0},
+            explicit_paths=[{"uplink_neighbor": "ag1", "weight": 1.0, "hops": ["a1", "ag1", "c1", "ag3", "a5"]}],
+        )
+        self.assertTrue(ok)
+
+        idx_push = next(i for i, x in enumerate(call_seq) if x[0] == "PUSH_PROXY")
+        idx_egress = next(i for i, x in enumerate(call_seq) if x[0] == "ADD_FLOW" and x[2] == 950)
+        idx_mid = next(i for i, x in enumerate(call_seq) if x[0] == "ADD_FLOW" and x[3] == 0x1001)
+        idx_ingress = next(i for i, x in enumerate(call_seq) if x[0] == "ADD_FLOW" and x[2] == 1000 and x[1] == 1)
+
+        # Kiểm chứng nghiêm ngặt thứ tự Make-Before-Break: Proxy -> Egress 950 -> Mid E2E -> Ingress 1000
+        self.assertLess(idx_push, idx_egress, f"PUSH_PROXY phải chạy trước Egress 950: {call_seq}")
+        self.assertLess(idx_egress, idx_mid, f"Egress 950 phải chạy trước Mid E2E: {call_seq}")
+        self.assertLess(idx_mid, idx_ingress, f"Mid E2E phải chạy trước Ingress 1000: {call_seq}")
+
+        # Kiểm chứng flags=OFPFF_SEND_FLOW_REM và cookie=0x1000 / 0x950 / 0x1001
+        self.assertEqual(call_seq[idx_ingress], ("ADD_FLOW", 1, 1000, 0x1000, 1))
+        self.assertEqual(call_seq[idx_egress], ("ADD_FLOW", 5, 950, 0x950, 1))
+        self.assertEqual(call_seq[idx_mid][4], 0)
+
+        # Giả lập EventOFPFlowRemoved cho cookie=0x1000 -> PHẢI gọi _delete_proxy_flow_rule và phát bản ghi 0x1000
+        ev_rem_1000 = types.SimpleNamespace(
+            msg=types.SimpleNamespace(
+                datapath=ctrl.datapaths[1],
+                match={"ipv4_src": "10.0.0.1", "ipv4_dst": "10.0.0.17", "ip_proto": 6, "tcp_src": 55000, "tcp_dst": 5201},
+                cookie=0x1000,
+                duration_sec=65,
+                duration_nsec=0,
+                idle_timeout=60,
+                reason=0,
+                byte_count=1500000,
+                packet_count=1020,
+            )
+        )
+        ctrl.flow_removed_handler(ev_rem_1000)
+        self.assertEqual(len(deleted_proxy_calls), 1)
+        self.assertEqual(deleted_proxy_calls[0]["src_dpid"], 1)
+        self.assertEqual(deleted_proxy_calls[0]["dst_dpid"], 5)
+
+        # Kiểm chứng cô lập reconnect (P0.2.4a): switch DPID 1 reconnect KHÔNG được xóa biflow của DPID 2
+        ctrl.install_local_host_rules = lambda d: None
+        ev_feat = types.SimpleNamespace(msg=types.SimpleNamespace(datapath=ctrl.datapaths[1]))
+        ctrl.switch_features_handler(ev_feat)
+        self.assertEqual(len(ctrl.installed_biflows), 1)
+        only_rem = next(iter(ctrl.installed_biflows.values()))
+        self.assertEqual(only_rem["ingress_dpid"], 2)
+        self.assertIn((2, "s2"), ctrl.cut_through_promoted)
+        self.assertNotIn((1, "s1"), ctrl.cut_through_promoted)
+
+    def test_16_p0_nfv_proxy_ttl_eviction_and_fin_with_payload(self):
+        """Test 16 (P0.2.3b-d): NFV Proxy TTL Eviction, chống bounce-back unregistered và TCP FIN+payload vào OOO."""
+        from nfv_proxy.proxy_daemon import NfvProxyDaemon
+        from nfv_proxy.flowcell_protocol import TCP_FIN
+
+        daemon = NfvProxyDaemon(interfaces=["a1-proxy-int", "a5-proxy-int"], idle_ttl_sec=65.0)
+        fk = ("10.0.0.1", "10.0.0.17", 55010, 5201, 6)
+        daemon.handle_control_message(
+            {
+                "cmd": "UPSERT_FLOW",
+                "src_dpid": 1,
+                "dst_dpid": 5,
+                "five_tuple": {"src_ip": fk[0], "dst_ip": fk[1], "src_port": fk[2], "dst_port": fk[3], "proto": fk[4]},
+                "uplink_weights": {"1": 0.6, "2": 0.4},
+                "dst_host_port": 3,
+            },
+            now_ts=100.0,
+        )
+        self.assertEqual(len(daemon.flow_roles), 2)
+
+        # 1. Gói chưa đăng ký trên DPID=2 -> phải trả [] và tăng unregistered_drops (0 bounce-back loop)
+        raw_unreg = _build_eth_ipv4_tcp_frame(src_ip="10.0.0.9", dst_ip="10.0.0.21", sport=59999, dport=5201, seq=100)
+        self.assertEqual(daemon.process_raw_frame(2, raw_unreg, now_ts=101.0), [])
+        self.assertEqual(daemon.unregistered_drops, 1)
+
+        # 2. Quá hạn Idle TTL 65s -> sweep_idle_flows phải dọn sạch 100% flow_roles, slicer và reassembler
+        evicted = daemon.sweep_idle_flows(now_ts=170.0)
+        self.assertEqual(evicted, 2)
+        self.assertEqual(len(daemon.flow_roles), 0)
+        self.assertEqual(len(daemon.slicer.flow_states), 0)
+        self.assertEqual(len(daemon.reassembler.flow_routes), 0)
+        self.assertEqual(len(daemon.reassembler.streams), 0)
+
+        # 3. Kiểm chứng TCP FIN có payload_len > 0 KHÔNG nhảy vượt bộ đệm OOO (P0.2.3d) + _buffered_keys O(N_ooo)
+        reasm = EgressSlidingReassembler(reorder_timeout_sec=0.004)
+        reasm.register_flow(fk, dst_host_port=3, now_ts=1.0)
+        seg1 = _build_eth_ipv4_tcp_frame(src_ip=fk[0], dst_ip=fk[1], sport=fk[2], dport=fk[3], seq=1000, flags=0x10, payload=b"A" * 1000)
+        seg2 = _build_eth_ipv4_tcp_frame(src_ip=fk[0], dst_ip=fk[1], sport=fk[2], dport=fk[3], seq=2000, flags=0x10, payload=b"B" * 1000)
+        seg3_fin = _build_eth_ipv4_tcp_frame(src_ip=fk[0], dst_ip=fk[1], sport=fk[2], dport=fk[3], seq=3000, flags=(TCP_FIN | 0x10), payload=b"C" * 500)
+
+        out1 = reasm.process_packet(parse_ethernet_frame(seg1), now_ts=1.000)
+        self.assertEqual([parse_ethernet_frame(x).tcp_seq for x in out1], [1000])
+        self.assertEqual(len(reasm._buffered_keys), 0)
+
+        # Gửi FIN+payload (seq=3000) TRƯỚC seg2 (seq=2000) -> PHẢI được giữ lại trong OOO buffer!
+        out_fin_early = reasm.process_packet(parse_ethernet_frame(seg3_fin), now_ts=1.001)
+        self.assertEqual(out_fin_early, [], "TCP FIN có payload_len > 0 không được phép nhảy vượt bộ đệm OOO!")
+        self.assertIn(fk, reasm._buffered_keys)
+
+        # Gửi seg2 (seq=2000) -> PHẢI xả liền mạch [2000, 3000] đúng thứ tự, expected_seq=3501 (3000+500+1 FIN)
+        out2 = reasm.process_packet(parse_ethernet_frame(seg2), now_ts=1.002)
+        self.assertEqual([parse_ethernet_frame(x).tcp_seq for x in out2], [2000, 3000])
+        self.assertEqual(len(reasm._buffered_keys), 0)
+        self.assertEqual(reasm.streams[fk].expected_seq, 3501)
+
+    def test_17_p0_priority1000_accounting_merge_labels_and_kpi_integrity(self):
+        """Test 17 (P0.1.2 + P0.1.3 + P0.3.1): Cộng dồn 0x150+0x1000, thống nhất nhãn 3 module & công thức KPI chuẩn."""
+        import pandas as pd
+        from controller.management_plane import BiFlowStitcher, ComprehensiveManagementPlane
+        from ml_engine.classifier.preprocess import load_and_preprocess_dataset
+        from evaluate.benchmark_compare import compute_snapshot_kpis
+
+        stitcher = BiFlowStitcher(ttl_sec=3.0, s_threshold_bytes=65536, min_elephant_dur_sec=0.020)
+        fid = "flow_10.0.0.29_57347_10.0.0.19_5203_6_1000000"
+
+        # 1. Chụp sớm 8ms
+        stitcher.add_event({
+            "type": "EARLY_FLOW_STATS",
+            "flow_instance_id": fid,
+            "src_ip": "10.0.0.29", "dst_ip": "10.0.0.19",
+            "src_port": 57347, "dst_port": 5203, "proto": 6,
+            "sbytes": 14000, "dbytes": 600, "Spkts": 10, "Dpkts": 8,
+            "dur": 0.008, "start_time_epoch": 1000.0, "timestamp": 1000.008,
+        })
+        _ = stitcher.drain_committed()
+
+        # 2. Kích hoạt Priority 1000 (FLOW_STEER_ACTIVE)
+        stitcher.add_event({
+            "type": "FLOW_STEER_ACTIVE",
+            "flow_instance_id": fid,
+            "src_ip": "10.0.0.29", "dst_ip": "10.0.0.19",
+            "src_port": 57347, "dst_port": 5203, "proto": 6,
+            "idle_timeout": 60, "t_birth": 1000.0, "timestamp": 1000.050,
+        })
+
+        # 3. Cả 2 chiều 0x150 hết hạn sớm (bị che bởi 0x1000 tại ~45KB) + 0x950 Egress (phải bỏ qua)
+        stitcher.add_event({
+            "type": "FLOW_REMOVED", "cookie": 0x150, "expect_steered_followup": True,
+            "flow_instance_id": fid,
+            "src_ip": "10.0.0.29", "dst_ip": "10.0.0.19", "src_port": 57347, "dst_port": 5203, "proto": 6,
+            "bytes": 45560, "pkts": 32, "dur": 0.050, "start_time_epoch": 1000.0, "t_end_epoch": 1000.050,
+            "timestamp": 1002.050,
+        })
+        stitcher.add_event({
+            "type": "FLOW_REMOVED", "cookie": 0x150, "expect_steered_followup": True,
+            "flow_instance_id": fid,
+            "src_ip": "10.0.0.19", "dst_ip": "10.0.0.29", "src_port": 5203, "dst_port": 57347, "proto": 6,
+            "bytes": 24000, "pkts": 464, "dur": 4.050, "start_time_epoch": 1000.0, "t_end_epoch": 1004.050,
+            "timestamp": 1006.050,
+        })
+        stitcher.add_event({
+            "type": "FLOW_REMOVED", "cookie": 0x950, "is_egress_rule": True,
+            "flow_instance_id": fid,
+            "src_ip": "10.0.0.29", "dst_ip": "10.0.0.19", "src_port": 57347, "dst_port": 5203, "proto": 6,
+            "bytes": 999999, "pkts": 700, "dur": 4.000, "start_time_epoch": 1000.0, "t_end_epoch": 1004.050,
+            "timestamp": 1064.050,
+        })
+        # Chưa có 0x1000 -> tuyệt đối không được commit sớm với 45KB!
+        self.assertEqual(len(stitcher.drain_committed()), 0)
+
+        # 4. Luật Priority 1000 (0x1000) hết hạn -> cộng dồn 45560 + 1200000 = 1245560B, dur = 4.050s, label = 0 (Elephant)
+        stitcher.add_event({
+            "type": "FLOW_REMOVED", "cookie": 0x1000, "is_steered_rule": True,
+            "flow_instance_id": fid,
+            "src_ip": "10.0.0.29", "dst_ip": "10.0.0.19", "src_port": 57347, "dst_port": 5203, "proto": 6,
+            "bytes": 1200000, "pkts": 820, "dur": 4.000, "start_time_epoch": 1000.0, "t_end_epoch": 1004.050,
+            "timestamp": 1064.050,
+        })
+        committed = stitcher.drain_committed()
+        early_lbl = stitcher.drain_early_labeled()
+        self.assertEqual(len(committed), 1)
+        self.assertEqual(committed[0]["sbytes"], 1245560)
+        self.assertEqual(committed[0]["dbytes"], 24000)
+        self.assertEqual(committed[0]["Spkts"], 852)
+        self.assertAlmostEqual(committed[0]["dur"], 4.050, places=3)
+        self.assertEqual(len(early_lbl), 1)
+        self.assertEqual(early_lbl[0]["final_sbytes"], 1245560)
+        self.assertEqual(early_lbl[0]["label"], 0, "Luồng Voi đã bẻ lái PHẢI giữ nhãn 0 (True Elephant)!")
+
+        # 5. Kiểm chứng thống nhất 100% nhãn True Elephant giữa BiFlowStitcher, preprocess.py và benchmark_compare.py
+        tmp_dir = tempfile.mkdtemp(prefix="verify_p0_lbl_")
+        try:
+            # 12 mẫu đa dạng (Push Ele, Pull Ele, Symmetric 40KB+40KB = NOT Ele, Microburst 90KB/10ms = NOT Ele, Small Mice)
+            sample_cases = [
+                (120000, 2000, 0.500),  # Ele (Push)
+                (2000, 120000, 0.500),  # Ele (Pull)
+                (40000, 40000, 0.500),  # Med (NOT Ele vì max(s,d)=40KB < 64KB)
+                (90000, 1000, 0.015),   # Microburst (NOT Ele vì dur<=0.020)
+                (5000, 1000, 0.010),    # Small Mice
+                (80000, 1000, 0.050),   # Ele
+                (1000, 80000, 0.050),   # Ele
+                (30000, 35000, 0.200),  # Med (NOT Ele)
+                (70000, 500, 0.019),    # Microburst (NOT Ele)
+                (2000, 500, 0.005),     # Small Mice
+                (100000, 3000, 0.800),  # Ele
+                (4000, 4000, 0.008),    # Small Mice
+            ]
+            # BiFlowStitcher
+            st_labels = [
+                stitcher._create_early_labeled_record(
+                    {"sbytes": 1000, "dbytes": 500, "Spkts": 2, "Dpkts": 1, "dur": 0.008, "timestamp_epoch_ms": 1000},
+                    f"f_{i}", sb, db, dr,
+                )["label"]
+                for i, (sb, db, dr) in enumerate(sample_cases)
+            ]
+            ele_stitcher = sum(1 for lbl in st_labels if lbl == 0)
+
+            # benchmark_compare.py
+            pd.DataFrame([
+                {"sbytes": sb, "dbytes": db, "dur": dr} for sb, db, dr in sample_cases
+            ]).to_csv(os.path.join(tmp_dir, "completed_flows_dataset.csv"), index=False)
+            b_kpi = compute_snapshot_kpis("Test", tmp_dir)
+            self.assertEqual(b_kpi["elephant_count"], ele_stitcher)
+
+            # preprocess.py (nhân đôi mẫu để Stratified split 80/20 có đủ class)
+            rows_p = []
+            for rep in range(3):
+                for i, (sb, db, dr) in enumerate(sample_cases):
+                    rows_p.append({
+                        "sbytes": 1000, "dbytes": 500, "Spkts": 2, "Dpkts": 1, "dur": 0.008,
+                        "final_sbytes": sb, "final_dbytes": db, "final_dur": dr, "label": 1,
+                    })
+            csv_p = os.path.join(tmp_dir, "early_test.csv")
+            pd.DataFrame(rows_p).to_csv(csv_p, index=False)
+            split_res = load_and_preprocess_dataset(csv_p, classification_tier="3class", feature_set="dual_scale", test_size=0.25)
+            ele_pre = int((split_res["y_train"] == 0).sum() + (split_res["y_test"] == 0).sum())
+            self.assertEqual(ele_pre, ele_stitcher * 3)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        # 6. Kiểm chứng sửa KPI trong management_plane.py (P0.3.1): không đỉnh ảo flow_throughput, có qdisc_drops & jains_active
+        mp = ComprehensiveManagementPlane.__new__(ComprehensiveManagementPlane)
+        mp.s_threshold_bytes = 65536
+        mp.min_elephant_dur_sec = 0.020
+        mp.bw_core_agg, mp.bw_core_inet, mp.bw_agg_access, mp.bw_access_host = 20.0, 40.0, 15.0, 15.0
+        self.assertEqual(mp.get_link_type_and_capacity("ag1", "c1")[0], "Core-Agg")
+        self.assertEqual(mp.get_link_type_and_capacity("ag1", "ag2")[0], "Internal-Fabric")
+        self.assertEqual(mp.get_link_type_and_capacity("ag1", "a1")[0], "Agg-Access")
+
+        kpi_out = mp.compute_and_save_kpis(
+            flow_records=[{"sbytes": 50000, "dbytes": 1000, "dur": 0.005, "Sload": 5e7, "Dload": 0.0, "hop_count": 2}],
+            link_records=[
+                {"link_type": "Access-Host", "tx_rate_mbps": 0.0, "utilization_pct": 0.0, "tx_dropped_delta": 0, "qdisc_drops_delta": 0, "tx_packets_delta": 100, "tx_bytes_delta": 100000},
+                {"link_type": "Core-Agg", "tx_rate_mbps": 10.0, "utilization_pct": 50.0, "tx_dropped_delta": 2, "qdisc_drops_delta": 8, "tx_packets_delta": 990, "tx_bytes_delta": 990000},
+                {"link_type": "Core-Agg", "tx_rate_mbps": 10.0, "utilization_pct": 50.0, "tx_dropped_delta": 0, "qdisc_drops_delta": 0, "tx_packets_delta": 900, "tx_bytes_delta": 900000},
+                {"link_type": "Core-Agg", "tx_rate_mbps": 0.0, "utilization_pct": 0.0, "tx_dropped_delta": 0, "qdisc_drops_delta": 0, "tx_packets_delta": 0, "tx_bytes_delta": 0},
+            ],
+            health_records=[],
+            now_str="2026-12-03 12:00:00",
+        )
+        self.assertEqual(kpi_out["total_network_throughput_mbps"], 0.0, "Không được fallback sang flow_throughput gây đỉnh ảo!")
+        self.assertEqual(kpi_out["total_network_drops"], 10)
+        self.assertAlmostEqual(kpi_out["overall_packet_loss_rate_pct"], 0.5, places=3)
+        self.assertAlmostEqual(kpi_out["jains_active_core_agg"], 1.0, places=4)
+        self.assertLess(kpi_out["jains_fairness_index"], 0.70)
+
+    def test_18_p04_xai_classifier_profiles_and_server_e2e(self):
+        """Test 18 (P0.4-A): Kiểm tra 3 profile XAI sạch (loại tail_dur), Subgroup Metadata & Calibrated Classifier."""
+        import pickle
+        import pandas as pd
+        from ml_engine.classifier.preprocess import load_and_preprocess_dataset, extract_features_from_dict
+        from ml_engine.classifier.train_multiclass import compute_ece_brier
+
+        reg_path = os.path.join(REPO_ROOT, "ml_engine", "classifier", "parameters", "xai_selected_profiles.json")
+        self.assertTrue(os.path.isfile(reg_path), "Thiếu xai_selected_profiles.json!")
+        with open(reg_path, "r", encoding="utf-8") as f:
+            reg = json.load(f)
+        profiles = reg.get("profiles") or {}
+        self.assertGreaterEqual(len(profiles), 3, "Phải có ít nhất 3 profile XAI để đối chuẩn!")
+        for p_name, cols in profiles.items():
+            self.assertNotIn("tail_dur", cols, f"Profile {p_name} không được chứa confounder tail_dur!")
+
+        # Kiểm chứng load_and_preprocess_dataset với return_subgroups=True
+        tmp_dir = tempfile.mkdtemp(prefix="verify_p04_cls_")
+        try:
+            rng = np.random.default_rng(123)
+            rows = []
+            for i in range(60):
+                is_ele = i < 20
+                is_med = 20 <= i < 35
+                proto = 17 if (i % 5 == 0) else 6
+                is_pull = (i % 2 == 1) and (proto == 6)
+                sb = int(rng.integers(800, 12000) if is_pull else rng.integers(12000, 50000))
+                db = int(rng.integers(12000, 50000) if is_pull else rng.integers(400, 2000))
+                fsb = 120000 if (is_ele and not is_pull) else (25000 if is_med else 3000)
+                fdb = 120000 if (is_ele and is_pull) else 1500
+                rows.append({
+                    "sbytes": sb, "dbytes": db, "Spkts": 20, "Dpkts": 15,
+                    "dur": 0.023, "Sload": sb * 10.0, "Dload": db * 10.0,
+                    "protocol": proto, "final_sbytes": fsb, "final_dbytes": fdb,
+                    "final_dur": 0.500 if is_ele else (0.100 if is_med else 0.008),
+                    "tot_obs_bytes": sb + db, "tot_obs_pkts": 35,
+                    "tail_byte_rate": (sb + db) / 0.023, "delta_bytes_tail": (sb + db) * 0.4,
+                    "syn_ack_rtt_ms": 1.2, "fin_rst_seen": 0 if is_ele else 1,
+                    "tail_finished_early": 0 if is_ele else 1, "non_mss_data_pkts": 2,
+                    "tail_vs_early_ratio": 1.4, "locality": "inter_rack", "start_time_epoch": 1000.0 + i,
+                    "label": 0 if is_ele else 1,
+                })
+            csv_p = os.path.join(tmp_dir, "xai_test.csv")
+            pd.DataFrame(rows).to_csv(csv_p, index=False)
+            prep = load_and_preprocess_dataset(
+                csv_p, classification_tier="3class", feature_set="xai_directional_guarded", return_subgroups=True
+            )
+            self.assertIn("subgroup_train", prep)
+            self.assertIn("subgroup_test", prep)
+            self.assertEqual(len(prep["X_train"]), len(prep["subgroup_train"]))
+            self.assertEqual(len(prep["X_test"]), len(prep["subgroup_test"]))
+            self.assertEqual(prep["X_train"].shape[1], len(profiles["xai_directional_guarded"]))
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        # Kiểm chứng best_classifier.pkl & Calibration helper
+        best_pkl = os.path.join(REPO_ROOT, "ml_engine", "classifier", "models", "best_classifier.pkl")
+        self.assertTrue(os.path.isfile(best_pkl), "Thiếu best_classifier.pkl!")
+        with open(best_pkl, "rb") as f:
+            pkg = pickle.load(f)
+        model_obj = pkg["model"] if isinstance(pkg, dict) else pkg
+        self.assertTrue(hasattr(model_obj, "optimal_threshold_") or (isinstance(pkg, dict) and "optimal_threshold_" in pkg))
+        self.assertTrue(hasattr(model_obj, "feature_set_name_") or (isinstance(pkg, dict) and "feature_set_name_" in pkg))
+        f_cols = list(getattr(model_obj, "feature_name_", profiles["xai_directional_guarded"]))
+        x_df = extract_features_from_dict({
+            "sbytes": 18000, "dbytes": 1200, "Spkts": 14, "Dpkts": 6, "dur": 0.023,
+            "Sload": 6e6, "Dload": 4e5, "protocol": 6, "fin_rst_seen": 0, "tail_finished_early": 0,
+        }, f_cols)
+        self.assertEqual(list(x_df.columns), f_cols)
+        ece, brier, _, _ = compute_ece_brier(np.array([1, 0, 1, 0, 1, 0]), np.array([0.85, 0.10, 0.78, 0.22, 0.90, 0.15]))
+        self.assertGreaterEqual(ece, 0.0)
+        self.assertLessEqual(ece, 1.0)
+        self.assertGreaterEqual(brier, 0.0)
+
+    def test_19_p04_r4_cmdp_reward_and_online_surrogate_sign_audit(self):
+        """Test 19 (P0.4-B): Kiểm tra R4RewardState, (1-gamma) scale trong DCNGymEnv & dấu của Online R4 Surrogate."""
+        from ml_engine.routing.dcn_env import DCNGymEnv
+        from ml_engine.routing.reward_functions import (
+            R4RewardState,
+            compute_online_r4_surrogate_reward,
+        )
+
+        st = R4RewardState()
+        sd = st.state_dict()
+        ld, le = st.update_dual(mean_drop=0.05, mean_ecn=0.80, lr_scale=1.0)
+        self.assertGreater(ld, sd["lam_drop"])
+        self.assertGreater(le, sd["lam_ecn"])
+        st2 = R4RewardState()
+        st2.load_state_dict(sd)
+        self.assertAlmostEqual(st2.lam_drop, 1.5, places=5)
+
+        env = DCNGymEnv(max_steps_per_episode=8, domain_randomization=False, seed=42, reward_mode="r4", gamma=0.70, r4_state=st2)
+        obs, _ = env.reset(seed=42)
+        k = len(obs["candidate_paths"])
+        w = np.full(k, 1.0 / k, dtype=np.float32)
+        _, rew, _, _, info = env.step(w)
+        self.assertEqual(info["reward_mode"], "r4")
+        self.assertIn("v3_reward", info)
+        self.assertIn("convex_cost", info)
+        self.assertAlmostEqual(rew, info["r4_reward"], places=6)
+
+        # Online R4 Surrogate Sign Audit: Đường 0 nghẽn (0.85), Đường 1 thoáng (0.25)
+        r_good, _ = compute_online_r4_surrogate_reward(
+            post_path_utils=[0.85, 0.25],
+            post_path_queues=[0.45, 0.05],
+            post_path_ecns=[0.40, 0.02],
+            action_weights=[0.20, 0.80],
+            drop_rate=0.0,
+            est_demand_mbps=6.0,
+            cand_cap_mbps=[15.0, 15.0],
+            path_dead_mask=[False, False],
+            r4_state=st2,
+            gamma=0.70,
+        )
+        r_bad, _ = compute_online_r4_surrogate_reward(
+            post_path_utils=[0.85, 0.25],
+            post_path_queues=[0.45, 0.05],
+            post_path_ecns=[0.40, 0.02],
+            action_weights=[0.80, 0.20],
+            drop_rate=0.0,
+            est_demand_mbps=6.0,
+            cand_cap_mbps=[15.0, 15.0],
+            path_dead_mask=[False, False],
+            r4_state=st2,
+            gamma=0.70,
+        )
+        r_dead, _ = compute_online_r4_surrogate_reward(
+            post_path_utils=[0.85, 0.25],
+            post_path_queues=[0.45, 0.05],
+            post_path_ecns=[0.40, 0.02],
+            action_weights=[0.50, 0.50],
+            drop_rate=0.50,
+            est_demand_mbps=6.0,
+            cand_cap_mbps=[15.0, 15.0],
+            path_dead_mask=[True, False],
+            r4_state=st2,
+            gamma=0.70,
+        )
+        self.assertGreater(r_good, r_bad, "Đẩy sang đường thoáng PHẢI có Online R4 Surrogate cao hơn đường nghẽn!")
+        self.assertGreater(r_good, r_dead, "Đẩy vào đường đứt PHẢI bị phạt nặng hơn đường thoáng!")
+
+        # Trường hợp hậu bẻ lái đạt cân bằng Water-Filling (post_path_utils=[0.60, 0.60]):
+        # Surrogate phải nhận diện hành động bẻ lái lệch w=[0.0, 1.0] là CÓ LỢI (regret_r > 0) so với w=[0.5, 0.5] (regret_r == 0.0)!
+        _, brk_steer = compute_online_r4_surrogate_reward(
+            post_path_utils=[0.60, 0.60],
+            post_path_queues=[0.10, 0.10],
+            post_path_ecns=[0.05, 0.05],
+            action_weights=[0.0, 1.0],
+            drop_rate=0.0,
+            est_demand_mbps=6.0,
+            cand_cap_mbps=[15.0, 15.0],
+            path_dead_mask=[False, False],
+            r4_state=st2,
+            gamma=0.70,
+        )
+        _, brk_eq = compute_online_r4_surrogate_reward(
+            post_path_utils=[0.60, 0.60],
+            post_path_queues=[0.10, 0.10],
+            post_path_ecns=[0.05, 0.05],
+            action_weights=[0.50, 0.50],
+            drop_rate=0.0,
+            est_demand_mbps=6.0,
+            cand_cap_mbps=[15.0, 15.0],
+            path_dead_mask=[False, False],
+            r4_state=st2,
+            gamma=0.70,
+        )
+        self.assertGreater(brk_steer["regret_r"], 0.0, "Trạng thái hậu bẻ lái cân bằng PHẢI ghi nhận regret_r > 0!")
+        self.assertAlmostEqual(brk_eq["regret_r"], 0.0, places=5)
+
+    def test_20_p04_online_ft_r4_stability_log_sigma_and_kl_guard(self):
+        """Test 20 (P0.4-B/C): Kiểm tra log_sigma unblocked (EntStd>0), ret_rms online soft-reset, explored filter & Adaptive KL Guard."""
+        from ml_engine.routing.dcn_env import DCNGymEnv
+        from ml_engine.routing.ppo_agent import PPOAgent, PPOHyperParams, zero_sum_log_prob
+        from ml_engine.ai_inference_server import DistributedAiInferenceServer
+
+        hp = PPOHyperParams(gamma=0.70, init_sigma=0.22, reward_mode="r4")
+        agent = PPOAgent(hp=hp)
+        agent.ret_rms.count = 50000.0
+        sig_proj = agent.project_log_sigma(0.90 * 0.08)
+        self.assertLessEqual(sig_proj, 0.0725)
+        agent.soft_reset_ret_rms_for_online(32.0)
+        self.assertLessEqual(agent.ret_rms.count, 32.0)
+
+        anchor = copy.deepcopy(agent.net) if "copy" in globals() else __import__("copy").deepcopy(agent.net)
+        for p in anchor.parameters():
+            p.requires_grad_(False)
+
+        env = DCNGymEnv(max_steps_per_episode=16, domain_randomization=False, seed=42, reward_mode="r4", gamma=0.70)
+        obs, _ = env.reset(seed=42)
+        ents, kls = [], []
+        import torch
+        for step_b in range(6):
+            tr_batch = []
+            for _ in range(12):
+                _, mu, sig, val, alive = agent.net.forward_policy(obs, compute_value=True)
+                n_a = int(alive.sum().item())
+                eps = torch.randn_like(mu) * alive.to(mu.dtype)
+                eps_c = (eps - eps.sum() / float(max(n_a, 1))) * alive.to(mu.dtype)
+                u_t = (mu + sig * eps_c).detach()
+                w_np = torch.softmax(u_t, dim=-1).numpy().astype(np.float32)
+                lp_f = float(zero_sum_log_prob(u_t, mu, sig, alive_mask=alive).item())
+                next_obs, r, term, trunc, _ = env.step(w_np)
+                tr_batch.append({
+                    "obs": obs, "action": w_np, "raw_u": u_t.numpy().astype(np.float32),
+                    "log_prob": lp_f, "value": float(val.item()), "reward": float(r),
+                    "done": True, "terminated": True,
+                })
+                obs = next_obs
+                if term or trunc:
+                    obs, _ = env.reset(seed=100 + step_b)
+            st = agent.online_fine_tune_batch(
+                tr_batch, lr=1e-4, ppo_epochs=2, clip_eps=0.10,
+                anchor_net=anchor, kl_anchor_coef=0.15, sigma_cap=0.08, mean_only_kl_anchor=True,
+            )
+            ents.append(float(st["entropy"]))
+            kls.append(float(st["approx_kl"]))
+            self.assertLessEqual(float(st["sigma"]), 0.0805)
+            self.assertGreaterEqual(float(st["sigma"]), agent.hp.min_sigma - 1e-5)
+
+        self.assertGreater(float(np.std(ents)), 0.0, "log_sigma PHẢI cập nhật tự do (EntStd > 0) dưới sigma_cap!")
+        self.assertLessEqual(max(kls), 0.35, "Online FT với Mean-Only KL Anchor phải giữ MaxKL <= 0.35!")
+
+        # Kiểm chứng Adaptive KL Guard và skip_swap trên DistributedAiInferenceServer
+        srv = DistributedAiInferenceServer.__new__(DistributedAiInferenceServer)
+        srv.online_finetune = True
+        srv.gat_ppo = agent
+        srv._trainer_agent = agent
+        srv._pretrained_anchor_net = anchor
+        srv._online_ft_steps = 0
+        srv._online_kl_anchor_coef = 0.15
+        srv._online_ema_score = None
+        srv._best_online_score = -1e9
+        srv._online_saved_count = 0
+        srv.online_min_ckpt_updates = 10
+        srv.online_min_ckpt_pressure = 0.5
+        srv.online_checkpoint_path = None
+        srv.online_history_path = None
+        srv._ready_online_state_dict = None
+        srv._online_causal_accepted = 10
+        srv._online_skipped_unsteered = 0
+        srv._online_skipped_short = 0
+        srv._online_skipped_idle = 0
+
+        # Mock trả về approx_kl = 0.05, kl_anchor = 0.42 (> 0.35) -> PHẢI nâng kl_anchor_coef theo kl_anchor, rollback trainer & chặn _ready_online_state_dict!
+        orig_ft = agent.online_fine_tune_batch
+        w_before_hash = float(sum(p.abs().sum().item() for p in agent.net.parameters()))
+        def _fake_ft_drift(*a, **kw):
+            with torch.no_grad():
+                for p in agent.net.parameters():
+                    p.add_(0.05)
+            return {
+                "policy_loss": 0.0, "value_loss": 0.01, "entropy": -1.5,
+                "approx_kl": 0.05, "kl_anchor": 0.42, "critic_r2": 0.5, "sigma": 0.072,
+            }
+        agent.online_fine_tune_batch = _fake_ft_drift
+        try:
+            srv._run_online_batch_update([{
+                "transition": tr_batch[0], "reward": 0.1, "jains": 0.9,
+                "jains_local": 0.95, "max_util": 0.5, "drop_rate": 0.0,
+                "max_queue_norm": 0.1, "max_ecn_norm": 0.05, "cand_pressure": 0.4,
+            }])
+        finally:
+            agent.online_fine_tune_batch = orig_ft
+        w_after_hash = float(sum(p.abs().sum().item() for p in agent.net.parameters()))
+        self.assertGreater(srv._online_kl_anchor_coef, 0.15, "KL Guard PHẢI tăng kl_anchor_coef khi kl_anchor > 0.25!")
+        self.assertIsNone(srv._ready_online_state_dict, "KL Guard PHẢI chặn hoán đổi trọng số khi kl_anchor > 0.35!")
+        self.assertAlmostEqual(w_after_hash, w_before_hash, places=4, msg="KL Guard PHẢI rollback trainer weights khi skip_swap!")
+
+        # Kiểm chứng lọc nhánh đứt khi thu hoạch transition online (không để drop=1.0 giả của nhánh đứt làm nhiễm CMDP)
+        import queue as _q
+        srv.online_require_commit = True
+        srv.online_min_delay_sec = 0.05
+        srv.online_max_delay_sec = 5.0
+        srv.online_min_pressure_gate = 0.05
+        srv.online_batch_size = 16
+        srv._online_batch_buf = []
+        srv._online_train_queue = _q.Queue(maxsize=8)
+        srv._pending_online_decisions = {
+            "f_dead_test": {
+                "obs": obs, "action": np.array([0.0, 1.0], dtype=np.float32),
+                "raw_u": np.array([-5.0, 0.0], dtype=np.float32), "log_prob": -0.5, "value": 0.1,
+                "explored": True, "ts": 100.0, "committed_ts": 100.01, "ended_ts": None,
+                "cand_edge_name_paths": [[("a1", "ag1")], [("a1", "ag2")]],
+                "cand_pressures": [2.85, 0.45], "cand_cap_mbps": [0.0, 15.0],
+                "est_demand_mbps": 5.0,
+            }
+        }
+        gs_dead = {
+            "node_names": ["a1", "ag1", "ag2"],
+            "edge_index": [[0, 0], [1, 2]],
+            "edge_attr": [
+                [1.0, 0.0, 1.0, 0.0, 1.0, 1.0],    # nhánh 0 đứt hoàn toàn
+                [0.45, 0.15, 0.0, 0.0, 0.05, 0.02], # nhánh 1 sống bình thường
+            ],
+        }
+        srv._harvest_ready_online_transitions(gs_dead, now_ts=100.25)
+        self.assertEqual(len(srv._online_batch_buf), 1)
+        harvested = srv._online_batch_buf[0]
+        self.assertAlmostEqual(harvested["drop_rate"], 0.0, places=5, msg="Phải lọc bỏ nhánh đứt khi tính drop_rate online!")
+        self.assertAlmostEqual(harvested["max_ecn_norm"], 0.02, places=5, msg="Phải lọc bỏ nhánh đứt khi tính max_ecn_norm!")
 
 
 if __name__ == "__main__":

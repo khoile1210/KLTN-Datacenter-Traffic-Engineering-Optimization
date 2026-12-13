@@ -37,6 +37,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
@@ -161,7 +162,7 @@ KPI_CSV_HEADERS = [
     "timestamp", "active_flows_count", "active_elephant_flows", "active_mice_flows",
     "total_network_throughput_mbps", "bisection_utilization_pct",
     "overall_packet_loss_rate_pct", "total_network_drops",
-    "jains_fairness_index", "link_util_std_dev",
+    "jains_fairness_index", "jains_active_core_agg", "link_util_std_dev",
     "avg_hop_count", "avg_mice_duration_sec"
 ]
 
@@ -542,7 +543,8 @@ class BiFlowStitcher:
         self.ttl_sec = ttl_sec
         self.s_threshold_bytes = s_threshold_bytes
         self.min_elephant_dur_sec = float(min_elephant_dur_sec)
-        self.pending = {}  # canonical_key -> (event_dict, timestamp)
+        self.pending = {}  # canonical_key -> {"dirs": {dir_key: event_dict}, "first_ts": ts, "last_ts": ts}
+        self.steered_wait = {}  # canonical_key -> {"deadline": ts, "idle_timeout": sec, "flow_instance_id": fid, "t_birth": ts}
         self.committed = []
         self.early_snapshots = {}  # canonical_key -> dict(early_dict)
         self.committed_early_labeled = []
@@ -669,18 +671,320 @@ class BiFlowStitcher:
         with self.lock:
             return self.known_initiators.get(c_key)
 
+    @staticmethod
+    def _extract_event_ms(evt, fallback_ts):
+        if not evt:
+            return int(fallback_ts * 1000)
+        if evt.get("timestamp_epoch_ms"):
+            return int(evt["timestamp_epoch_ms"])
+        if evt.get("timestamp"):
+            return int(float(evt["timestamp"]) * 1000)
+        return int(fallback_ts * 1000)
+
+    def _merge_dir_event(self, existing, incoming, now_ts):
+        """
+        Cộng dồn chính xác bộ đếm byte/packet/duration giữa pha trước bẻ lái (cookie=0x150)
+        và pha sau bẻ lái (cookie=0x1000) trên cùng một chiều (src_ip, src_port -> dst_ip, dst_port).
+        """
+        merged = dict(existing)
+        merged["bytes"] = int(existing.get("bytes", 0)) + int(incoming.get("bytes", 0))
+        merged["pkts"] = int(existing.get("pkts", 0)) + int(incoming.get("pkts", 0))
+
+        e_ms = self._extract_event_ms(existing, now_ts)
+        i_ms = self._extract_event_ms(incoming, now_ts)
+        latest = existing if e_ms >= i_ms else incoming
+        merged["timestamp_epoch_ms"] = max(e_ms, i_ms)
+        merged["timestamp"] = max(float(existing.get("timestamp", 0.0) or 0.0), float(incoming.get("timestamp", 0.0) or 0.0)) or now_ts
+        merged["timestamp_str"] = (
+            latest.get("timestamp_str")
+            or incoming.get("timestamp_str")
+            or existing.get("timestamp_str")
+            or datetime.fromtimestamp(merged["timestamp_epoch_ms"] / 1000.0).strftime("%Y-%m-%d %H:%M:%S.%f")
+        )
+
+        # Bảo toàn t_birth sớm nhất & t_end muộn nhất để dur = max(t_end_150, t_end_1000) - t_birth
+        births = [
+            float(v) for v in (
+                existing.get("start_time_epoch"),
+                existing.get("t_birth"),
+                incoming.get("start_time_epoch"),
+                incoming.get("t_birth"),
+            ) if v is not None and float(v) > 0.0
+        ]
+        ends = [
+            float(v) for v in (
+                existing.get("t_end_epoch"),
+                incoming.get("t_end_epoch"),
+            ) if v is not None and float(v) > 0.0
+        ]
+        if births:
+            t_birth_min = min(births)
+            merged["start_time_epoch"] = round(t_birth_min, 6)
+        else:
+            t_birth_min = None
+        if ends:
+            t_end_max = max(ends)
+            merged["t_end_epoch"] = round(t_end_max, 6)
+        else:
+            t_end_max = None
+
+        dur_candidates = [
+            float(existing.get("dur", 0.0) or 0.0),
+            float(incoming.get("dur", 0.0) or 0.0),
+            0.001,
+        ]
+        if t_birth_min is not None and t_end_max is not None and t_end_max >= t_birth_min:
+            dur_candidates.append(t_end_max - t_birth_min)
+        merged["dur"] = round(max(dur_candidates), 6)
+
+        for k in ("flow_instance_id", "orig_src_ip", "orig_dst_ip", "orig_src_port", "orig_dst_port"):
+            if not merged.get(k) and incoming.get(k):
+                merged[k] = incoming[k]
+        merged["has_steered_merge"] = True
+        return merged
+
+    def _commit_biflow_events_locked(self, c_key, e1, e2, proto, now_ts):
+        """Ghép 2 chiều đã gom thành bản ghi Bi-Flow hoàn chỉnh (phải gọi khi đang giữ self.lock)."""
+        init_info = self.known_initiators.get(c_key)
+        svc_ports = (5201, 5202, 5203, 5204, 9999)
+        if init_info:
+            fwd_ip = init_info["src_ip"]
+            bwd_ip = init_info["dst_ip"]
+            fwd_pt = init_info["src_port"]
+            bwd_pt = init_info["dst_port"]
+            flow_id = init_info["flow_instance_id"]
+            if e1["src_ip"] == fwd_ip and int(e1.get("src_port", 0)) == int(fwd_pt):
+                sbytes = e1["bytes"]
+                Spkts = e1["pkts"]
+                dbytes = e2["bytes"]
+                Dpkts = e2["pkts"]
+            else:
+                sbytes = e2["bytes"]
+                Spkts = e2["pkts"]
+                dbytes = e1["bytes"]
+                Dpkts = e1["pkts"]
+        else:
+            # Khóa chặt chiều Client-Initiator cho cả luồng Push và Pull khi vắng mặt known_initiators
+            orig_s_ip = e1.get("orig_src_ip") or e2.get("orig_src_ip")
+            orig_s_pt = int(e1.get("orig_src_port") or e2.get("orig_src_port") or 0)
+            e1_s_pt = int(e1.get("src_port", 0))
+            e1_d_pt = int(e1.get("dst_port", 0))
+
+            if orig_s_ip and orig_s_pt > 0 and (
+                (e1["src_ip"] == orig_s_ip and e1_s_pt == orig_s_pt)
+                or (e2["src_ip"] == orig_s_ip and int(e2.get("src_port", 0)) == orig_s_pt)
+            ):
+                if e1["src_ip"] == orig_s_ip and e1_s_pt == orig_s_pt:
+                    fwd_e, bwd_e = e1, e2
+                else:
+                    fwd_e, bwd_e = e2, e1
+            elif e1_d_pt in svc_ports and e1_s_pt not in svc_ports:
+                fwd_e, bwd_e = e1, e2
+            elif e1_s_pt in svc_ports and e1_d_pt not in svc_ports:
+                fwd_e, bwd_e = e2, e1
+            elif e1.get("bytes", 0) >= e2.get("bytes", 0):
+                fwd_e, bwd_e = e1, e2
+            else:
+                fwd_e, bwd_e = e2, e1
+
+            fwd_ip, bwd_ip = fwd_e["src_ip"], fwd_e["dst_ip"]
+            fwd_pt, bwd_pt = fwd_e["src_port"], fwd_e["dst_port"]
+            sbytes = fwd_e["bytes"]
+            dbytes = bwd_e["bytes"]
+            Spkts = fwd_e["pkts"]
+            Dpkts = bwd_e["pkts"]
+            flow_id = (
+                fwd_e.get("flow_instance_id")
+                or bwd_e.get("flow_instance_id")
+                or f"flow_{fwd_ip}_{fwd_pt}_{bwd_ip}_{bwd_pt}_{proto}_{int(now_ts * 1000)}"
+            )
+
+        if sbytes == 0 and dbytes == 0:
+            return
+
+        e1_ms = self._extract_event_ms(e1, now_ts)
+        e2_ms = self._extract_event_ms(e2, now_ts)
+        latest_e = e1 if e1_ms >= e2_ms else e2
+        timestamp_epoch_ms = max(e1_ms, e2_ms)
+        timestamp_str = (
+            latest_e.get("timestamp_str")
+            or e2.get("timestamp_str")
+            or e1.get("timestamp_str")
+            or datetime.fromtimestamp(timestamp_epoch_ms / 1000.0).strftime("%Y-%m-%d %H:%M:%S.%f")
+        )
+
+        # Trích xuất t_birth sớm nhất & t_end muộn nhất để tính dur chuẩn cho cả luồng đã bẻ lái 0x150+0x1000
+        births = [
+            float(v) for v in (
+                e1.get("start_time_epoch"),
+                e2.get("start_time_epoch"),
+                e1.get("t_birth"),
+                e2.get("t_birth"),
+                init_info.get("start_time_epoch") if init_info else None,
+                init_info.get("t_birth") if init_info else None,
+            ) if v is not None and float(v) > 0.0
+        ]
+        ends = [
+            float(v) for v in (
+                e1.get("t_end_epoch"),
+                e2.get("t_end_epoch"),
+            ) if v is not None and float(v) > 0.0
+        ]
+        dur_base = max(float(e1.get("dur", 0.0) or 0.0), float(e2.get("dur", 0.0) or 0.0), 0.001)
+        if births:
+            t_birth_final = min(births)
+        else:
+            t_birth_final = max(0.0, timestamp_epoch_ms / 1000.0 - dur_base)
+        if ends and max(ends) >= t_birth_final:
+            dur = round(max(dur_base, max(ends) - t_birth_final), 6)
+        else:
+            dur = round(dur_base, 6)
+
+        rec_source = "flow_removed_push_unilateral" if dbytes == 0 else "flow_removed_push"
+        self.committed.append({
+            "flow_instance_id": flow_id,
+            "src_ip": fwd_ip,
+            "dst_ip": bwd_ip,
+            "src_port": fwd_pt,
+            "dst_port": bwd_pt,
+            "protocol": proto,
+            "dur": dur,
+            "sbytes": sbytes,
+            "dbytes": dbytes,
+            "Spkts": Spkts,
+            "Dpkts": Dpkts,
+            "label": -1,  # Bảo toàn dữ liệu viễn trắc thô (gán nhãn thực hiện ở giai đoạn chuẩn hóa WP09)
+            "record_source": rec_source,
+            "duration_source": "hardware_flow_removed",
+            "is_completed": 1,
+            "timestamp_epoch_ms": timestamp_epoch_ms,
+            "timestamp_str": timestamp_str,
+            "start_time_epoch": round(t_birth_final, 6),
+        })
+
+        # Ghép đặc trưng 8ms đã lưu với kết quả thực tế cuối đời luồng để tạo Dataset huấn luyện AI
+        early_snap = self.early_snapshots.pop(c_key, None)
+        if early_snap:
+            labeled_rec = self._create_early_labeled_record(early_snap, flow_id, sbytes, dbytes, dur)
+            if labeled_rec:
+                self.committed_early_labeled.append(labeled_rec)
+
+    def _commit_unilateral_event_locked(self, c_key, e, now_ts):
+        """Cam kết luồng đơn chiều quá hạn TTL (phải gọi khi đang giữ self.lock)."""
+        e_ms = self._extract_event_ms(e, now_ts)
+        s_ip = e["src_ip"]
+        d_ip = e["dst_ip"]
+        s_pt = e["src_port"]
+        d_pt = e["dst_port"]
+        proto = e["proto"]
+        init_info = self.known_initiators.get(c_key)
+        svc_ports = (5201, 5202, 5203, 5204, 9999)
+        if init_info:
+            fwd_ip = init_info["src_ip"]
+            bwd_ip = init_info["dst_ip"]
+            fwd_pt = init_info["src_port"]
+            bwd_pt = init_info["dst_port"]
+            flow_id = init_info["flow_instance_id"]
+        else:
+            orig_s_ip = e.get("orig_src_ip")
+            orig_s_pt = int(e.get("orig_src_port") or 0)
+            orig_d_ip = e.get("orig_dst_ip")
+            orig_d_pt = int(e.get("orig_dst_port") or 0)
+            if orig_s_ip and orig_d_ip and orig_s_pt > 0 and orig_d_pt > 0:
+                fwd_ip, bwd_ip = orig_s_ip, orig_d_ip
+                fwd_pt, bwd_pt = orig_s_pt, orig_d_pt
+            elif int(s_pt) in svc_ports and int(d_pt) not in svc_ports:
+                fwd_ip, bwd_ip = d_ip, s_ip
+                fwd_pt, bwd_pt = d_pt, s_pt
+            else:
+                fwd_ip, bwd_ip = s_ip, d_ip
+                fwd_pt, bwd_pt = s_pt, d_pt
+            flow_id = e.get("flow_instance_id") or f"flow_{fwd_ip}_{fwd_pt}_{bwd_ip}_{bwd_pt}_{proto}_{e_ms}"
+
+        if s_ip == fwd_ip and int(s_pt) == int(fwd_pt):
+            sbytes = int(e.get("bytes", 0))
+            dbytes = 0
+            spkts_uni = int(e.get("pkts", 1))
+            dpkts_uni = 0
+        else:
+            sbytes = 0
+            dbytes = int(e.get("bytes", 0))
+            spkts_uni = 0
+            dpkts_uni = int(e.get("pkts", 1))
+
+        dur_val = max(float(e.get("dur", 0.001) or 0.001), 0.001)
+        t_birth_uni = float(
+            e.get("start_time_epoch")
+            or e.get("t_birth")
+            or (init_info.get("start_time_epoch") if init_info else None)
+            or (init_info.get("t_birth") if init_info else None)
+            or max(0.0, e_ms / 1000.0 - dur_val)
+        )
+        t_end_uni = e.get("t_end_epoch")
+        if t_end_uni is not None and float(t_end_uni) >= t_birth_uni:
+            dur_val = round(max(dur_val, float(t_end_uni) - t_birth_uni), 6)
+
+        self.committed.append({
+            "flow_instance_id": flow_id,
+            "src_ip": fwd_ip,
+            "dst_ip": bwd_ip,
+            "src_port": fwd_pt,
+            "dst_port": bwd_pt,
+            "protocol": proto,
+            "dur": dur_val,
+            "sbytes": sbytes,
+            "dbytes": dbytes,
+            "Spkts": spkts_uni,
+            "Dpkts": dpkts_uni,
+            "label": -1,  # Bảo toàn dữ liệu viễn trắc thô (gán nhãn thực hiện ở giai đoạn chuẩn hóa WP09)
+            "record_source": "flow_removed_push_unilateral",
+            "duration_source": "hardware_flow_removed",
+            "is_completed": 1,
+            "timestamp_epoch_ms": e_ms,
+            "timestamp_str": e.get("timestamp_str") or datetime.fromtimestamp(e_ms / 1000.0).strftime("%Y-%m-%d %H:%M:%S.%f"),
+            "start_time_epoch": round(t_birth_uni, 6),
+        })
+
+        early_snap = self.early_snapshots.pop(c_key, None)
+        if early_snap:
+            labeled_rec = self._create_early_labeled_record(early_snap, flow_id, sbytes, dbytes, dur_val)
+            if labeled_rec:
+                self.committed_early_labeled.append(labeled_rec)
+
     def add_event(self, event):
         """
         Tác dụng  : Tiếp nhận và xử lý sự kiện viễn trắc luồng từ Ryu Controller.
-        Mô tả     : Xử lý bản ghi EARLY_FLOW_STATS (<10ms) hoặc ghép cặp hai
-                    chiều sự kiện gỡ bỏ luồng FlowRemoved thành Bi-flow.
+        Mô tả     : Xử lý bản ghi EARLY_FLOW_STATS (<10ms), đánh dấu FLOW_STEER_ACTIVE,
+                    và cộng dồn + ghép cặp hai chiều FlowRemoved (cookie 0x150 + 0x1000) thành Bi-flow.
         Gọi bởi   : TelemetryIPCClientThread.run() khi nhận được sự kiện IPC.
         Đầu vào   : event (dict) — Dữ liệu sự kiện viễn trắc luồng dạng từ điển.
         Đầu ra    : None.
         """
         now_ts = time.time()
+        ev_type = event.get("type")
+
+        # 0. Ghi nhận luồng vừa cài luật bẻ lái Priority 1000 (cookie=0x1000) để chờ cộng dồn trước khi chốt Bi-Flow
+        if ev_type == "FLOW_STEER_ACTIVE":
+            s_ip = event.get("src_ip")
+            d_ip = event.get("dst_ip")
+            s_pt = int(event.get("src_port", 0) or 0)
+            d_pt = int(event.get("dst_port", 0) or 0)
+            proto = int(event.get("proto", 0) or 0)
+            if not (s_ip and d_ip):
+                return
+            c_key = self.make_canonical_key(s_ip, s_pt, d_ip, d_pt, proto)
+            idle_to = float(event.get("idle_timeout", 60.0) or 60.0)
+            with self.lock:
+                self.steered_wait[c_key] = {
+                    "deadline": now_ts + idle_to + 15.0,
+                    "idle_timeout": idle_to,
+                    "flow_instance_id": event.get("flow_instance_id"),
+                    "t_birth": event.get("t_birth"),
+                }
+            return
+
         # 1. Xử lý tức thì bản ghi chụp sớm ở mốc < 10ms (EARLY_FLOW_STATS đã ghép 2 chiều tại Controller)
-        if event.get("type") == "EARLY_FLOW_STATS":
+        if ev_type == "EARLY_FLOW_STATS":
             sbytes = int(event.get("sbytes", 0))
             dbytes = int(event.get("dbytes", 0))
             if sbytes == 0 and dbytes == 0:
@@ -703,7 +1007,6 @@ class BiFlowStitcher:
             tot_pkts = Spkts + Dpkts
             rec_source = event.get("record_source") or ("early_probe_sub10ms" if (dur_early <= 0.010 or tot_pkts <= 10) else "early_probe_extended")
 
-            # [DEFENSIVE] Trích xuất mốc sinh luồng t_birth thực tế ở độ phân giải Microsecond
             t_birth = float(
                 event.get("start_time_epoch")
                 or event.get("t_birth")
@@ -712,7 +1015,6 @@ class BiFlowStitcher:
             )
 
             with self.lock:
-                # Khóa cố định chiều Initiator (Client -> Server)
                 self.known_initiators[c_key] = {
                     "flow_instance_id": flow_id,
                     "src_ip": s_ip,
@@ -723,7 +1025,6 @@ class BiFlowStitcher:
                     "t_birth": t_birth,
                     "start_time_epoch": t_birth
                 }
-                # Lưu mốc counter cho Poller kẹp đơn điệu chống sụt giảm byte
                 self.early_counters[c_key] = (sbytes, dbytes, Spkts, Dpkts)
 
                 early_dict = {
@@ -748,164 +1049,62 @@ class BiFlowStitcher:
                 for col in DUAL_SCALE_TELEMETRY_COLS:
                     early_dict[col] = event.get(col, 0)
                 self.committed.append(early_dict)
-                # Lưu snapshot đặc trưng viễn trắc đầu tiên có payload để gán nhãn hậu nghiệm khi luồng kết thúc (First-Payload Snapshot Lock)
                 if c_key not in self.early_snapshots:
                     self.early_snapshots[c_key] = dict(early_dict)
             return
 
+        # 2. Bỏ qua sự kiện Egress Priority 950 (cookie=0x950) khi cộng byte để không đếm kép với Ingress 0x1000
+        cookie = int(event.get("cookie", 0x150) or 0)
+        if cookie == 0x950 or bool(event.get("is_egress_rule", False)):
+            return
+
         s_ip = event.get("src_ip")
         d_ip = event.get("dst_ip")
-        s_pt = event.get("src_port", 0)
-        d_pt = event.get("dst_port", 0)
-        proto = event.get("proto", 0)
+        s_pt = int(event.get("src_port", 0) or 0)
+        d_pt = int(event.get("dst_port", 0) or 0)
+        proto = int(event.get("proto", 0) or 0)
         if not (s_ip and d_ip):
             return
 
         c_key = self.make_canonical_key(s_ip, s_pt, d_ip, d_pt, proto)
+        dir_key = (s_ip, s_pt, d_ip, d_pt)
+        is_steered_phase = (cookie == 0x1000) or bool(event.get("is_steered_rule", False))
+        expect_followup = bool(event.get("expect_steered_followup", False))
 
         with self.lock:
-            if c_key in self.pending:
-                # Đã có chiều đối ngẫu -> Gộp thành Bi-flow hoàn chỉnh
-                e1, _ = self.pending.pop(c_key)
-                e2 = event
+            if expect_followup and c_key not in self.steered_wait:
+                self.steered_wait[c_key] = {
+                    "deadline": now_ts + 75.0,
+                    "idle_timeout": 60.0,
+                    "flow_instance_id": event.get("flow_instance_id"),
+                    "t_birth": event.get("start_time_epoch"),
+                }
 
-                init_info = self.known_initiators.get(c_key)
-                svc_ports = (5201, 5202, 5203, 5204, 9999)
-                if init_info:
-                    fwd_ip = init_info["src_ip"]
-                    bwd_ip = init_info["dst_ip"]
-                    fwd_pt = init_info["src_port"]
-                    bwd_pt = init_info["dst_port"]
-                    flow_id = init_info["flow_instance_id"]
-                    if e1["src_ip"] == fwd_ip and int(e1.get("src_port", 0)) == int(fwd_pt):
-                        sbytes = e1["bytes"]
-                        Spkts = e1["pkts"]
-                        dbytes = e2["bytes"]
-                        Dpkts = e2["pkts"]
-                    else:
-                        sbytes = e2["bytes"]
-                        Spkts = e2["pkts"]
-                        dbytes = e1["bytes"]
-                        Dpkts = e1["pkts"]
-                else:
-                    # [CHANGED] Khóa chặt chiều Client-Initiator cho cả luồng Push và Pull khi vắng mặt known_initiators:
-                    # Lớp 1: Ưu tiên đọc orig_src_ip / orig_src_port đính kèm trực tiếp từ installed_biflows của Ryu Controller.
-                    # Lớp 2: Đối chiếu cổng dịch vụ DCN (5201..5204, 9999) — đầu có cổng ephemeral là Client (fwd_ip).
-                    # Lớp 3: Chỉ khi cả 2 lớp trên bất phân định mới fallback theo dung lượng bytes.
-                    orig_s_ip = e1.get("orig_src_ip") or e2.get("orig_src_ip")
-                    orig_s_pt = int(e1.get("orig_src_port") or e2.get("orig_src_port") or 0)
-                    e1_s_pt = int(e1.get("src_port", 0))
-                    e1_d_pt = int(e1.get("dst_port", 0))
+            entry = self.pending.get(c_key)
+            if entry is None:
+                entry = {"dirs": {}, "first_ts": now_ts, "last_ts": now_ts}
+                self.pending[c_key] = entry
+            entry["last_ts"] = now_ts
 
-                    if orig_s_ip and orig_s_pt > 0 and (
-                        (e1["src_ip"] == orig_s_ip and e1_s_pt == orig_s_pt)
-                        or (e2["src_ip"] == orig_s_ip and int(e2.get("src_port", 0)) == orig_s_pt)
-                    ):
-                        if e1["src_ip"] == orig_s_ip and e1_s_pt == orig_s_pt:
-                            fwd_e, bwd_e = e1, e2
-                        else:
-                            fwd_e, bwd_e = e2, e1
-                    elif e1_d_pt in svc_ports and e1_s_pt not in svc_ports:
-                        fwd_e, bwd_e = e1, e2
-                    elif e1_s_pt in svc_ports and e1_d_pt not in svc_ports:
-                        fwd_e, bwd_e = e2, e1
-                    elif e1.get("bytes", 0) >= e2.get("bytes", 0):
-                        fwd_e, bwd_e = e1, e2
-                    else:
-                        fwd_e, bwd_e = e2, e1
-
-                    fwd_ip, bwd_ip = fwd_e["src_ip"], fwd_e["dst_ip"]
-                    fwd_pt, bwd_pt = fwd_e["src_port"], fwd_e["dst_port"]
-                    sbytes = fwd_e["bytes"]
-                    dbytes = bwd_e["bytes"]
-                    Spkts = fwd_e["pkts"]
-                    Dpkts = bwd_e["pkts"]
-                    flow_id = (
-                        fwd_e.get("flow_instance_id")
-                        or bwd_e.get("flow_instance_id")
-                        or f"flow_{fwd_ip}_{fwd_pt}_{bwd_ip}_{bwd_pt}_{proto}_{int(now_ts*1000)}"
-                    )
-
-                dur = max(e1.get("dur", 0.0), e2.get("dur", 0.0))
-
-                def _extract_ms(evt):
-                    """
-                    Tác dụng  : Trích xuất mốc thời gian Unix epoch dạng mili-giây.
-                    Mô tả     : Lấy epoch ms từ timestamp_epoch_ms hoặc quy đổi
-                                từ timestamp giây của sự kiện, fallback time().
-                    Gọi bởi   : add_event() khi xác định nhãn thời gian của Bi-flow.
-                    Đầu vào   : evt (dict) — Bản ghi sự kiện luồng.
-                    Đầu ra    : int — Mốc thời gian Unix epoch (mili-giây).
-                    """
-                    if not evt:
-                        return int(now_ts * 1000)
-                    if evt.get("timestamp_epoch_ms"):
-                        return int(evt["timestamp_epoch_ms"])
-                    if evt.get("timestamp"):
-                        return int(float(evt["timestamp"]) * 1000)
-                    return int(now_ts * 1000)
-
-                e1_ms = _extract_ms(e1)
-                e2_ms = _extract_ms(e2)
-                latest_e = e1 if e1_ms >= e2_ms else e2
-                timestamp_epoch_ms = max(e1_ms, e2_ms)
-                timestamp_str = (
-                    latest_e.get("timestamp_str")
-                    or e2.get("timestamp_str")
-                    or e1.get("timestamp_str")
-                    or datetime.fromtimestamp(timestamp_epoch_ms / 1000.0).strftime("%Y-%m-%d %H:%M:%S.%f")
-                )
-
-                if sbytes == 0 and dbytes == 0:
-                    return
-
-                # [DEFENSIVE] Trích xuất mốc sinh luồng t_birth thực tế từ Controller (ưu tiên start_time_epoch > t_birth > known_initiators)
-                t_birth_final = float(
-                    e1.get("start_time_epoch")
-                    or e2.get("start_time_epoch")
-                    or e1.get("t_birth")
-                    or e2.get("t_birth")
-                    or (init_info.get("start_time_epoch") if init_info else None)
-                    or (init_info.get("t_birth") if init_info else None)
-                    or max(0.0, timestamp_epoch_ms / 1000.0 - dur)
-                )
-
-                rec_source = "flow_removed_push_unilateral" if dbytes == 0 else "flow_removed_push"
-                self.committed.append({
-                    "flow_instance_id": flow_id,
-                    "src_ip": fwd_ip,
-                    "dst_ip": bwd_ip,
-                    "src_port": fwd_pt,
-                    "dst_port": bwd_pt,
-                    "protocol": proto,
-                    "dur": dur,
-                    "sbytes": sbytes,
-                    "dbytes": dbytes,
-                    "Spkts": Spkts,
-                    "Dpkts": Dpkts,
-                    "label": -1,  # Bảo toàn dữ liệu viễn trắc thô (gán nhãn thực hiện ở giai đoạn chuẩn hóa WP09)
-                    "record_source": rec_source,
-                    "duration_source": "hardware_flow_removed",
-                    "is_completed": 1,
-                    "timestamp_epoch_ms": timestamp_epoch_ms,
-                    "timestamp_str": timestamp_str,
-                    "start_time_epoch": round(t_birth_final, 6)
-                })
-
-                # Ghép đặc trưng 8ms đã lưu với kết quả thực tế cuối đời luồng để tạo Dataset huấn luyện AI
-                early_snap = self.early_snapshots.pop(c_key, None)
-                if early_snap:
-                    labeled_rec = self._create_early_labeled_record(early_snap, flow_id, sbytes, dbytes, dur)
-                    if labeled_rec:
-                        self.committed_early_labeled.append(labeled_rec)
+            if dir_key in entry["dirs"]:
+                entry["dirs"][dir_key] = self._merge_dir_event(entry["dirs"][dir_key], event, now_ts)
             else:
-                self.pending[c_key] = (event, now_ts)
+                entry["dirs"][dir_key] = dict(event)
+
+            if is_steered_phase:
+                self.steered_wait.pop(c_key, None)
+
+            waiting_for_1000 = c_key in self.steered_wait
+            if (not waiting_for_1000) and len(entry["dirs"]) >= 2:
+                self.pending.pop(c_key, None)
+                dir_vals = list(entry["dirs"].values())
+                self._commit_biflow_events_locked(c_key, dir_vals[0], dir_vals[1], proto, now_ts)
 
     def sweep_ttl(self):
         """
         Tác dụng  : Quét dọn các luồng đơn chiều quá hạn TTL trong hàng đợi pending.
-        Mô tả     : Duyệt qua các bản ghi pending quá 3.0s (UDP/ICMP), chuyển
-                    sang committed dưới dạng unilateral flow và giải phóng RAM.
+        Mô tả     : Bảo lưu các luồng đang chờ luật Priority 1000 (cookie=0x1000) cho tới
+                    hạn deadline an toàn, sau đó xả sạch các luồng quá hạn để tránh rò rỉ RAM.
         Gọi bởi   : TelemetryIPCClientThread.run() theo chu kỳ 1.0 giây.
         Đầu vào   : Không có.
         Đầu ra    : None.
@@ -913,94 +1112,30 @@ class BiFlowStitcher:
         now_ts = time.time()
         expired_keys = []
         with self.lock:
-            for k, (e, ts) in list(self.pending.items()):
-                if now_ts - ts >= self.ttl_sec:
+            for k, entry in list(self.pending.items()):
+                wait_info = self.steered_wait.get(k)
+                if wait_info is not None:
+                    if now_ts >= float(wait_info.get("deadline", 0.0)):
+                        self.steered_wait.pop(k, None)
+                        expired_keys.append(k)
+                elif now_ts - float(entry.get("last_ts", now_ts)) >= self.ttl_sec:
                     expired_keys.append(k)
 
             for k in expired_keys:
-                item = self.pending.pop(k, None)
-                if not item:
+                entry = self.pending.pop(k, None)
+                if not entry:
                     continue
-                e, _ = item
-                e_ms = int(e.get("timestamp_epoch_ms") or (float(e["timestamp"]) * 1000 if e.get("timestamp") else now_ts * 1000))
-                s_ip = e["src_ip"]
-                d_ip = e["dst_ip"]
-                s_pt = e["src_port"]
-                d_pt = e["dst_port"]
-                proto = e["proto"]
-                c_key = self.make_canonical_key(s_ip, s_pt, d_ip, d_pt, proto)
-                init_info = self.known_initiators.get(c_key)
-                svc_ports = (5201, 5202, 5203, 5204, 9999)
-                if init_info:
-                    fwd_ip = init_info["src_ip"]
-                    bwd_ip = init_info["dst_ip"]
-                    fwd_pt = init_info["src_port"]
-                    bwd_pt = init_info["dst_port"]
-                    flow_id = init_info["flow_instance_id"]
-                else:
-                    # [CHANGED] Bảo toàn khóa chiều Client-Initiator cho cả luồng đơn hướng quá hạn TTL
-                    orig_s_ip = e.get("orig_src_ip")
-                    orig_s_pt = int(e.get("orig_src_port") or 0)
-                    orig_d_ip = e.get("orig_dst_ip")
-                    orig_d_pt = int(e.get("orig_dst_port") or 0)
-                    if orig_s_ip and orig_d_ip and orig_s_pt > 0 and orig_d_pt > 0:
-                        fwd_ip, bwd_ip = orig_s_ip, orig_d_ip
-                        fwd_pt, bwd_pt = orig_s_pt, orig_d_pt
-                    elif int(s_pt) in svc_ports and int(d_pt) not in svc_ports:
-                        fwd_ip, bwd_ip = d_ip, s_ip
-                        fwd_pt, bwd_pt = d_pt, s_pt
-                    else:
-                        fwd_ip, bwd_ip = s_ip, d_ip
-                        fwd_pt, bwd_pt = s_pt, d_pt
-                    flow_id = e.get("flow_instance_id") or f"flow_{fwd_ip}_{fwd_pt}_{bwd_ip}_{bwd_pt}_{proto}_{e_ms}"
+                dir_vals = list(entry.get("dirs", {}).values())
+                if len(dir_vals) >= 2:
+                    proto_k = int(dir_vals[0].get("proto", 0) or 0)
+                    self._commit_biflow_events_locked(k, dir_vals[0], dir_vals[1], proto_k, now_ts)
+                elif len(dir_vals) == 1:
+                    self._commit_unilateral_event_locked(k, dir_vals[0], now_ts)
 
-                if s_ip == fwd_ip and int(s_pt) == int(fwd_pt):
-                    sbytes = int(e.get("bytes", 0))
-                    dbytes = 0
-                    spkts_uni = int(e.get("pkts", 1))
-                    dpkts_uni = 0
-                else:
-                    sbytes = 0
-                    dbytes = int(e.get("bytes", 0))
-                    spkts_uni = 0
-                    dpkts_uni = int(e.get("pkts", 1))
-
-                # [DEFENSIVE] Trích xuất mốc sinh luồng cho luồng đơn hướng kết thúc quá hạn TTL
-                t_birth_uni = float(
-                    e.get("start_time_epoch")
-                    or e.get("t_birth")
-                    or (init_info.get("start_time_epoch") if init_info else None)
-                    or (init_info.get("t_birth") if init_info else None)
-                    or max(0.0, e_ms / 1000.0 - float(e.get("dur", 0.001)))
-                )
-
-                self.committed.append({
-                    "flow_instance_id": flow_id,
-                    "src_ip": fwd_ip,
-                    "dst_ip": bwd_ip,
-                    "src_port": fwd_pt,
-                    "dst_port": bwd_pt,
-                    "protocol": proto,
-                    "dur": e.get("dur", 0.001),
-                    "sbytes": sbytes,
-                    "dbytes": dbytes,
-                    "Spkts": spkts_uni,
-                    "Dpkts": dpkts_uni,
-                    "label": -1,  # Bảo toàn dữ liệu viễn trắc thô (gán nhãn thực hiện ở giai đoạn chuẩn hóa WP09)
-                    "record_source": "flow_removed_push_unilateral",
-                    "duration_source": "hardware_flow_removed",
-                    "is_completed": 1,
-                    "timestamp_epoch_ms": e_ms,
-                    "timestamp_str": e.get("timestamp_str") or datetime.fromtimestamp(e_ms / 1000.0).strftime("%Y-%m-%d %H:%M:%S.%f"),
-                    "start_time_epoch": round(t_birth_uni, 6)
-                })
-
-                # Ghép đặc trưng 8ms cho luồng đơn hướng kết thúc quá hạn TTL
-                early_snap = self.early_snapshots.pop(c_key, None)
-                if early_snap:
-                    labeled_rec = self._create_early_labeled_record(early_snap, flow_id, sbytes, dbytes, e.get("dur", 0.001))
-                    if labeled_rec:
-                        self.committed_early_labeled.append(labeled_rec)
+            # Dọn dẹp mọi bản ghi steered_wait mồ côi đã quá hạn deadline
+            stale_wait = [k for k, w in self.steered_wait.items() if now_ts >= float(w.get("deadline", 0.0))]
+            for k in stale_wait:
+                self.steered_wait.pop(k, None)
 
             # Dọn dẹp các snapshot 8ms quá hạn 15 phút nếu luồng không bao giờ đóng
             stale_early = [k for k, v in self.early_snapshots.items() if (now_ts - (v.get("timestamp_epoch_ms", 0) / 1000.0)) > 900]
@@ -1099,6 +1234,11 @@ class ZmqAiBridgeClient:
 
         # Hàng đợi bất đồng bộ để không bao giờ làm nghẽn luồng thu thập Telemetry 6654
         self.infer_queue = queue.Queue(maxsize=5000)
+        # Bộ đệm phản hồi nhân quả nhẹ (STEER_COMMITTED & FLOW_ENDED) piggyback sang AI Server (WP06 v3)
+        self._causal_lock = threading.Lock()
+        self._pending_committed = deque(maxlen=512)
+        self._pending_ended = deque(maxlen=512)
+        self._last_causal_sync_ts = time.time()
         self.running = True
         self.worker_thread = threading.Thread(
             target=self._infer_worker_loop,
@@ -1247,9 +1387,48 @@ class ZmqAiBridgeClient:
             "edge_attr_utilization": edge_utils,
         }
 
+    def notify_steer_committed(self, flow_instance_id: str, t_commit: float):
+        """Ghi nhận luồng đã hoàn tất cài FlowMod (Barrier ACK T11) để piggyback cho Causal Online FT."""
+        fid = str(flow_instance_id or "").strip()
+        if not fid or fid == "unknown":
+            return
+        with self._causal_lock:
+            self._pending_committed.append({"flow_instance_id": fid, "ts": float(t_commit or time.time())})
+
+    def notify_flow_ended(self, flow_instance_id: str, t_end: float):
+        """Ghi nhận luồng đã đóng (FLOW_REMOVED) để AI Server loại trừ các luồng tắt sớm < 150ms."""
+        fid = str(flow_instance_id or "").strip()
+        if not fid or fid == "unknown":
+            return
+        with self._causal_lock:
+            self._pending_ended.append({"flow_instance_id": fid, "ts": float(t_end or time.time())})
+
+    def _drain_causal_feedback(self):
+        """Rút gọn các sự kiện STEER_COMMITTED & FLOW_ENDED chờ gửi sang AI Server (Zero-Extra-Port)."""
+        with self._causal_lock:
+            if not self._pending_committed and not self._pending_ended:
+                return None
+            fb = {
+                "committed": list(self._pending_committed),
+                "ended": list(self._pending_ended),
+            }
+            self._pending_committed.clear()
+            self._pending_ended.clear()
+            self._last_causal_sync_ts = time.time()
+            return fb
+
+    def _is_intra_rack_flow(self, s_ip: str, d_ip: str, src_dpid=None, dst_dpid=None) -> bool:
+        """Kiểm tra luồng 1-hop cùng Access switch (Intra-Rack) để không gửi sang GAT+PPO."""
+        sd = int(src_dpid or self.host_switch_map.get(s_ip, 0) or 0)
+        dd = int(dst_dpid or self.host_switch_map.get(d_ip, 0) or 0)
+        return sd > 0 and dd > 0 and sd == dd
+
     def enqueue_early_flow(self, evt: dict):
         """Đưa sự kiện EARLY_FLOW_STATS vào hàng đợi suy luận AI không khóa (Zero-blocking)."""
         if not self.running:
+            return
+        # Chặn tuyệt đối Intra-Rack 1-hop (cùng Access switch) trước khi gửi sang AI Server
+        if self._is_intra_rack_flow(evt.get("src_ip", ""), evt.get("dst_ip", ""), src_dpid=evt.get("dpid")):
             return
         # LỚP 1: CỔNG LỌC SƠ CẤP (Fast Mice & Handshake-Only Bypass Gate)
         sb = int(evt.get("sbytes", 0))
@@ -1282,6 +1461,8 @@ class ZmqAiBridgeClient:
             return
         s_ip = flow_rec.get("src_ip")
         d_ip = flow_rec.get("dst_ip")
+        if self._is_intra_rack_flow(s_ip or "", d_ip or "", src_dpid=src_dpid, dst_dpid=dst_dpid):
+            return
         s_pt = int(flow_rec.get("src_port", 0))
         d_pt = int(flow_rec.get("dst_port", 0))
         proto = int(flow_rec.get("protocol", 6))
@@ -1423,8 +1604,14 @@ class ZmqAiBridgeClient:
             })
 
     def request_ai_inference(self, payload_dict: dict):
+        # Đính kèm piggyback phản hồi nhân quả (STEER_COMMITTED & FLOW_ENDED) không mở thêm cổng
+        causal_fb = self._drain_causal_feedback()
+        if causal_fb:
+            payload_dict["causal_feedback"] = causal_fb
+
         # Chốt mốc T6: Ngay trước khi bắn gói tin qua ZeroMQ sang Máy B
-        payload_dict["timestamps_envelope"]["t6_mp_zmq_send"] = time.time()
+        if "timestamps_envelope" in payload_dict:
+            payload_dict["timestamps_envelope"]["t6_mp_zmq_send"] = time.time()
 
         # Ưu tiên 1: Giao thức ZeroMQ (pyzmq)
         if self.ctx is not None:
@@ -1434,6 +1621,9 @@ class ZmqAiBridgeClient:
                 try:
                     self.zmq_sock.send_json(payload_dict)
                     reply = self.zmq_sock.recv_json()
+                    t9_recv = time.time()
+                    if isinstance(reply, dict):
+                        reply.setdefault("timestamps_envelope", {})["t9_ai_reply_recv"] = t9_recv
                     self._handle_ai_reply(payload_dict, reply)
                     return reply
                 except Exception:
@@ -1458,6 +1648,9 @@ class ZmqAiBridgeClient:
                     raise ConnectionError("AI TCP Fallback closed")
                 buf += chunk.decode("utf-8", errors="ignore")
             reply = json.loads(buf.split("\n", 1)[0].strip())
+            t9_recv = time.time()
+            if isinstance(reply, dict):
+                reply.setdefault("timestamps_envelope", {})["t9_ai_reply_recv"] = t9_recv
             self._handle_ai_reply(payload_dict, reply)
             return reply
         except Exception:
@@ -1527,14 +1720,34 @@ class ZmqAiBridgeClient:
     def _infer_worker_loop(self):
         while self.running:
             try:
-                evt = self.infer_queue.get(timeout=0.5)
+                evt = self.infer_queue.get(timeout=0.4)
             except queue.Empty:
+                # Khi không có luồng mới, tự xả phản hồi nhân quả đang chờ để Online FT chấm điểm kịp thời
+                if (time.time() - self._last_causal_sync_ts) >= 0.4:
+                    fb = self._drain_causal_feedback()
+                    if fb:
+                        try:
+                            self.request_ai_inference({
+                                "msg_type": "CAUSAL_FEEDBACK_SYNC",
+                                "causal_feedback": fb,
+                                "graph_state_gt": self._latest_graph_state,
+                            })
+                        except Exception:
+                            pass
                 continue
             try:
                 if isinstance(evt, dict) and evt.get("msg_type") == "STAGE2_CATCHUP_INFER_REQ":
                     req_payload = evt
                 else:
                     req_payload = self._build_infer_request(evt)
+                    ft = req_payload.get("five_tuple") or {}
+                    if self._is_intra_rack_flow(
+                        ft.get("src_ip", ""),
+                        ft.get("dst_ip", ""),
+                        src_dpid=ft.get("src_dpid"),
+                        dst_dpid=ft.get("dst_dpid"),
+                    ):
+                        continue
                 self.request_ai_inference(req_payload)
             except Exception:
                 pass
@@ -1603,6 +1816,11 @@ class TelemetryIPCClientThread(threading.Thread):
                 self.on_link_topo_cb(evt)
             return
         if ev_type == "TIME_TO_STEER_COMPLETED":
+            if self.ai_bridge is not None:
+                self.ai_bridge.notify_steer_committed(
+                    evt.get("flow_instance_id", ""),
+                    float(evt.get("t11") or evt.get("timestamp") or time.time()),
+                )
             if self.tts_csv:
                 row = {col: evt.get(col, "") for col in TTS_CSV_HEADERS}
                 with self._tts_lock:
@@ -1613,12 +1831,39 @@ class TelemetryIPCClientThread(threading.Thread):
                     except Exception:
                         pass
             return
+        if ev_type == "FLOW_STEER_ACTIVE":
+            self.stitcher.add_event(evt)
+            return
         if ev_type == "EARLY_FLOW_STATS":
             t5_recv = time.time()
             evt.setdefault("timestamps_envelope", {})["t5_mp_ipc_recv"] = t5_recv
             if self.ai_bridge is not None:
                 self.ai_bridge.enqueue_early_flow(evt)
         self.stitcher.add_event(evt)
+        # Thông báo FLOW_ENDED cho AI Server khi luồng thực sự kết thúc (bỏ qua 0x950 egress và 0x150 đang chờ 0x1000)
+        is_egress_rule = (int(evt.get("cookie", 0) or 0) == 0x950) or bool(evt.get("is_egress_rule", False))
+        expect_followup = bool(evt.get("expect_steered_followup", False))
+        if ev_type != "EARLY_FLOW_STATS" and not is_egress_rule and not expect_followup and self.ai_bridge is not None:
+            s_ip, d_ip = evt.get("src_ip"), evt.get("dst_ip")
+            if s_ip and d_ip:
+                fid = evt.get("flow_instance_id")
+                if not fid:
+                    c_key = self.stitcher.make_canonical_key(
+                        s_ip, int(evt.get("src_port", 0) or 0),
+                        d_ip, int(evt.get("dst_port", 0) or 0),
+                        int(evt.get("proto", 0) or 0),
+                    )
+                    init_inf = self.stitcher.get_initiator(c_key)
+                    if init_inf:
+                        fid = init_inf.get("flow_instance_id")
+                if fid:
+                    end_ts = float(
+                        evt.get("t_end_epoch")
+                        or evt.get("timestamp")
+                        or (float(evt.get("timestamp_epoch_ms", 0) or 0) / 1000.0)
+                        or time.time()
+                    )
+                    self.ai_bridge.notify_flow_ended(fid, end_ts)
 
     def run(self):
         """
@@ -1986,9 +2231,12 @@ class ComprehensiveManagementPlane:
                 self.host_switch_map[ip] = r
                 self.host_port_map[ip] = uplinks_count + h
 
-        # Node inet ngoài DCN cắm vào Core Switch (c1 DPID 33, Port 1)
-        self.host_switch_map[self.inet_ip] = 33
+        # Node inet ngoài DCN hỗ trợ dual-homing vào toàn bộ Core Switch (c1 DPID 33, c2 DPID 34 — Port 1)
+        core_dpids = [32 + i for i in range(1, max(int(self.num_core or 2), 1) + 1)]
+        self.host_switch_map[self.inet_ip] = core_dpids[0]
         self.host_port_map[self.inet_ip] = 1
+        self.host_switch_dpids_map = {ip: [sw] for ip, sw in self.host_switch_map.items()}
+        self.host_switch_dpids_map[self.inet_ip] = list(core_dpids)
 
     def _init_csv_files(self):
         """
@@ -2034,6 +2282,21 @@ class ComprehensiveManagementPlane:
             # [CHANGED] Bỏ qua lỗi khi chạy ngoài kho mã nguồn Git hoặc môi trường thiếu git CLI
             pass
 
+        cls_desc = "best_classifier.pkl"
+        try:
+            import pickle
+            repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+            cls_pkl = os.path.join(repo_root, "ml_engine", "classifier", "models", "best_classifier.pkl")
+            if os.path.exists(cls_pkl):
+                with open(cls_pkl, "rb") as cf:
+                    clf_obj = pickle.load(cf)
+                n_cols = len(getattr(clf_obj, "feature_names_in_", getattr(clf_obj, "feature_name_", [])) or [])
+                tau_val = getattr(clf_obj, "optimal_threshold_", None)
+                fset = getattr(clf_obj, "feature_set_name_", "xai")
+                cls_desc = f"{type(clf_obj).__name__} {fset} ({n_cols}f, tau*={tau_val})"
+        except Exception:
+            pass
+
         manifest_data = {
             "run_id": f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
             "schema_version": "v2.0_retrospective_direction_locked",
@@ -2056,8 +2319,8 @@ class ComprehensiveManagementPlane:
                 "raw_telemetry_label": "Strictly label = -1 (Unlabeled raw telemetry preserved; ground-truth labeling is executed during Data Normalization WP09 via standardize_dataset_v2.py / preprocess.py)",
                 "ssot_threshold_bytes": self.s_threshold_bytes or 65536,
                 "min_elephant_duration_sec": getattr(self, "min_elephant_dur_sec", 0.020),
-                "definition": "Class 0 = Elephant: total_bytes >= 65536 bytes (64 KB) AND final_dur > 0.020s; Class 1 = Med/Burst (16-64KB or <=20ms); Class 2 = Small Mice (<16KB)",
-                "early_budget": "WP05 Dual-Scale 16ms: 8ms Awakened Tap Window + 8ms OVS Hardware Tail Stats (LightGBM 13f, tau*=0.40)",
+                "definition": "Class 0 = Elephant: max(final_sbytes, final_dbytes) >= 65536 bytes (64 KB) AND final_dur > 0.020s; Class 1 = Med/Burst (16-64KB or <=20ms); Class 2 = Small Mice (<16KB)",
+                "early_budget": f"WP05 Dual-Scale 16ms Zero-FlowStats: 8ms Awakened Tap Window + 8ms Tail RAM Stats ({cls_desc})",
                 "direction_policy": "Client-Initiator Direction Lock (src_ip = Client, dst_ip = Server invariant)"
             },
             "csv_files": {
@@ -2151,7 +2414,7 @@ class ComprehensiveManagementPlane:
             return "Core-Agg", self.bw_core_agg
         elif (s.startswith("c") and "inet" in d) or ("inet" in s and d.startswith("c")):
             return "Core-Inet", self.bw_core_inet
-        elif (s.startswith("ag") and s.startswith("a")) or (s.startswith("ag") and d.startswith("a")) or (s.startswith("a") and d.startswith("ag")):
+        elif (s.startswith("ag") and d.startswith("a") and not d.startswith("ag")) or (s.startswith("a") and not s.startswith("ag") and d.startswith("ag")):
             return "Agg-Access", self.bw_agg_access
         elif (s.startswith("a") and "h" in d) or ("h" in s and d.startswith("a")):
             return "Access-Host", self.bw_access_host
@@ -2616,7 +2879,7 @@ class ComprehensiveManagementPlane:
             # 2. Tính thời gian hoạt động thực tế 100% (Tuyệt đối không dùng công thức nội suy physical_estimate từ sbytes)
             ebpf_fct = None
             if self.ebpf_manager and self.ebpf_manager.is_active:
-                f_metrics = self.ebpf_manager.get_flow_metrics()
+                f_metrics = self.ebpf_manager.get_flow_fct_records()
                 for (es_ip, ed_ip, es_pt, ed_pt, e_proto), m_val in f_metrics.items():
                     if sorted([(es_ip, es_pt), (ed_ip, ed_pt)]) == sorted([(src_ip, src_port), (dst_ip, dst_port)]):
                         if m_val.get("fct_us", 0) > 0:
@@ -3304,19 +3567,18 @@ class ComprehensiveManagementPlane:
             active_mice = sum(1 for f in flow_records if max(int(f.get("sbytes", 0)), int(f.get("dbytes", 0))) < self.s_threshold_bytes or float(f.get("dur", 0.0)) <= min_dur_th)
             mice_durs = [f["dur"] for f in flow_records if max(int(f.get("sbytes", 0)), int(f.get("dbytes", 0))) < self.s_threshold_bytes or float(f.get("dur", 0.0)) <= min_dur_th]
 
-        # 1. Tổng thông lượng mạng (Mbps): Tổng thông lượng chuyển giao tại các chặng biên xuống host
+        # 1. Tổng thông lượng mạng (Mbps): Đo chuẩn PortStats tại chặng biên xuống host (KHÔNG dùng fallback flow burst gây đỉnh ảo)
         host_links = [l for l in link_records if l["link_type"] in ["Access-Host", "Core-Inet"]]
-        link_throughput = round(sum(l["tx_rate_mbps"] for l in host_links), 2) if host_links else 0.0
-        flow_throughput = round(sum((float(f.get("Sload", 0.0)) + float(f.get("Dload", 0.0))) * 8.0 / 1e6 for f in flow_records), 2) if flow_records else 0.0
-        total_throughput = link_throughput if link_throughput > 0.0 else flow_throughput
+        link_throughput = round(sum(float(l.get("tx_rate_mbps", 0.0) or 0.0) for l in host_links), 2) if host_links else 0.0
+        total_throughput = link_throughput
 
         # 2. Mức độ chiếm dụng đường cắt ngang (Core-Agg bisection links)
         core_agg_links = [l for l in link_records if l["link_type"] == "Core-Agg"]
         if core_agg_links:
-            core_agg_utils = [l["utilization_pct"] for l in core_agg_links]
+            core_agg_utils = [float(l.get("utilization_pct", 0.0) or 0.0) for l in core_agg_links]
             bisection_util = round(float(np.mean(core_agg_utils)), 2)
 
-            # 3. Chỉ số công bằng Jain's Fairness Index trên các liên kết trục Core-Agg
+            # 3. Chỉ số công bằng Jain's Fairness Index trên toàn bộ Core-Agg & riêng các link đang có tải (> 1%)
             # J = (sum(u_i))^2 / (n * sum(u_i^2))
             sum_u = sum(core_agg_utils)
             sum_u_sq = sum(u ** 2 for u in core_agg_utils)
@@ -3326,18 +3588,34 @@ class ComprehensiveManagementPlane:
             else:
                 jains_idx = 1.0  # Hoàn toàn công bằng khi mạng đang rỗi
 
+            active_core_agg_utils = [u for u in core_agg_utils if u > 1.0]
+            if active_core_agg_utils:
+                sum_au = sum(active_core_agg_utils)
+                sum_au_sq = sum(u ** 2 for u in active_core_agg_utils)
+                jains_active_core_agg = round(
+                    float((sum_au ** 2) / (len(active_core_agg_utils) * sum_au_sq)), 4
+                ) if sum_au_sq > 0 else 1.0
+            else:
+                jains_active_core_agg = 1.0
+
             link_std = round(float(np.std(core_agg_utils)), 2)
         else:
             bisection_util = 0.0
             jains_idx = 1.0
+            jains_active_core_agg = 1.0
             link_std = 0.0
 
-        # 4. Tỷ lệ rớt gói toàn mạng (Overall Packet Loss Rate %)
-        total_drops = sum(l.get("tx_dropped_delta", 0) for l in link_records)
-        total_bytes_sent = sum(l.get("tx_bytes_delta", 0) for l in link_records)
-        estimated_packets = int(total_bytes_sent / 1000.0) if total_bytes_sent > 0 else 0
-        if (estimated_packets + total_drops) > 0:
-            loss_rate_pct = round((total_drops / float(estimated_packets + total_drops)) * 100.0, 3)
+        # 4. Tỷ lệ rớt gói toàn mạng (Overall Packet Loss Rate %): tính đủ cả tx_dropped_delta + qdisc_drops_delta trên tx_packets_delta thực
+        total_drops = int(sum(
+            int(l.get("tx_dropped_delta", 0) or 0) + int(l.get("qdisc_drops_delta", 0) or 0)
+            for l in link_records
+        ))
+        total_pkts_sent = int(sum(int(l.get("tx_packets_delta", 0) or 0) for l in link_records))
+        if total_pkts_sent <= 0:
+            total_bytes_sent = sum(int(l.get("tx_bytes_delta", 0) or 0) for l in link_records)
+            total_pkts_sent = int(total_bytes_sent / 1000.0) if total_bytes_sent > 0 else 0
+        if (total_pkts_sent + total_drops) > 0:
+            loss_rate_pct = round((total_drops / float(total_pkts_sent + total_drops)) * 100.0, 4)
         else:
             loss_rate_pct = 0.0
 
@@ -3355,6 +3633,7 @@ class ComprehensiveManagementPlane:
             "overall_packet_loss_rate_pct": loss_rate_pct,
             "total_network_drops": total_drops,
             "jains_fairness_index": jains_idx,
+            "jains_active_core_agg": jains_active_core_agg,
             "link_util_std_dev": link_std,
             "avg_hop_count": avg_hop,
             "avg_mice_duration_sec": avg_mice_dur

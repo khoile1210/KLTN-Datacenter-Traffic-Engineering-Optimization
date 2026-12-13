@@ -148,20 +148,21 @@ class EdgeAwareGAT(nn.Module):
         self.hidden_dim = int(hidden_dim)
         self.num_heads = int(num_heads)
 
+        edge_enc_dim = max(hidden_dim // 2, 8)
         self.node_encoder = nn.Sequential(
             nn.Linear(node_in_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.GELU(),
         )
         self.edge_encoder = nn.Sequential(
-            nn.Linear(edge_in_dim, hidden_dim // 2),
-            nn.LayerNorm(hidden_dim // 2),
+            nn.Linear(edge_in_dim, edge_enc_dim),
+            nn.LayerNorm(edge_enc_dim),
             nn.GELU(),
         )
 
         self.gat1 = EdgeAwareGATLayer(
             node_in_dim=hidden_dim,
-            edge_in_dim=edge_in_dim,
+            edge_in_dim=edge_enc_dim,
             out_dim_per_head=head_dim,
             num_heads=num_heads,
             dropout=dropout,
@@ -169,7 +170,7 @@ class EdgeAwareGAT(nn.Module):
         )
         self.gat2 = EdgeAwareGATLayer(
             node_in_dim=hidden_dim,
-            edge_in_dim=edge_in_dim,
+            edge_in_dim=edge_enc_dim,
             out_dim_per_head=head_dim,
             num_heads=num_heads,
             dropout=dropout,
@@ -197,19 +198,40 @@ class EdgeAwareGAT(nn.Module):
         if node_features.size(0) == 0:
             z_g = node_features.new_zeros((self.hidden_dim,))
             z_n = node_features.new_zeros((0, self.hidden_dim))
-            z_e = node_features.new_zeros((0, self.hidden_dim // 2))
+            z_e = node_features.new_zeros((0, max(self.hidden_dim // 2, 8)))
             return z_n, z_e, z_g
 
         h0 = self.node_encoder(node_features)
-        h1 = h0 + self.gat1(h0, edge_index, edge_attr)
-        h2 = h1 + self.gat2(h1, edge_index, edge_attr)
-
         if edge_attr.numel() > 0:
             e_emb = self.edge_encoder(edge_attr)
         else:
-            e_emb = node_features.new_zeros((0, self.hidden_dim // 2))
+            e_emb = node_features.new_zeros((0, max(self.hidden_dim // 2, 8)))
+
+        h1 = h0 + self.gat1(h0, edge_index, e_emb)
+        h2 = h1 + self.gat2(h1, edge_index, e_emb)
 
         g_mean = h2.mean(dim=0)
         g_max = h2.max(dim=0).values
         graph_emb = self.graph_proj(torch.cat([g_mean, g_max], dim=-1))
         return h2, e_emb, graph_emb
+
+    def forward_msg_and_edge(
+        self,
+        node_features: torch.Tensor,
+        edge_index: torch.Tensor,
+        edge_attr: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Fast hot-path cho Actor: chỉ tính h_msg = h2 - h0 và e_emb (bỏ qua graph_proj không dùng)."""
+        if node_features.size(0) == 0:
+            z_n = node_features.new_zeros((0, self.hidden_dim))
+            z_e = node_features.new_zeros((0, max(self.hidden_dim // 2, 8)))
+            return z_n, z_e
+        h0 = self.node_encoder(node_features)
+        if edge_attr.numel() > 0:
+            e_emb = self.edge_encoder(edge_attr)
+        else:
+            e_emb = node_features.new_zeros((0, max(self.hidden_dim // 2, 8)))
+        d1 = self.gat1(h0, edge_index, e_emb)
+        h1 = h0 + d1
+        d2 = self.gat2(h1, edge_index, e_emb)
+        return d1 + d2, e_emb
