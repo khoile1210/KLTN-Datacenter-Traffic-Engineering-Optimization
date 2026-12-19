@@ -50,30 +50,52 @@ UDP_SOCKET_TIMEOUT_SEC = 5.0
 UDP_INTER_BURST_DELAY_SEC = 0.002  # 2ms nghỉ sau gói đầu cho Ryu FlowMod
 TCP_LISTEN_BACKLOG = 256
 UDP_BUFFER_SIZE = 65535
+TCP_FASTOPEN_OPT = getattr(socket, "TCP_FASTOPEN", 23)
+TCP_FASTOPEN_CONNECT_OPT = getattr(socket, "TCP_FASTOPEN_CONNECT", 30)
 
 
-def run_server(ports_str):
+def validate_symmetric_tfo_benchmark(baseline_tfo: bool, candidate_tfo: bool) -> bool:
+    """TTS #12b: Cấm tuyệt đối so sánh A/B lệch TFO (ECMP no-TFO vs SDN-AI + TFO)."""
+    if bool(baseline_tfo) != bool(candidate_tfo):
+        raise ValueError(
+            f"Asymmetric TFO benchmark forbidden: baseline_tfo={baseline_tfo} != candidate_tfo={candidate_tfo}. "
+            "Both ECMP baseline and SDN-AI must share identical TFO settings."
+        )
+    return True
+
+
+def _is_tfo_enabled_default() -> bool:
+    env_v = os.environ.get("SDN_TCP_FASTOPEN")
+    if env_v is not None:
+        return str(env_v).strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def _enable_tfo_socket(sock: socket.socket, is_server: bool = False) -> bool:
+    """Bật TCP Fast Open an toàn trên socket (trả False và fallback êm trên OS không hỗ trợ)."""
+    try:
+        if is_server:
+            sock.setsockopt(socket.IPPROTO_TCP, TCP_FASTOPEN_OPT, TCP_LISTEN_BACKLOG)
+        else:
+            sock.setsockopt(socket.IPPROTO_TCP, TCP_FASTOPEN_CONNECT_OPT, 1)
+        return True
+    except OSError:
+        return False
+
+
+def run_server(ports_str, enable_tfo=None):
     """
-    Tác dụng  : Khởi chạy Flow Sink Server đa luồng (TCP và UDP).
-    Mô tả     : Phân tích danh sách cổng, tạo luồng phục vụ riêng biệt cho
-                từng cổng TCP và UDP để hứng trọn luồng dữ liệu.
-    Gọi bởi   : main() khi cờ --server được kích hoạt.
-    Đầu vào   : ports_str (str) — Chuỗi các cổng phân tách bởi dấu phẩy.
-    Đầu ra    : None.
+    Tác dụng  : Khởi chạy Flow Sink Server đa luồng (TCP và UDP), hỗ trợ opt-in TCP Fast Open (#12b).
     """
+    use_tfo = _is_tfo_enabled_default() if enable_tfo is None else bool(enable_tfo)
     ports = [int(p.strip()) for p in ports_str.split(",") if p.strip()]
 
     def serve_port(p):
-        """
-        Tác dụng  : Mở socket TCP lắng nghe và chấp nhận kết nối trên cổng p.
-        Mô tả     : Thiết lập SO_REUSEADDR và TCP_NODELAY, sinh worker thread.
-        Gọi bởi   : run_server().
-        Đầu vào   : p (int) — Cổng TCP cần lắng nghe.
-        Đầu ra    : None.
-        """
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if use_tfo:
+            _enable_tfo_socket(srv, is_server=True)
         srv.bind(("0.0.0.0", p))
         srv.listen(TCP_LISTEN_BACKLOG)
 
@@ -179,26 +201,19 @@ def run_server(ports_str):
         t.join()
 
 
-def run_client_tcp(dst_ip, dst_port, total_bytes, bind_ip=None, mode="push"):
+def run_client_tcp(dst_ip, dst_port, total_bytes, bind_ip=None, mode="push", enable_tfo=None):
     """
-    Tác dụng  : Kết nối TCP và thực thi truyền tải chính xác số byte yêu cầu (hỗ trợ Push và Pull).
-    Mô tả     : Bật TCP_NODELAY, bind IP nguồn tùy chọn.
-                - Ở chế độ 'push': Client gửi total_bytes sang server và đợi 1-byte ACK.
-                - Ở chế độ 'pull': Client gửi bản tin yêu cầu PULL:{total_bytes}\n và hứng toàn bộ byte server xả về.
-    Gọi bởi   : run_client().
-    Đầu vào   : dst_ip (str) — Địa chỉ IP đích.
-                dst_port (int) — Cổng TCP đích.
-                total_bytes (int) — Tổng số byte cần gửi/nhận.
-                bind_ip (str/None) — IP nguồn cần bind (nếu có).
-                mode (str) — Chế độ truyền ("push" hoặc "pull").
-    Đầu ra    : None.
+    Tác dụng  : Kết nối TCP và thực thi truyền tải chính xác số byte yêu cầu (hỗ trợ Push, Pull và opt-in TFO #12b).
     """
     total_bytes = int(total_bytes)
     if total_bytes <= 0:
         return
 
+    use_tfo = _is_tfo_enabled_default() if enable_tfo is None else bool(enable_tfo)
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    if use_tfo:
+        _enable_tfo_socket(s, is_server=False)
 
     if bind_ip:
         try:
@@ -306,6 +321,76 @@ def run_client_udp(dst_ip, dst_port, total_bytes, bind_ip=None):
             pass
 
 
+def run_client_tcp_paced(dst_ip, dst_port, rate_mbps=6.0, duration_sec=18.0, bind_ip=None, enable_tfo=None):
+    """
+    Tác dụng  : Gửi luồng TCP dài có điều tốc (Token-Bucket Pacing) theo đúng chuẩn vật lý DCN.
+    Mô tả     : Gửi ngay burst khởi tạo IW10 (16 KB, RFC 6928) ở mili-giây 0 để vượt Adaptive Gate sớm,
+                sau đó bơm từng chunk nhỏ 4 KB (nhịp ~5-6 ms < 8 ms của Beat 1/Beat 2 LightGBM 13f),
+                dừng chính xác theo đồng hồ duration_sec và đóng TCP FIN chuẩn xác.
+    Gọi bởi   : main() khi có cờ --bg-stream.
+    """
+    rate_mbps = max(float(rate_mbps), 0.1)
+    duration_sec = max(float(duration_sec), 0.1)
+    bytes_per_sec = (rate_mbps * 1e6) / 8.0
+    iw10_bytes = 16384
+    pace_chunk_size = 4096
+
+    use_tfo = _is_tfo_enabled_default() if enable_tfo is None else bool(enable_tfo)
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    if use_tfo:
+        _enable_tfo_socket(s, is_server=False)
+    if bind_ip:
+        try:
+            s.bind((bind_ip, 0))
+        except Exception:
+            pass
+
+    try:
+        s.settimeout(TCP_CONNECT_TIMEOUT_SEC)
+        s.connect((dst_ip, int(dst_port)))
+        s.settimeout(10.0)
+
+        t_start = time.monotonic()
+        t_end = t_start + duration_sec
+
+        # 1. Burst khởi tạo IW10 (16 KB, không bắt đầu bằng b"PULL:")
+        iw_payload = b"B" * iw10_bytes
+        s.sendall(iw_payload)
+        bytes_sent = iw10_bytes
+
+        # 2. Vòng lặp Token-Bucket Pacing chunk 4 KB dừng chính xác theo đồng hồ
+        chunk = b"B" * pace_chunk_size
+        while True:
+            now = time.monotonic()
+            if now >= t_end:
+                break
+            expected_t = t_start + (bytes_sent / bytes_per_sec)
+            if expected_t > now:
+                sleep_s = min(expected_t - now, t_end - now)
+                if sleep_s > 0.0005:
+                    time.sleep(sleep_s)
+                if time.monotonic() >= t_end:
+                    break
+            s.sendall(chunk)
+            bytes_sent += pace_chunk_size
+
+        # 3. Đóng TCP FIN sạch và chờ 1-byte ACK để OVS ghi nhận FLOW_REMOVED chuẩn xác
+        s.shutdown(socket.SHUT_WR)
+        try:
+            s.settimeout(TCP_ACK_TIMEOUT_SEC)
+            s.recv(1)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
 def run_client(dst_ip, dst_port, total_bytes, bind_ip=None, proto="tcp", mode="push"):
     """
     Tác dụng  : Điều phối gửi luồng client theo giao thức TCP hoặc UDP (hỗ trợ Push và Pull).
@@ -342,11 +427,26 @@ def main():
     parser.add_argument("-B", "--bind", default=None, help="Địa chỉ IP nguồn bind")
     parser.add_argument("--proto", choices=["tcp", "udp"], default="tcp", help="Giao thức truyền (tcp hoặc udp)")
     parser.add_argument("--mode", choices=["push", "pull"], default="push", help="Chế độ truyền luồng: push (mặc định) hoặc pull")
+    parser.add_argument("--bg-stream", action="store_true", help="Chế độ luồng TCP dài điều tốc Token-Bucket (IW10 16KB + 4KB pacing)")
+    parser.add_argument("--rate-mbps", type=float, default=6.0, help="Tốc độ mục tiêu (Mbps) cho --bg-stream")
+    parser.add_argument("--duration", type=float, default=18.0, help="Thời lượng chạy (giây) cho --bg-stream")
 
     args = parser.parse_args()
 
     if args.server:
         run_server(args.ports)
+    elif args.bg_stream:
+        if not args.dest:
+            print("[!] Thiếu tham số --dest cho --bg-stream!")
+            sys.exit(1)
+        port = int(args.ports.split(",")[0])
+        run_client_tcp_paced(
+            args.dest,
+            port,
+            rate_mbps=args.rate_mbps,
+            duration_sec=args.duration,
+            bind_ip=args.bind,
+        )
     elif args.client:
         if not args.dest:
             print("[!] Thiếu tham số --dest cho client!")

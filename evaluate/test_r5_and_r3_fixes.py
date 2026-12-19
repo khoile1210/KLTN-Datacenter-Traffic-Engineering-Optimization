@@ -25,15 +25,14 @@ if REPO_ROOT not in sys.path:
 
 
 class TestR1ClassifierProfiles(unittest.TestCase):
-    """R1: Verify xai_selected_profiles.json and xai_04_ratio_guarded_14f.json contracts."""
+    """R1: Verify xai_selected_profiles.json and xai_04_ratio_guarded_13f.json contracts (clean 12f/13f/14f)."""
 
-    EXPECTED_13F = [
+    EXPECTED_12F = [
         "fin_rst_seen",
         "tot_obs_bytes",
         "delta_bytes_tail",
         "tot_obs_pkts",
         "syn_ack_rtt_ms",
-        "tail_finished_early",
         "tail_byte_rate",
         "non_mss_data_pkts",
         "tail_vs_early_ratio",
@@ -42,10 +41,10 @@ class TestR1ClassifierProfiles(unittest.TestCase):
         "pkt_rate",
         "Dload",
     ]
-    EXPECTED_14F = EXPECTED_13F + ["Ratio"]
-    EXPECTED_15F = EXPECTED_13F + ["Ratio", "dmeansz"]
+    EXPECTED_13F = EXPECTED_12F + ["Ratio"]
+    EXPECTED_14F = EXPECTED_12F + ["Ratio", "dmeansz"]
 
-    def test_01_xai_selected_profiles_contains_required_sets_and_no_tail_dur(self):
+    def test_01_xai_selected_profiles_contains_required_sets_and_no_tail_dur_or_dup(self):
         path = os.path.join(REPO_ROOT, "ml_engine", "classifier", "parameters", "xai_selected_profiles.json")
         self.assertTrue(os.path.isfile(path), f"Missing {path}")
         with open(path, "r", encoding="utf-8") as f:
@@ -54,49 +53,52 @@ class TestR1ClassifierProfiles(unittest.TestCase):
         profiles = data.get("profiles") or {}
         for required in (
             "xai_minimal_1se",
+            "xai_ratio_guarded",
             "xai_directional_guarded",
             "xai_clean_full",
+            "12f",
             "13f",
             "14f",
-            "15f",
         ):
             self.assertIn(required, profiles, f"Missing profile '{required}' in xai_selected_profiles.json")
 
         for name, cols in profiles.items():
             self.assertNotIn("tail_dur", cols, f"Profile '{name}' must not contain confounder 'tail_dur'")
+            self.assertNotIn("tail_finished_early", cols, f"Profile '{name}' must not contain duplicate 'tail_finished_early'")
 
+        self.assertEqual(profiles["12f"], self.EXPECTED_12F)
         self.assertEqual(profiles["13f"], self.EXPECTED_13F)
         self.assertEqual(profiles["14f"], self.EXPECTED_14F)
-        self.assertEqual(profiles["15f"], self.EXPECTED_15F)
-        self.assertEqual(profiles["xai_minimal_1se"], self.EXPECTED_13F)
-        self.assertEqual(profiles["xai_directional_guarded"], self.EXPECTED_15F)
+        self.assertEqual(profiles["xai_minimal_1se"], self.EXPECTED_12F)
+        self.assertEqual(profiles["xai_ratio_guarded"], self.EXPECTED_13F)
+        self.assertEqual(profiles["xai_directional_guarded"], self.EXPECTED_14F)
 
-    def test_02_xai_04_ratio_guarded_14f_param_file_matches_controlled_hyperparams(self):
+    def test_02_xai_04_ratio_guarded_13f_param_file_matches_controlled_hyperparams(self):
         param_dir = os.path.join(REPO_ROOT, "ml_engine", "classifier", "parameters")
-        p14_path = os.path.join(param_dir, "xai_04_ratio_guarded_14f.json")
-        p13_path = os.path.join(param_dir, "xai_01_minimal_1se.json")
-        p15_path = os.path.join(param_dir, "xai_02_directional_guarded.json")
+        p13_path = os.path.join(param_dir, "xai_04_ratio_guarded_13f.json")
+        p12_path = os.path.join(param_dir, "xai_01_minimal_1se.json")
+        p14_path = os.path.join(param_dir, "xai_02_directional_guarded.json")
 
-        self.assertTrue(os.path.isfile(p14_path), f"Missing {p14_path}")
-        with open(p14_path, "r", encoding="utf-8") as f:
-            cfg14 = json.load(f)
+        self.assertTrue(os.path.isfile(p13_path), f"Missing {p13_path}")
         with open(p13_path, "r", encoding="utf-8") as f:
             cfg13 = json.load(f)
-        with open(p15_path, "r", encoding="utf-8") as f:
-            cfg15 = json.load(f)
+        with open(p12_path, "r", encoding="utf-8") as f:
+            cfg12 = json.load(f)
+        with open(p14_path, "r", encoding="utf-8") as f:
+            cfg14 = json.load(f)
 
-        dp14 = cfg14["data_preprocessing"]
-        self.assertEqual(dp14["feature_set"], "14f")
-        self.assertEqual(dp14["classification_tier"], "3class")
-        self.assertEqual(dp14["balance_strategy"], "cost_sensitive")
-        self.assertEqual(dp14["test_size"], 0.2)
-        self.assertEqual(dp14["random_state"], 42)
-        self.assertAlmostEqual(float(dp14["min_pull_recall"]), 0.985, places=6)
-        self.assertAlmostEqual(float(dp14["min_sm_safe"]), 0.996, places=6)
+        dp13 = cfg13["data_preprocessing"]
+        self.assertEqual(dp13["feature_set"], "13f")
+        self.assertEqual(dp13["classification_tier"], "3class")
+        self.assertEqual(dp13["balance_strategy"], "cost_sensitive")
+        self.assertEqual(dp13["test_size"], 0.2)
+        self.assertEqual(dp13["random_state"], 42)
+        self.assertAlmostEqual(float(dp13["min_pull_recall"]), 0.985, places=6)
+        self.assertAlmostEqual(float(dp13["min_sm_safe"]), 0.996, places=6)
 
         for section in ("shared_macro_params", "xgboost_specific_params", "lightgbm_specific_params"):
-            self.assertEqual(cfg14[section], cfg13[section], f"{section} mismatch vs xai_01_minimal_1se.json")
-            self.assertEqual(cfg14[section], cfg15[section], f"{section} mismatch vs xai_02_directional_guarded.json")
+            self.assertEqual(cfg13[section], cfg12[section], f"{section} mismatch vs xai_01_minimal_1se.json")
+            self.assertEqual(cfg13[section], cfg14[section], f"{section} mismatch vs xai_02_directional_guarded.json")
 
 
 class TestR3aDualUpdate(unittest.TestCase):

@@ -46,6 +46,11 @@ if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
 parser = argparse.ArgumentParser(description="SDN DCN Academic Results Visualizer")
 parser.add_argument("-o", "--output-dir", default=None, help="Thư mục lưu biểu đồ kết quả")
 parser.add_argument("--no-trim", action="store_true", help="Không cắt bỏ phần đuôi idle toàn 0 ở cuối các tệp CSV")
+parser.add_argument("--gold-dir", default=None, help="Thư mục chuẩn BC+PPO để vẽ đường ngang tham chiếu trên chart_14")
+parser.add_argument("--window-min", type=float, default=5.0, help="Kích thước cửa sổ thời gian (phút) cho chart_14 (mặc định: 5.0)")
+parser.add_argument("--progression", nargs="*", default=None, help="Danh sách các mốc Pha 2 dạng Label=Path (vd ECMP=results/... Init=results/... BC_PPO=results/...) để vẽ bộ biểu đồ đường chart_15a..i")
+parser.add_argument("--warmup-sec", type=float, default=30.0, help="Số giây warm-up bỏ qua đầu mỗi mốc trong --progression (mặc định: 30.0)")
+parser.add_argument("--bin-sec", type=float, default=15.0, help="Độ rộng cửa sổ trượt (giây) cho bộ biểu đồ đường --progression (mặc định: 15.0)")
 cli_args, _ = parser.parse_known_args()
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -99,28 +104,39 @@ def safe_savefig(out_path, **kwargs):
 
 def move_csv_files_to_target():
     """
-    Tác dụng  : Gom chuyển toàn bộ tệp CSV kết quả từ results/ vào TARGET_DIR.
-    Mô tả     : Quét thư mục gốc results/, nhận diện file CSV và run_manifest.json,
-                sử dụng shutil.move để di chuyển về thư mục snapshot tương ứng.
+    Tác dụng  : Gom chuyển toàn bộ tệp kết quả & thư mục checkpoint từ results/ vào TARGET_DIR.
+    Mô tả     : Quét thư mục gốc results/, di chuyển toàn bộ file CSV, run_manifest.json,
+                nfv_proxy_stats.json, file *.pt, thư mục checkpoint (vd: scratch_ckpts)
+                và thư mục logs/ về thư mục snapshot tương ứng.
     Gọi bởi   : main() ở cuối chu trình xử lý trực quan hóa.
     Đầu vào   : None.
-    Đầu ra    : list[str] — Danh sách tên các tệp đã di chuyển thành công.
+    Đầu ra    : list[str] — Danh sách tên các tệp/thư mục đã di chuyển thành công.
     """
     moved_files = []
     if not os.path.exists(RESULTS_DIR):
         return moved_files
     for fname in os.listdir(RESULTS_DIR):
         src_path = os.path.join(RESULTS_DIR, fname)
-        if os.path.isfile(src_path) and (
-            fname.lower().endswith(".csv")
+        dst_path = os.path.join(TARGET_DIR, fname)
+        if os.path.abspath(src_path) == os.path.abspath(dst_path):
+            continue
+        is_target_file = os.path.isfile(src_path) and (
+            fname.lower().endswith((".csv", ".pt"))
             or fname.lower() in ("run_manifest.json", "nfv_proxy_stats.json")
-        ):
-            dst_path = os.path.join(TARGET_DIR, fname)
-            if os.path.abspath(src_path) != os.path.abspath(dst_path):
-                shutil.move(src_path, dst_path)
-                moved_files.append(fname)
+        )
+        is_target_dir = os.path.isdir(src_path) and (
+            fname.lower() in ("scratch_ckpts", "logs") or fname.lower().endswith("_ckpts")
+        )
+        if is_target_file or is_target_dir:
+            if os.path.exists(dst_path):
+                if os.path.isdir(dst_path):
+                    shutil.rmtree(dst_path)
+                else:
+                    os.remove(dst_path)
+            shutil.move(src_path, dst_path)
+            moved_files.append(fname + ("/" if is_target_dir else ""))
     if moved_files:
-        print(f"[*] Đã di chuyển {len(moved_files)} tệp CSV từ results/ vào {TARGET_DIR}:")
+        print(f"[*] Đã di chuyển {len(moved_files)} mục kết quả từ results/ vào {TARGET_DIR}:")
         for f in moved_files:
             print(f"    [->] {f}")
     return moved_files
@@ -141,11 +157,20 @@ def resolve_csv_path(filename):
     direct_path = os.path.join(RESULTS_DIR, filename)
     if os.path.exists(direct_path):
         return direct_path
-    # Tìm trong thư mục con mới nhất
+    # Chỉ tìm ngược vào thư mục snapshot cũ khi CẢ TARGET_DIR lẫn RESULTS_DIR đều không có bất kỳ CSV hiện hành nào
+    has_current_run = any(
+        os.path.isfile(os.path.join(d, f))
+        for d in (TARGET_DIR, RESULTS_DIR)
+        for f in ("completed_flows_dataset.csv", "traffic_flow_dataset_with_paths.csv", "network_evaluation_kpis.csv")
+    )
+    if has_current_run:
+        return target_path
+    # Tìm trong thư mục con mới nhất (chế độ đọc lại khi không có dữ liệu mới)
     subdirs = [
         os.path.join(RESULTS_DIR, d) for d in os.listdir(RESULTS_DIR)
         if os.path.isdir(os.path.join(RESULTS_DIR, d)) and not d.startswith('.')
-        and d not in ('Excel', 'digitization_verification')
+        and d not in ('Excel', 'digitization_verification', 'scratch_ckpts')
+        and not d.endswith('_ckpts')
     ]
     if subdirs:
         subdirs.sort(key=os.path.getmtime, reverse=True)
@@ -472,28 +497,35 @@ def plot_traffic_flows():
     ax1.legend(loc="lower right", frameon=True)
     ax1.grid(True, which="both", ls=":", alpha=0.6)
 
-    # 2. Duration Distribution (Completed Flows True FCT)
+    # 2. Duration Distribution (Completed Flows True FCT — cắt trục X tại P99 tránh 1 outlier ép dẹt biểu đồ)
     ax2 = axes[0, 1]
-    dur = df_completed["dur"].dropna()
-    sns.histplot(dur, bins=40, kde=True, ax=ax2, color="#2ca02c", edgecolor="#1b661b")
+    dur = pd.to_numeric(df_completed["dur"], errors="coerce").dropna()
     med_dur = dur.median()
-    p90_dur = dur.quantile(0.9)
+    p90_dur = dur.quantile(0.90)
+    p99_dur = dur.quantile(0.99)
+    dur_plot = dur[dur <= p99_dur] if (len(dur) > 100 and float(dur.max()) > max(float(p99_dur) * 3.0, 2.0)) else dur
+    sns.histplot(dur_plot, bins=40, kde=True, ax=ax2, color="#2ca02c", edgecolor="#1b661b")
     ax2.axvline(x=med_dur, color="#e67e22", linestyle="--", linewidth=1.8, label=f"Median P50 = {med_dur:.3f}s")
     ax2.axvline(x=p90_dur, color="#9b59b6", linestyle=":", linewidth=1.8, label=f"P90 = {p90_dur:.3f}s")
+    if len(dur_plot) < len(dur):
+        ax2.axvline(x=p99_dur, color="#7f8c8d", linestyle="-.", linewidth=1.3, label=f"P99 clip = {p99_dur:.3f}s (max={dur.max():.1f}s)")
     ax2.set_title(f"Phân phối Thời lượng luồng hoàn tất (True FCT, N={num_completed:,})", fontsize=11, fontweight="bold")
     ax2.set_xlabel("Duration / FCT (Giây)", fontsize=10)
     ax2.set_ylabel("Số lượng luồng", fontsize=10)
-    ax2.legend(loc="upper right", frameon=True)
+    ax2.legend(loc="upper right", frameon=True, fontsize=8.5)
     ax2.grid(True, ls=":", alpha=0.6)
 
-    # 3. Locality Breakdown (30k Luồng Hoàn tất)
+    # 3. Locality Breakdown (tránh chồng chữ nhãn khi có phân vùng < 3%)
     ax3 = axes[1, 0]
     locality_counts = df_completed["locality"].value_counts()
+    tot_loc = max(int(locality_counts.sum()), 1)
+    pcts = [100.0 * v / tot_loc for v in locality_counts.values]
+    has_tiny_slice = any(p < 3.0 for p in pcts)
     colors = ["#2ecc71", "#3498db", "#e67e22", "#9b59b6", "#e74c3c"]
     wedges, texts, autotexts = ax3.pie(
         locality_counts.values,
-        labels=locality_counts.index,
-        autopct="%1.2f%%",
+        labels=None if has_tiny_slice else locality_counts.index,
+        autopct=(lambda p: f"{p:.2f}%" if p >= 3.0 else "") if has_tiny_slice else "%1.2f%%",
         startangle=140,
         colors=colors[:len(locality_counts)],
         explode=[0.04] * len(locality_counts),
@@ -501,6 +533,9 @@ def plot_traffic_flows():
     )
     for at in autotexts:
         at.set_color("white")
+    if has_tiny_slice:
+        leg_labels = [f"{name}: {cnt:,} ({100.0 * cnt / tot_loc:.2f}%)" for name, cnt in zip(locality_counts.index, locality_counts.values)]
+        ax3.legend(wedges, leg_labels, title="Phân vùng Không gian", loc="lower left", fontsize=8.5, frameon=True)
     ax3.set_title(f"Phân bố Không gian Luồng (N={num_completed:,} Luồng Hoàn tất)", fontsize=11, fontweight="bold")
 
     # 4. Hop Count Distribution (30k Luồng Hoàn tất)
@@ -806,8 +841,23 @@ def plot_network_kpis():
     if len(df) == 0:
         print(f"[!] Bỏ qua KPI vì file rỗng: {csv_path}")
         return
-    df['timestamp'] = pd.to_datetime(df['timestamp'])
+    df['timestamp'] = pd.to_datetime(df['timestamp'], format='mixed', errors='coerce')
+    df = df.dropna(subset=['timestamp']).copy()
     df = _slice_active_window(df)
+    # Lọc bỏ dòng sentinel OpenFlow UINT64_MAX (2^64-1) & xả rác lúc teardown OVS cuối phiên
+    if 'total_network_throughput_mbps' in df.columns:
+        df = df[pd.to_numeric(df['total_network_throughput_mbps'], errors='coerce').fillna(0.0) <= 1e4].copy()
+    if 'total_network_drops' in df.columns:
+        df = df[pd.to_numeric(df['total_network_drops'], errors='coerce').fillna(0.0) < 1e12].copy()
+    if len(df) > 20 and 'avg_mice_duration_sec' in df.columns:
+        t_end_kpi = df['timestamp'].iloc[-1]
+        is_tail_flush = ((t_end_kpi - df['timestamp']).dt.total_seconds() <= 10.0) & (
+            pd.to_numeric(df['avg_mice_duration_sec'], errors='coerce').fillna(0.0) > 5.0
+        )
+        df = df[~is_tail_flush].copy()
+    if len(df) == 0:
+        print(f"[!] Bỏ qua KPI vì không còn bản ghi hợp lệ sau khi lọc sentinel: {csv_path}")
+        return
     # Lấy trục thời gian tính bằng phút từ bắt đầu
     df['time_min'] = (df['timestamp'] - df['timestamp'].iloc[0]).dt.total_seconds() / 60.0
     
@@ -1188,7 +1238,7 @@ def plot_early_8ms_classifier_dataset():
     _, _, autotexts = ax1.pie(
         counts_pie,
         labels=labels_pie,
-        autopct="%1.1f%%",
+        autopct=lambda p: f"{p:.1f}%" if p >= 1.0 else "",
         startangle=140,
         colors=colors_pie,
         explode=explode_pie,
@@ -1211,7 +1261,17 @@ def plot_early_8ms_classifier_dataset():
             ecdf = np.arange(1, len(sv) + 1) / len(sv)
             ax2.plot(sv, ecdf, color=tcol, linewidth=2.3, label=f"{tname} (P50={vals.median():,.0f} B)")
 
-    ax2.axvline(x=49152, color="#8e44ad", linestyle="--", linewidth=1.6, label="Stage 2 Gate (48 KB)")
+    # Đọc động ngưỡng Stage 2 Byte-Gate thực tế từ traffic_config.json (mặc định 32 KB) + Adaptive Gate 16 KB
+    gate_bytes = 32768
+    try:
+        t_cfg_p = os.path.join(os.path.dirname(__file__), "traffic_config.json")
+        if os.path.exists(t_cfg_p):
+            with open(t_cfg_p, "r", encoding="utf-8") as _tf:
+                gate_bytes = int(json.load(_tf).get("gated_steering", {}).get("stage2_byte_gate_threshold_bytes", 32768))
+    except Exception:
+        pass
+    ax2.axvline(x=16384, color="#2980b9", linestyle=":", linewidth=1.4, label="Adaptive Gate (16 KB, P≥0.85)")
+    ax2.axvline(x=gate_bytes, color="#8e44ad", linestyle="--", linewidth=1.6, label=f"Stage 2 Gate ({gate_bytes // 1024} KB)")
     ax2.set_xscale("log")
     ax2.set_title("ECDF Dung lượng Tích lũy Sớm (~16ms Bi-flow)", fontsize=11, fontweight="bold")
     ax2.set_xlabel("Early Observed Bytes (sbytes + dbytes) [Thang Log]", fontsize=10)
@@ -1283,16 +1343,16 @@ def plot_time_to_steer_11_stages():
     stage_cols = [f"stage{i}_ms" for i in range(1, 12)]
     stage_labels = [
         "1. Packet-In -> Init",
-        "2. 8ms Wait -> Probe",
-        "3. OVS Stats Reply",
-        "4. Queue/IPC Put",
+        "2. Handshake -> Payload Wake",
+        "3. Beat 1 Tap (8ms)",
+        "4. Beat 2 Tail (8ms) -> IPC",
         "5. IPC 6654 Recv",
         "6. Pre-filter -> ZMQ",
         "7. ZMQ Net -> AI",
         "8. LightGBM 13f",
         "9. GAT+PPO Infer",
-        "10. AI Reply -> FlowMod",
-        "11. Switch Barrier ACK"
+        "10. AI Reply -> Gate/IPC",
+        "11. FlowMod + Barrier ACK"
     ]
     means = [float(pd.to_numeric(df[c], errors="coerce").dropna().mean() or 0.0) for c in stage_cols if c in df.columns]
     p95s = [float(pd.to_numeric(df[c], errors="coerce").dropna().quantile(0.95) or 0.0) for c in stage_cols if c in df.columns]
@@ -1302,6 +1362,10 @@ def plot_time_to_steer_11_stages():
     y_pos = np.arange(len(means))
     ax1.barh(y_pos - 0.18, means, height=0.35, color="#3498db", label="Mean (ms)")
     ax1.barh(y_pos + 0.18, p95s, height=0.35, color="#e67e22", label="P95 (ms)")
+    max_bar = max(max(p95s, default=1.0), max(means, default=1.0), 1.0)
+    for yi, (mv, pv) in enumerate(zip(means, p95s)):
+        ax1.text(max(mv, pv) + max_bar * 0.015, yi, f"{mv:.2f} / {pv:.2f} ms", va="center", fontsize=8.0, color="#2c3e50")
+    ax1.set_xlim(0, max_bar * 1.24)
     ax1.set_yticks(y_pos)
     ax1.set_yticklabels(stage_labels[:len(means)], fontsize=9.5)
     ax1.invert_yaxis()
@@ -1311,12 +1375,23 @@ def plot_time_to_steer_11_stages():
     ax1.grid(True, axis="x", ls=":", alpha=0.6)
 
     tot_tts = pd.to_numeric(df.get("total_tts_ms", pd.Series(dtype=float)), errors="coerce").dropna()
+    act_tts = (
+        pd.to_numeric(df["active_tts_ms"], errors="coerce").dropna()
+        if "active_tts_ms" in df.columns
+        else (tot_tts - pd.to_numeric(df.get("stage2_ms", 0.0), errors="coerce").fillna(0.0)).clip(lower=0.0)
+    )
     if len(tot_tts) > 0:
         sv = np.sort(tot_tts)
         ecdf = np.arange(1, len(sv) + 1) / len(sv)
-        ax2.plot(sv, ecdf, color="#8e44ad", linewidth=2.4, label=f"Total TTS (Mean={tot_tts.mean():.2f}ms, P99={tot_tts.quantile(0.99):.2f}ms)")
-        ax2.axvline(x=tot_tts.median(), color="#2ecc71", ls="--", lw=1.5, label=f"Median={tot_tts.median():.2f}ms")
-        ax2.legend(loc="lower right")
+        ax2.plot(sv, ecdf, color="#8e44ad", linewidth=2.4, label=f"Flow-Birth TTS T0->T11 (Mean={tot_tts.mean():.2f}ms, P95={tot_tts.quantile(0.95):.2f}ms)")
+        ax2.axvline(x=tot_tts.median(), color="#8e44ad", ls=":", lw=1.2, alpha=0.7)
+    if len(act_tts) > 0:
+        sv_a = np.sort(act_tts)
+        ecdf_a = np.arange(1, len(sv_a) + 1) / len(sv_a)
+        ax2.plot(sv_a, ecdf_a, color="#27ae60", linewidth=2.4, label=f"Active TTS T2->T11 (Mean={act_tts.mean():.2f}ms, P95={act_tts.quantile(0.95):.2f}ms)")
+        ax2.axvline(x=act_tts.median(), color="#27ae60", ls="--", lw=1.4)
+    if len(tot_tts) > 0 or len(act_tts) > 0:
+        ax2.legend(loc="lower right", fontsize=8.5)
     ax2.set_title(f"ECDF Tổng Độ trễ Điều hướng Đầu-Cuối (N={len(df):,})", fontsize=11, fontweight="bold")
     ax2.set_xlabel("Total Time-to-Steer (ms)", fontsize=10)
     ax2.set_ylabel("F(x) - Xác suất tích lũy", fontsize=10)
@@ -1417,9 +1492,10 @@ def plot_nfv_proxy_and_gat_ppo_summary():
         tw_valid = tw[tw > 0.0]
         if len(tw_valid) > 0:
             bins = np.linspace(0.5, 1.0, 11)
-            ax2.hist(tw_valid, bins=bins, color="#2980b9", edgecolor="white", alpha=0.88)
+            counts_h, _, _ = ax2.hist(tw_valid, bins=bins, color="#2980b9", edgecolor="white", alpha=0.88)
             ax2.axvline(tw_valid.mean(), color="#e74c3c", ls="--", lw=1.8, label=f"Mean Top Weight = {tw_valid.mean():.3f}")
-            ax2.legend(loc="upper left")
+            ax2.set_ylim(0, max(float(counts_h.max()), 1.0) * 1.18)
+            ax2.legend(loc="upper right")
         ax2.set_xlabel("Trọng số nhánh ưu tiên (top_weight: 0.5=cân bằng, 1.0=dồn 1 nhánh)", fontsize=9.5)
         ax2.set_ylabel("Số luồng Voi", fontsize=10)
         ax2.set_title(f"Phân bố Tỷ lệ Phân rải Đa đường GAT+PPO (N={len(tw_valid):,})", fontsize=10.5, fontweight="bold")
@@ -1435,7 +1511,7 @@ def plot_nfv_proxy_and_gat_ppo_summary():
             w2 = pd.to_numeric(ele_df["secondary_weight"], errors="coerce").fillna(0.5)
             skew = (w1 - w2).abs()
             ecn_norm = pd.to_numeric(ele_df.get(ecn_col, 0.0), errors="coerce").fillna(0.0)
-            sc = ax3.scatter(q_norm, skew, c=ecn_norm, cmap="YlOrRd", alpha=0.72, s=28, edgecolors="none")
+            sc = ax3.scatter(q_norm, skew, c=ecn_norm, cmap="YlOrRd", vmin=0.0, vmax=1.0, alpha=0.80, s=30, edgecolors="#7f8c8d", linewidths=0.35)
             plt.colorbar(sc, ax=ax3, label=ecn_col)
             ax3.axvline(0.40, color="#c0392b", ls=":", lw=1.5, label="Ngưỡng ECN K=30KB (0.40)")
             ax3.legend(loc="lower right", fontsize=8.5)
@@ -1529,18 +1605,31 @@ def plot_online_finetune_convergence():
     ax1, ax2 = axes[0, 0], axes[0, 1]
     ax3, ax4 = axes[1, 0], axes[1, 1]
 
+    few_pts = len(steps) <= 3
+    many_pts = len(steps) > 120
+    ms_std = 6.5 if few_pts else (0.0 if many_pts else 3.5)
+    roll_w = max(15, len(steps) // 40) if many_pts else 1
+
     # Panel 1: Online Reward & EMA Score + Best Checkpoint Markers
-    ax1.plot(steps, rew, color="#3498db", marker="o", ms=3.5, alpha=0.65, lw=1.6, label="Batch Mean Reward")
-    ax1.plot(steps, ema_s, color="#2ecc71", lw=2.4, label="EMA Quality Score")
+    if many_pts:
+        rew_ma = rew.rolling(roll_w, min_periods=1).mean()
+        ax1.plot(steps, rew, color="#3498db", alpha=0.22, lw=0.75, label="_nolegend_")
+        ax1.plot(steps, rew_ma, color="#2980b9", lw=1.9, label=f"Batch Reward MA-{roll_w} (end={rew_ma.iloc[-1]:.3f})")
+        ax1.plot(steps, ema_s, color="#2ecc71", lw=2.2, label=f"EMA Quality Score (end={ema_s.iloc[-1]:.3f})")
+    else:
+        ax1.plot(steps, rew, color="#3498db", marker="o", ms=ms_std, alpha=0.75, lw=1.6, label=f"Batch Mean Reward ({rew.iloc[-1]:.3f})")
+        ax1.plot(steps, ema_s, color="#2ecc71", marker="D", ms=ms_std - 0.5 if few_pts else 2.5, lw=2.4, label=f"EMA Quality Score ({ema_s.iloc[-1]:.3f})")
     best_mask = saved_flag == 1
     if best_mask.any():
+        star_s = 50 if best_mask.sum() > 20 else 110
         ax1.scatter(
             steps[best_mask], ema_s[best_mask],
-            color="#e74c3c", marker="*", s=110, zorder=5, label="Saved Best Checkpoint (.pt)"
+            color="#e74c3c", marker="*", s=star_s, alpha=0.85, zorder=5,
+            label=f"Saved Best Checkpoint ({int(best_mask.sum())}x)"
         )
-    p1_title = "Online Fine-Tuning Reward & EMA Score"
+    p1_title = "Online RL Reward & EMA Score"
     if len(causal_ratio) > 0:
-        p1_title += f"\n(Causal Accepted Ratio: {causal_ratio.iloc[-1]*100:.1f}%)"
+        p1_title += f"\n(Causal Accepted Ratio: {causal_ratio.iloc[-1]*100:.1f}%, N_updates={len(steps):,})"
     ax1.set_title(p1_title, fontsize=10.8, fontweight="bold")
     ax1.set_xlabel("Mini-Batch PPO Update Step")
     ax1.set_ylabel("Reward / Score")
@@ -1550,40 +1639,80 @@ def plot_online_finetune_convergence():
     # Panel 2: Live Candidate-Local Jain's Index & Candidate Pressure (%)
     ax2_r = ax2.twinx()
     j_label = "Jain's Fairness Local (Left)" if use_j_local else "Jain's Fairness Global (Left)"
-    l1 = ax2.plot(steps, jains, color="#27ae60", lw=2.0, marker="s", ms=3.0, label=j_label)
-    l2 = ax2_r.plot(steps, sat_series, color="#e67e22", lw=1.8, ls="--", marker="^", ms=3.0, label=f"{sat_label} (Right)")
+    if many_pts:
+        j_ma = jains.rolling(roll_w, min_periods=1).mean()
+        sat_ma = sat_series.rolling(roll_w, min_periods=1).mean()
+        ax2.plot(steps, jains, color="#27ae60", lw=0.6, alpha=0.18)
+        l1 = ax2.plot(steps, j_ma, color="#27ae60", lw=2.1, label=f"{j_label} MA-{roll_w} ({j_ma.iloc[-1]:.3f})")
+        ax2_r.plot(steps, sat_series, color="#e67e22", lw=0.6, alpha=0.18)
+        l2 = ax2_r.plot(steps, sat_ma, color="#e67e22", lw=1.9, ls="--", label=f"{sat_label} MA-{roll_w} ({sat_ma.iloc[-1]:.1f}%)")
+    else:
+        l1 = ax2.plot(steps, jains, color="#27ae60", lw=2.0, marker="s", ms=ms_std, label=j_label)
+        l2 = ax2_r.plot(steps, sat_series, color="#e67e22", lw=1.8, ls="--", marker="^", ms=ms_std, label=f"{sat_label} (Right)")
     ax2.set_ylim(0.0, 1.05)
     ax2.set_xlabel("Mini-Batch PPO Update Step")
     ax2.set_ylabel(j_label.replace(" (Left)", ""), color="#27ae60")
     ax2_r.set_ylabel(sat_label, color="#e67e22")
     ax2.set_title("Live Candidate Path Balance & Pressure", fontsize=11, fontweight="bold")
     lines = l1 + l2
-    ax2.legend(lines, [ln.get_label() for ln in lines], loc="lower right", fontsize=8.5)
+    ax2.legend(lines, [ln.get_label() for ln in lines], loc="lower right", fontsize=8.2)
     ax2.grid(True, ls=":", alpha=0.55)
 
     # Panel 3: 6D Queue, ECN Pressure & KL Anchor Drift
-    ax3.plot(steps, q_norm, color="#8e44ad", lw=2.0, label="Mean Max queue_norm")
-    ax3.plot(steps, ecn_norm, color="#c0392b", lw=1.8, ls="--", label="Mean Max ecn_norm")
-    if kl_anchor is not None:
-        ax3.plot(steps, kl_anchor, color="#2980b9", lw=1.6, ls="-.", label="KL Anchor Drift")
+    if many_pts:
+        q_ma = q_norm.rolling(roll_w, min_periods=1).mean()
+        e_ma = ecn_norm.rolling(roll_w, min_periods=1).mean()
+        ax3.plot(steps, q_norm, color="#8e44ad", alpha=0.18, lw=0.6)
+        ax3.plot(steps, q_ma, color="#8e44ad", lw=2.0, label=f"Mean Max queue_norm MA-{roll_w} ({q_ma.iloc[-1]:.4f})")
+        ax3.plot(steps, ecn_norm, color="#c0392b", alpha=0.18, lw=0.6)
+        ax3.plot(steps, e_ma, color="#c0392b", lw=1.9, ls="--", label=f"Mean Max ecn_norm MA-{roll_w} ({e_ma.iloc[-1]:.4f})")
+        if kl_anchor is not None and float(kl_anchor.max()) > 0.0:
+            kl_ma = kl_anchor.rolling(roll_w, min_periods=1).mean()
+            ax3.plot(steps, kl_ma, color="#2980b9", lw=1.7, ls="-.", label=f"KL Anchor Drift MA-{roll_w} ({kl_ma.iloc[-1]:.4f})")
+        elif "approx_kl" in df.columns:
+            akl = pd.to_numeric(df["approx_kl"], errors="coerce").fillna(0.0)
+            akl_ma = akl.rolling(roll_w, min_periods=1).mean()
+            ax3.plot(steps, akl_ma, color="#2980b9", lw=1.7, ls="-.", label=f"PPO Approx KL MA-{roll_w} ({akl_ma.iloc[-1]:.4f})")
+    else:
+        ax3.plot(steps, q_norm, color="#8e44ad", marker="o", ms=ms_std, lw=2.0, label=f"Mean Max queue_norm ({q_norm.iloc[-1]:.4f})")
+        ax3.plot(steps, ecn_norm, color="#c0392b", marker="s", ms=ms_std - 0.5 if few_pts else 3.0, lw=1.8, ls="--", label=f"Mean Max ecn_norm ({ecn_norm.iloc[-1]:.4f})")
+        if kl_anchor is not None:
+            ax3.plot(steps, kl_anchor, color="#2980b9", marker="^", ms=ms_std, lw=1.6, ls="-.", label=f"KL Anchor Drift ({kl_anchor.iloc[-1]:.4f})")
     ax3.axhline(0.40, color="#7f8c8d", ls=":", lw=1.3, label="ECN Threshold K=30KB (0.40)")
-    ax3.set_ylim(-0.02, max(1.05, float(kl_anchor.max()) * 1.15 if kl_anchor is not None and len(kl_anchor) else 1.05))
+    ymax_p3 = max(1.05, float(kl_anchor.max()) * 1.15 if (kl_anchor is not None and len(kl_anchor) and not many_pts) else 1.05)
+    ax3.set_ylim(-0.04, ymax_p3)
     ax3.set_xlabel("Mini-Batch PPO Update Step")
     ax3.set_ylabel("Normalized Pressure / KL")
-    ax3.set_title("6D Queue/ECN Pressure & KL Anchor Guard", fontsize=11, fontweight="bold")
-    ax3.legend(loc="upper right", fontsize=8.2)
+    ax3.set_title("6D Queue/ECN Pressure & KL Guard", fontsize=11, fontweight="bold")
+    ax3.legend(loc="upper right", fontsize=8.0)
     ax3.grid(True, ls=":", alpha=0.55)
 
     # Panel 4: GAT Actor & Critic Training Losses (Live PPO) + Packet Drop
-    ax4.plot(steps, v_loss, color="#e67e22", lw=2.1, label=f"Critic GAT Value Loss (mean={v_loss.mean():.4f})")
-    ax4.plot(steps, p_loss, color="#2980b9", lw=1.7, alpha=0.85, label=f"Actor GAT Policy Loss (mean={p_loss.mean():.4f})")
-    ax4.plot(steps, m_drop, color="#c0392b", lw=1.5, ls=":", label=f"Batch Drop Rate (mean={m_drop.mean():.4f})")
+    if many_pts:
+        vl_ma = v_loss.rolling(roll_w, min_periods=1).mean()
+        pl_ma = p_loss.rolling(roll_w, min_periods=1).mean()
+        dr_ma = m_drop.rolling(roll_w, min_periods=1).mean()
+        ax4.plot(steps, v_loss, color="#e67e22", alpha=0.16, lw=0.6)
+        ax4.plot(steps, vl_ma, color="#e67e22", lw=2.1, label=f"Critic Value Loss MA-{roll_w} (end={vl_ma.iloc[-1]:.4f})")
+        ax4.plot(steps, pl_ma, color="#2980b9", lw=1.7, alpha=0.9, label=f"Actor Policy Loss MA-{roll_w} (mean={p_loss.mean():.4f})")
+        ax4.plot(steps, dr_ma, color="#c0392b", lw=1.6, ls=":", label=f"Batch Drop Rate MA-{roll_w} (mean={m_drop.mean():.4f})")
+    else:
+        ax4.plot(steps, v_loss, color="#e67e22", marker="o", ms=ms_std, lw=2.1, label=f"Critic GAT Value Loss (mean={v_loss.mean():.4f})")
+        ax4.plot(steps, p_loss, color="#2980b9", marker="s", ms=ms_std, lw=1.7, alpha=0.85, label=f"Actor GAT Policy Loss (mean={p_loss.mean():.4f})")
+        ax4.plot(steps, m_drop, color="#c0392b", marker="^", ms=ms_std - 0.5 if few_pts else 3.0, lw=1.5, ls=":", label=f"Batch Drop Rate (mean={m_drop.mean():.4f})")
     ax4.axhline(0.0, color="#7f8c8d", ls="--", lw=0.9)
     ax4.set_xlabel("Mini-Batch PPO Update Step")
     ax4.set_ylabel("Loss / Drop Rate")
     ax4.set_title("GAT Actor & Critic Losses During Online Adaptation", fontsize=11, fontweight="bold")
-    ax4.legend(loc="upper right", fontsize=8.2)
+    ax4.legend(loc="upper right", fontsize=8.0)
     ax4.grid(True, ls=":", alpha=0.55)
+
+    if len(steps) <= 6:
+        int_ticks = sorted(set(int(round(x)) for x in steps))
+        for ax_i in (ax1, ax2, ax3, ax4):
+            ax_i.set_xticks(int_ticks)
+            if len(int_ticks) == 1:
+                ax_i.set_xlim(int_ticks[0] - 0.5, int_ticks[0] + 0.5)
 
     plt.suptitle("PHA 2a: ASYNCHRONOUS ONLINE FINE-TUNING CONVERGENCE & GAT LOSSES (LIVE)", fontsize=13, fontweight="bold", y=0.99)
     plt.tight_layout()
@@ -1649,23 +1778,31 @@ def plot_gat_routing_quality_audit():
         )
         bins_p = [("Spread ≥ 0.05", 0.05), ("Spread ≥ 0.15", 0.15), ("Spread ≥ 0.30", 0.30)]
         x_b = np.arange(len(bins_p))
-        acc_fwd, acc_rev = [], []
+        acc_fwd, acc_rev, cnt_fwd, cnt_rev = [], [], [], []
         for _, th in bins_p:
             sub_f = ele_df[(ele_df["p_spread"] >= th) & (ele_df["steer_direction"] == "forward")]
             sub_r = ele_df[(ele_df["p_spread"] >= th) & (ele_df["steer_direction"] == "reverse")]
+            cnt_fwd.append(len(sub_f))
+            cnt_rev.append(len(sub_r))
             acc_fwd.append(float(sub_f["picked_best"].mean() * 100.0) if len(sub_f) > 0 else 0.0)
             acc_rev.append(float(sub_r["picked_best"].mean() * 100.0) if len(sub_r) > 0 else 0.0)
         ax1.bar(x_b - 0.18, acc_fwd, width=0.35, color="#2980B9", label="Push (forward)")
         ax1.bar(x_b + 0.18, acc_rev, width=0.35, color="#16A085", label="Pull (reverse)")
-        for xi, (vf, vr) in enumerate(zip(acc_fwd, acc_rev)):
-            ax1.text(xi - 0.18, vf + 1.5, f"{vf:.1f}%", ha="center", fontsize=8.5, fontweight="bold")
-            ax1.text(xi + 0.18, vr + 1.5, f"{vr:.1f}%", ha="center", fontsize=8.5, fontweight="bold")
+        for xi, (vf, vr, cf_n, cr_n) in enumerate(zip(acc_fwd, acc_rev, cnt_fwd, cnt_rev)):
+            if cf_n > 0:
+                ax1.text(xi - 0.18, vf + 1.8, f"{vf:.1f}%\n(n={cf_n})", ha="center", va="bottom", fontsize=8.0, fontweight="bold")
+            else:
+                ax1.text(xi - 0.18, 2.5, "N/A\n(n=0)", ha="center", va="bottom", fontsize=7.8, color="#7f8c8d")
+            if cr_n > 0:
+                ax1.text(xi + 0.18, vr + 1.8, f"{vr:.1f}%\n(n={cr_n})", ha="center", va="bottom", fontsize=8.0, fontweight="bold")
+            else:
+                ax1.text(xi + 0.18, 2.5, "N/A\n(n=0)", ha="center", va="bottom", fontsize=7.8, color="#7f8c8d")
         ax1.set_xticks(x_b)
         ax1.set_xticklabels([b[0] for b in bins_p])
-        ax1.set_ylim(0, 112)
+        ax1.set_ylim(0, 132)
         ax1.set_ylabel("Chọn đúng nhánh áp suất thấp nhất (%)")
         ax1.set_title("Độ chính xác Chọn nhánh (Push vs Pull)", fontsize=11, fontweight="bold")
-        ax1.legend(loc="lower right", fontsize=8.5)
+        ax1.legend(loc="upper left", ncol=2, fontsize=8.3, frameon=True)
         ax1.grid(axis="y", ls=":", alpha=0.5)
     else:
         regimes = [
@@ -1754,9 +1891,10 @@ def plot_gat_routing_quality_audit():
     # Panel 4: Causal Audit Funnel (từ online_finetune_history.csv)
     if not onl_df.empty and "skipped_unsteered_count" in onl_df.columns:
         last_row = onl_df.iloc[-1]
-        n_updates = len(onl_df)
-        bs = float(last_row.get("batch_size", 16) or 16)
-        causal_acc = int(round(n_updates * bs))
+        if "batch_size" in onl_df.columns:
+            causal_acc = int(pd.to_numeric(onl_df["batch_size"], errors="coerce").fillna(16).sum())
+        else:
+            causal_acc = int(len(onl_df) * 16)
         skip_un = int(float(last_row.get("skipped_unsteered_count", 0) or 0))
         skip_sh = int(float(last_row.get("skipped_short_flow_count", 0) or 0))
         skip_id = int(float(last_row.get("skipped_idle_count", 0) or 0))
@@ -1871,6 +2009,12 @@ def create_summary_report():
 
 12. **`chart_13_gat_routing_quality_audit.png` (`gat_ppo_decisions.csv` & `online_finetune_history.csv`)**:
    - Kiểm định chất lượng định tuyến GAT+PPO live: Độ chính xác chọn nhánh (Push vs Pull), ECDF giảm áp suất so với `Uniform 50/50`, phân bố bẻ tải `|w1 - w2|` theo `cand_util_spread`, và Phễu lọc nhân quả Online FT.
+
+13. **`chart_14_live_learning_health_evolution.png` *(tự động vẽ các panel tương ứng file CSV hiện có)***:
+   - Diễn biến sức khỏe toàn hệ thống mạng theo cửa sổ trượt thời gian (Online R5 Reward, GAT Best-Branch Acc, Mice FCT P50/P95, Elephant Goodput, Packet Drops & ECN, Link Utilization & Queue P95, Jain's Fairness & Exploration Sigma).
+
+14. **`chart_15_unseen_6stage_health_progression.png` & `LEARNING_HEALTH_SUMMARY.md` *(khi truyền `--progression`)***:
+   - Đối chiếu 6 mốc kiểm định trên cùng Unseen Seed (`ECMP → Init → Early → Mid → Final → BC+PPO R5 v2`), lọc bỏ `30s` warm-up đầu tiên và kiểm toán độ công bằng tải đầu vào (`< 3%` sai lệch).
 """
     with open(report_file, "w", encoding="utf-8") as f:
         f.write(content)
@@ -1892,22 +2036,70 @@ def main():
     print("=" * 80)
     os.makedirs(TARGET_DIR, exist_ok=True)
 
-    # 0. Cắt bỏ dữ liệu idle toàn 0 ở phần cuối các file CSV polling (nếu không truyền --no-trim)
+    # 0. Nếu chỉ truyền --progression (so sánh nhiều thư mục mốc Pha 2) mà không có CSV lẻ ở results/
+    has_single_run_csvs = any(
+        os.path.isfile(os.path.join(d, f))
+        for d in (TARGET_DIR, RESULTS_DIR)
+        for f in ("completed_flows_dataset.csv", "traffic_flow_dataset_with_paths.csv", "network_evaluation_kpis.csv", "time_to_steer_11_stages.csv")
+    )
+    if getattr(cli_args, "progression", None):
+        try:
+            try:
+                from visualize_learning_health import parse_progression_args, plot_unseen_progression_comparison
+            except ImportError:
+                from controller.visualize_learning_health import parse_progression_args, plot_unseen_progression_comparison
+            specs = parse_progression_args(cli_args.progression)
+            plot_unseen_progression_comparison(
+                specs,
+                out_dir=TARGET_DIR,
+                warmup_sec=float(getattr(cli_args, "warmup_sec", 30.0)),
+                bin_sec=float(getattr(cli_args, "bin_sec", 15.0)),
+                save_fn=safe_savefig,
+            )
+        except Exception as e:
+            print(f"  [!] Lỗi vẽ chart_15 (--progression): {e}")
+        if not has_single_run_csvs:
+            print(f"\n[V] Hoàn tất biểu đồ so sánh --progression tại: {TARGET_DIR}\n")
+            return TARGET_DIR
+
+    # 0b. Cắt bỏ dữ liệu idle toàn 0 ở phần cuối các file CSV polling (nếu không truyền --no-trim)
     if not getattr(cli_args, "no_trim", False):
         trim_idle_csv_tails()
 
-    # 1. Sinh toàn bộ hệ thống biểu đồ từ nguồn CSV (trong results/ hoặc TARGET_DIR)
-    plot_traffic_flows()
-    plot_device_resources()
-    plot_link_utilization()
-    plot_network_kpis()
-    plot_microbursts()
-    plot_jains_fairness_analysis()
-    plot_early_8ms_classifier_dataset()
-    plot_time_to_steer_11_stages()
-    plot_nfv_proxy_and_gat_ppo_summary()
-    plot_online_finetune_convergence()
-    plot_gat_routing_quality_audit()
+    # 1. Sinh toàn bộ hệ thống biểu đồ từ nguồn CSV hiện có (file nào có vẽ biểu đồ tương ứng, an toàn khi thiếu CSV)
+    for _plot_fn in (
+        plot_traffic_flows,
+        plot_device_resources,
+        plot_link_utilization,
+        plot_network_kpis,
+        plot_microbursts,
+        plot_jains_fairness_analysis,
+        plot_early_8ms_classifier_dataset,
+        plot_time_to_steer_11_stages,
+        plot_nfv_proxy_and_gat_ppo_summary,
+        plot_online_finetune_convergence,
+        plot_gat_routing_quality_audit,
+    ):
+        try:
+            _plot_fn()
+        except Exception as _pe:
+            print(f"  [!] Bỏ qua {_plot_fn.__name__} do thiếu/lệch dữ liệu CSV: {_pe}")
+
+    # 1b. Tự động vẽ biểu đồ Tiến hóa Sức khỏe Toàn mạng theo thời gian (chart_14) từ các CSV hiện có
+    try:
+        try:
+            from visualize_learning_health import plot_live_learning_health_evolution
+        except ImportError:
+            from controller.visualize_learning_health import plot_live_learning_health_evolution
+        plot_live_learning_health_evolution(
+            [TARGET_DIR, RESULTS_DIR],
+            out_dir=TARGET_DIR,
+            window_min=float(getattr(cli_args, "window_min", 5.0)),
+            gold_dir=getattr(cli_args, "gold_dir", None),
+            save_fn=safe_savefig,
+        )
+    except Exception as _he:
+        print(f"  [!] Bỏ qua chart_14_live_learning_health_evolution.png: {_he}")
 
     # 2. Chạy kiểm định thống kê học thuật KS-Test và lưu biểu đồ vào TARGET_DIR
     kstest_script = os.path.join(os.path.dirname(__file__), "validate_workload_kstest.py")

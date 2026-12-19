@@ -46,6 +46,9 @@ class EgressSlidingReassembler:
         self.route_last_seen: Dict[FlowKey, float] = {}
         self.streams: Dict[FlowKey, _EgressStreamState] = {}
         self._buffered_keys: Set[FlowKey] = set()
+        # TTS #6/#11: Bảng ánh xạ tĩnh dst_ip -> dst_host_port cho Make-Before-Break 0ms (tắt mặc định để giữ Test 16)
+        self.host_ip_port_map: Dict[str, int] = {}
+        self.allow_host_fallback: bool = False
         self.stats = {
             "packets_in_order": 0,
             "packets_reordered": 0,
@@ -103,10 +106,21 @@ class EgressSlidingReassembler:
             self._buffered_keys.discard(flow_key)
         return out
 
+    def sync_host_ports(self, ip_port_map: Dict[str, int], allow_fallback: bool = True):
+        """Nạp bảng tĩnh dst_ip -> dst_host_port cho Egress Make-Before-Break 0ms dưới chế độ #6/#11."""
+        for ip, port in (ip_port_map or {}).items():
+            if ip and int(port) > 0:
+                self.host_ip_port_map[str(ip)] = int(port)
+        self.allow_host_fallback = bool(allow_fallback)
+
     def process_packet(self, pkt: ParsedPacket, now_ts: Optional[float] = None) -> List[bytes]:
         """Process an arrived packet from uplink and return zero or more VLAN-tagged egress frames."""
         ts = time.time() if now_ts is None else float(now_ts)
         dst_host_port = self.flow_routes.get(pkt.flow_key, 0)
+        if dst_host_port <= 0 and self.allow_host_fallback:
+            dst_host_port = int(self.host_ip_port_map.get(pkt.dst_ip, 0))
+            if dst_host_port > 0:
+                self.flow_routes[pkt.flow_key] = dst_host_port
         if dst_host_port <= 0:
             return []
         self.route_last_seen[pkt.flow_key] = ts

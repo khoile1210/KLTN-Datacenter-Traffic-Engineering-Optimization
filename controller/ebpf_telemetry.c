@@ -21,7 +21,7 @@
 #include <bcc/proto.h>
 
 #define MICROBURST_WINDOW_NS  10000000ULL   /* Cửa sổ trượt 10 mili-giây */
-#define BURST_THRESHOLD_BYTES 50000ULL      /* Ngưỡng phát hiện bùng nổ xung (~40 Mbps trong 10ms) */
+#define BURST_THRESHOLD_BYTES 13000ULL      /* Ngưỡng phát hiện bùng nổ xung (~10.4 Mbps ≈ 70% link 15 Mbps trong 10ms) */
 
 /* Cấu trúc 5-tuple định danh luồng mạng */
 struct flow_5tuple_t {
@@ -218,8 +218,8 @@ int xdp_ingress_telemetry(struct xdp_md *ctx) {
     if (w) {
         u64 delta_t = now_ns - w->window_start_ns;
         if (delta_t >= MICROBURST_WINDOW_NS) {
-            /* Hết chu kỳ cửa sổ 10ms -> Đánh giá ngưỡng bùng nổ xung */
-            if (w->bytes >= BURST_THRESHOLD_BYTES) {
+            /* Hết chu kỳ cửa sổ 10ms -> Đánh giá ngưỡng bùng nổ xung hoặc dấu hiệu ECN CE */
+            if (w->bytes >= BURST_THRESHOLD_BYTES || w->ce_packets >= 2) {
                 u64 rate_mbps = (w->bytes * 8ULL * 1000000000ULL) / (delta_t * 1000000ULL);
                 struct microburst_event_t evt = {};
                 evt.ifindex = ifindex;

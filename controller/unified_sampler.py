@@ -36,7 +36,10 @@ import pandas as pd
 # ==============================================================================
 # 3. Project-local
 # ==============================================================================
-# (Không sử dụng module nội bộ)
+try:
+    from scenario_loader import load_merged_traffic_config
+except ImportError:
+    from controller.scenario_loader import load_merged_traffic_config
 
 # ==============================================================================
 # CẤU HÌNH
@@ -71,20 +74,29 @@ class UnifiedCdfSampler:
     Bộ lấy mẫu phân phối thống nhất ECDF phục vụ mô phỏng lưu lượng Datacenter.
     """
 
-    def __init__(self, config_path=None, profiles_dir=None, topo_config_path=None):
+    def __init__(self, config_path=None, profiles_dir=None, topo_config_path=None, scenario=None, seed=None):
         """
         Tác dụng  : Khởi tạo đối tượng lấy mẫu UnifiedCdfSampler.
-        Mô tả     : Gán đường dẫn cấu hình, nạp tham số mô phỏng từ JSON và
-                    nạp 3 file hồ sơ ECDF để sẵn sàng lấy mẫu phân phối.
+        Mô tả     : Gán đường dẫn cấu hình, nạp tham số mô phỏng từ JSON (hỗ trợ Base + Overlay B1),
+                    cố định bộ sinh ngẫu nhiên cô lập nếu truyền seed, và nạp 3 file hồ sơ ECDF.
         Gọi bởi   : Khởi tạo từ traffic_generator.py hoặc hàm main() kiểm thử.
-        Đầu vào   : config_path (str/None) — Đường dẫn file traffic_config.json.
+        Đầu vào   : config_path (str/None) — Đường dẫn file traffic_config.json (Base).
                     profiles_dir (str/None) — Thư mục chứa các file ECDF CSV.
                     topo_config_path (str/None) — Đường dẫn topology_config.json.
+                    scenario (str/None) — Tên hoặc đường dẫn file kịch bản overlay (controller/scenarios/*.json).
+                    seed (int/None) — Random seed cô lập cho lấy mẫu tái lập 100%.
         Đầu ra    : None (Phương thức khởi tạo đối tượng).
         """
         self.config_path = config_path or DEFAULT_CONFIG_PATH
         self.topo_config_path = topo_config_path or DEFAULT_TOPO_CONFIG_PATH
         self.profiles_dir = profiles_dir or DEFAULT_PROFILES_DIR
+        self.scenario = scenario
+        self.seed = int(seed) if seed is not None else None
+        self.rng = random.Random(self.seed) if self.seed is not None else random
+        self.base_dir = os.path.dirname(os.path.abspath(self.config_path))
+        self.scenario_name = "normal_base"
+        self.scenario_overlay = {}
+        self.merged_cfg = {}
 
         self._load_config()
         self._load_cdf_profiles()
@@ -111,7 +123,7 @@ class UnifiedCdfSampler:
                 try:
                     ref_part = val_str[4:]
                     file_part, path_part = ref_part.split("#", 1)
-                    target_file = os.path.join(os.path.dirname(self.config_path), file_part)
+                    target_file = os.path.join(self.base_dir, file_part)
                     if os.path.exists(target_file):
                         with open(target_file, "r", encoding="utf-8") as tf:
                             tdata = json.load(tf)
@@ -217,11 +229,14 @@ class UnifiedCdfSampler:
         Đầu vào   : Không có (sử dụng self.config_path).
         Đầu ra    : None.
         """
-        if not os.path.exists(self.config_path):
-            raise FileNotFoundError(f"[!] Không tìm thấy file cấu hình tại: {self.config_path}")
-
-        with open(self.config_path, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
+        cfg, overlay_cfg, sc_name, base_dir = load_merged_traffic_config(
+            base_config_path=self.config_path,
+            scenario=self.scenario,
+        )
+        self.merged_cfg = cfg
+        self.scenario_overlay = overlay_cfg
+        self.scenario_name = sc_name
+        self.base_dir = base_dir
 
         # 1. Băng thông & Tỷ số co giãn kích thước luồng (Piecewise Flow Size Scaling):
         #    - Giải mã băng thông 1 đường host-access thực nghiệm (C_host_mbps = 15 Mbps),
@@ -258,7 +273,7 @@ class UnifiedCdfSampler:
             self.s_threshold = float(self.s_threshold)
 
         # 4. Tự động nhận diện cấu hình Cụm (Cluster-Aware) từ topology_config.json
-        topo_path = os.path.join(os.path.dirname(self.config_path), "topology_config.json")
+        topo_path = os.path.join(self.base_dir, "topology_config.json")
         self.clusters_cfg = {}
         self.is_clustered = False
         if os.path.exists(topo_path):
@@ -301,10 +316,21 @@ class UnifiedCdfSampler:
         self.max_burst_ratio = float(conc_cfg.get("max_burst_ratio", DEFAULT_MAX_BURST_RATIO))
         self.udp_ratio = float(cfg.get("cache_protocol", {}).get("udp_ratio", DEFAULT_UDP_RATIO))
 
-        # 7. Cấu hình mạng
+        # 7. Cấu hình mạng & tham số runtime mở rộng từ kịch bản overlay
         net_cfg = cfg.get("network_runtime", {})
         self.iperf_ports = net_cfg.get("iperf_ports", DEFAULT_IPERF_PORTS)
         self.min_sleep_sec = float(net_cfg.get("min_sleep_sec", DEFAULT_MIN_SLEEP_SEC))
+        self.max_active_flows = int(net_cfg.get("max_active_flows", 48))
+        self.client_timeout_sec = float(net_cfg.get("client_timeout_sec", 20.0))
+        self.tcp_fastopen_enabled = bool(net_cfg.get("tcp_fastopen_enabled", False))
+
+        # 7b. Microburst tích hợp & Hotspot background (chỉ kích hoạt khi kịch bản overlay khai báo)
+        mb_cfg = cfg.get("microburst_settings", {})
+        self.p_burst = float(mb_cfg.get("p_burst", 0.0))
+        self.burst_cluster_flows = int(mb_cfg.get("burst_cluster_flows", 0))
+        self.burst_size_min_bytes = int(mb_cfg.get("burst_size_min_bytes", 20480))
+        self.burst_size_max_bytes = int(mb_cfg.get("burst_size_max_bytes", 81920))
+        self.hotspot_background = cfg.get("hotspot_background", {}) or {}
 
         # 8. Cấu hình mô hình lưu lượng Push/Pull (Traffic Patterns)
         tp_cfg = cfg.get("traffic_patterns", {})
@@ -369,7 +395,7 @@ class UnifiedCdfSampler:
         Đầu vào   : Không có.
         Đầu ra    : tuple[int, int] — (s_paper, s_scaled) dung lượng gốc và co giãn.
         """
-        u = random.uniform(0.001, 0.999)
+        u = self.rng.uniform(0.001, 0.999)
         log_s = np.interp(u, self.u_fs, self.log_v_fs)
         s_paper = 10.0 ** log_s
         s_scaled = self.scale_flow_size(s_paper)
@@ -384,7 +410,7 @@ class UnifiedCdfSampler:
         Đầu vào   : Không có.
         Đầu ra    : tuple[float, float] — (dt_paper, dt_scaled) tính bằng giây.
         """
-        u = random.uniform(0.001, 0.999)
+        u = self.rng.uniform(0.001, 0.999)
         log_dt = np.interp(u, self.u_ia, self.log_v_ia)
         dt_paper = 10.0 ** log_dt
 
@@ -400,7 +426,7 @@ class UnifiedCdfSampler:
         Đầu vào   : Không có.
         Đầu ra    : float — Thời lượng luồng lý thuyết (giây).
         """
-        u = random.uniform(0.001, 0.999)
+        u = self.rng.uniform(0.001, 0.999)
         log_dur = np.interp(u, self.u_fd, self.log_v_fd)
         dur_paper = 10.0 ** log_dur
         return dur_paper
@@ -413,7 +439,7 @@ class UnifiedCdfSampler:
         Đầu vào   : Không có.
         Đầu ra    : str — "tcp" hoặc "udp".
         """
-        return "udp" if random.random() < self.udp_ratio else "tcp"
+        return "udp" if self.rng.random() < self.udp_ratio else "tcp"
 
     def sample_flow_pattern(self, proto="tcp"):
         """
@@ -426,7 +452,7 @@ class UnifiedCdfSampler:
         """
         if str(proto).lower() == "udp":
             return "push"
-        return "pull" if random.random() < getattr(self, "pull_ratio", 0.5) else "push"
+        return "pull" if self.rng.random() < getattr(self, "pull_ratio", 0.5) else "push"
 
     def sample_destination(self, src_host_name, all_hosts_dict):
         """
@@ -438,7 +464,7 @@ class UnifiedCdfSampler:
                     all_hosts_dict (dict) — Danh sách toàn bộ host trong mạng.
         Đầu ra    : tuple[str, str] — (dst_host_name, zone_label).
         """
-        internal_hosts = [h for h in all_hosts_dict.keys() if h != "inet"]
+        internal_hosts = sorted(h for h in all_hosts_dict.keys() if h != "inet")
         inet_host = "inet" if "inet" in all_hosts_dict else None
 
         def get_rack_num(h_name):
@@ -500,7 +526,7 @@ class UnifiedCdfSampler:
                 intra_dc_cand.append(h)
 
         other_internal = [h for h in internal_hosts if h != src_host_name]
-        u = random.random()
+        u = self.rng.random()
 
         if self.is_clustered:
             # === PHÂN BỔ 4 CẤP ĐỘ CLUSTER-AWARE ===
@@ -509,13 +535,13 @@ class UnifiedCdfSampler:
             th_intra_dc = th_intra_cluster + self.r_intra_dc
 
             if u <= th_intra_rack:
-                dst = random.choice(intra_rack_cand) if intra_rack_cand else (random.choice(other_internal) if other_internal else src_host_name)
+                dst = self.rng.choice(intra_rack_cand) if intra_rack_cand else (self.rng.choice(other_internal) if other_internal else src_host_name)
                 zone = "Intra-Rack"
             elif u <= th_intra_cluster:
-                dst = random.choice(intra_cluster_cand) if intra_cluster_cand else (random.choice(intra_dc_cand) if intra_dc_cand else (random.choice(other_internal) if other_internal else src_host_name))
+                dst = self.rng.choice(intra_cluster_cand) if intra_cluster_cand else (self.rng.choice(intra_dc_cand) if intra_dc_cand else (self.rng.choice(other_internal) if other_internal else src_host_name))
                 zone = "Intra-Cluster"
             elif u <= th_intra_dc or not inet_host:
-                dst = random.choice(intra_dc_cand) if intra_dc_cand else (random.choice(other_internal) if other_internal else src_host_name)
+                dst = self.rng.choice(intra_dc_cand) if intra_dc_cand else (self.rng.choice(other_internal) if other_internal else src_host_name)
                 zone = "Intra-DC"
             else:
                 dst = inet_host
@@ -527,10 +553,10 @@ class UnifiedCdfSampler:
             th_extra = th_intra + self.r_extra_rack
 
             if u <= th_intra:
-                dst = random.choice(intra_rack_cand) if intra_rack_cand else (random.choice(other_internal) if other_internal else src_host_name)
+                dst = self.rng.choice(intra_rack_cand) if intra_rack_cand else (self.rng.choice(other_internal) if other_internal else src_host_name)
                 zone = "Intra-Rack"
             elif u <= th_extra or not inet_host:
-                dst = random.choice(extra_rack_cand) if extra_rack_cand else (random.choice(other_internal) if other_internal else src_host_name)
+                dst = self.rng.choice(extra_rack_cand) if extra_rack_cand else (self.rng.choice(other_internal) if other_internal else src_host_name)
                 zone = "Extra-Rack"
             else:
                 dst = inet_host

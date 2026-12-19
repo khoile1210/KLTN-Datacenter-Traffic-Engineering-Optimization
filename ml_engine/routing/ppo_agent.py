@@ -299,6 +299,7 @@ class GatPpoActorCritic(nn.Module):
         obs: Dict,
         compute_value: bool = True,
         pm_dropout_mask: bool = False,
+        cached_actor_out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ):
         """Mã hóa đồ thị theo kiến trúc Dual-Branch GAT-First + Bounded Physical Calibration."""
         x_np = np.asarray(obs["node_features"], dtype=np.float32)
@@ -320,8 +321,11 @@ class GatPpoActorCritic(nn.Module):
             edge_attr, cand_paths, cand_first_edges, ea_np=ea_np
         )
 
-        # 1. Tháp Actor GAT (fast-path: tính 1 lượt h_msg = d1 + d2 và e_emb, bỏ qua graph_proj & duplicate node_encoder)
-        h_msg, edge_emb = self.actor_gat.forward_msg_and_edge(x, edge_index, edge_attr)
+        # 1. Tháp Actor GAT (tái sử dụng 1-slot cache (h_msg, edge_emb) nếu graph_state_gt giống hệt bit-for-bit trong cùng tick 100ms!)
+        if cached_actor_out is not None:
+            h_msg, edge_emb = cached_actor_out
+        else:
+            h_msg, edge_emb = self.actor_gat.forward_msg_and_edge(x, edge_index, edge_attr)
 
         next_idx_t = torch.as_tensor(cand_nexts, dtype=torch.long, device=x.device)
         first_e_t = torch.as_tensor(cand_first_edges, dtype=torch.long, device=x.device)
@@ -408,6 +412,7 @@ class GatPpoActorCritic(nn.Module):
         obs: Dict,
         compute_value: bool = True,
         pm_dropout_mask: bool = False,
+        cached_actor_out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ):
         """
         Trả về (det_weights, masked_centered_mu, sigma, value, alive_mask) của Zero-Sum Logistic-Normal:
@@ -415,7 +420,10 @@ class GatPpoActorCritic(nn.Module):
           - Tâm hóa mu trên siêu phẳng tổng bằng 0 chỉ của các nhánh sống với biên ±logit_bound (±6.0).
         """
         logits, value, alive_mask = self.encode_state(
-            obs, compute_value=compute_value, pm_dropout_mask=pm_dropout_mask
+            obs,
+            compute_value=compute_value,
+            pm_dropout_mask=pm_dropout_mask,
+            cached_actor_out=cached_actor_out,
         )
         bound = float(getattr(self.hp, "logit_bound", 6.0))
         alive_f = alive_mask.to(logits.dtype)
@@ -524,6 +532,7 @@ class PPOAgent:
         self.ret_rms = RunningMeanStd()
         self.reward_state = R4RewardState()
         self.last_raw_u: Optional[np.ndarray] = None
+        self._actor_embed_cache = None  # 1-slot exact-bytes cache (g_sig, h_msg, edge_emb) trong cùng tick telemetry 100ms
 
         if not topology_config_path:
             repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -595,6 +604,7 @@ class PPOAgent:
         """
         if not batch_obs:
             return {"bc_kl_loss": 0.0, "bc_mae": 0.0}
+        self._actor_embed_cache = None
         self.net.train()
         old_lrs = [pg["lr"] for pg in self.actor_optimizer.param_groups]
         for pg in self.actor_optimizer.param_groups:
@@ -648,6 +658,7 @@ class PPOAgent:
         """
         if not trajectory:
             return {"value_loss": 0.0}
+        self._actor_embed_cache = None
         self.net.train()
         n_steps = len(trajectory)
         rewards = [float(t["reward"]) for t in trajectory]
@@ -734,7 +745,8 @@ class PPOAgent:
             preds.append(float(v_p.item()))
             targs.append(float(returns[int(i)]))
         if was_train:
-            self.net.train()
+            self._actor_embed_cache = None
+        self.net.train()
         preds_arr = np.asarray(preds, dtype=np.float64)
         targs_arr = np.asarray(targs, dtype=np.float64)
         var_y = float(np.var(targs_arr))
@@ -751,6 +763,8 @@ class PPOAgent:
         sigma_cap: Optional[float] = None,
         entropy_coef_override: Optional[float] = None,
         mean_only_kl_anchor: bool = False,
+        bal_prior_coef: float = 0.0,
+        bal_prior_scale: float = 0.04,
     ) -> Dict[str, float]:
         """
         Cập nhật tách rời Actor-Critic bằng GAE (có bootstrap khi truncated),
@@ -771,6 +785,7 @@ class PPOAgent:
                 "critic_nrmse": 1.0,
             }
 
+        self._actor_embed_cache = None
         self.net.train()
         n_steps = len(trajectory)
         rewards = [float(t["reward"]) for t in trajectory]
@@ -908,7 +923,26 @@ class PPOAgent:
                                 )
                         approx_kl_i = float(((ratio.detach() - 1.0) - log_ratio.detach()).item()) / dof
 
-                    act_loss_i = p_loss - ent_coef_eff * ent_norm + float(kl_anchor_coef) * kl_anc_t
+                    bal_prior_t = mu.new_tensor(0.0)
+                    if float(bal_prior_coef) > 0.0 and n_alive >= 2:
+                        sp_val = tr.get("cand_pressure_spread")
+                        if sp_val is None:
+                            ea_obs = obs.get("edge_attr")
+                            cp_obs = obs.get("candidate_paths") or []
+                            alive_ps = []
+                            for p_i, p_edges in enumerate(cp_obs):
+                                if p_i < len(alive_mask) and bool(alive_mask[p_i].item()) and p_edges:
+                                    pu_i = max(float(ea_obs[e][0]) for e in p_edges)
+                                    pq_i = max((float(ea_obs[e][4]) for e in p_edges if len(ea_obs[e]) >= 6), default=0.0)
+                                    pe_i = max((float(ea_obs[e][5]) for e in p_edges if len(ea_obs[e]) >= 6), default=0.0)
+                                    alive_ps.append(pu_i + 0.35 * pq_i + 0.25 * pe_i)
+                            sp_val = (max(alive_ps) - min(alive_ps)) if len(alive_ps) >= 2 else 1.0
+                        sc = max(float(bal_prior_scale), 1e-3)
+                        w_bal_p = math.exp(-((float(sp_val) / sc) ** 2))
+                        mu_al = mu * alive_mask.to(mu.dtype)
+                        bal_prior_t = (float(bal_prior_coef) * w_bal_p) * ((mu_al * mu_al).sum() / float(n_alive))
+
+                    act_loss_i = p_loss - ent_coef_eff * ent_norm + float(kl_anchor_coef) * kl_anc_t + bal_prior_t
 
                     # Clipped Huber Value Loss trên thang chuẩn hóa RunningMeanStd
                     ret_tensor = torch.tensor(ret_t, dtype=torch.float32)
@@ -990,6 +1024,11 @@ class PPOAgent:
         mean_only_kl_anchor: bool = True,
         critic_lr: Optional[float] = None,
         critic_extra_epochs: int = 2,
+        scratch_mode: bool = False,
+        entropy_coef_override: Optional[float] = None,
+        target_kl_override: Optional[float] = None,
+        bal_prior_coef: float = 0.0,
+        bal_prior_scale: float = 0.04,
     ) -> Dict[str, float]:
         """
         Pha 2 Online Fine-Tuning an toàn theo Mini-Batch từ Telemetry thực tế:
@@ -1018,17 +1057,19 @@ class PPOAgent:
                     "reward": float(tr["reward"]),
                     "done": True,
                     "terminated": True,
+                    "cand_pressure_spread": tr.get("cand_pressure_spread"),
                 }
             )
         old_epochs = self.hp.ppo_epochs
         old_clip = self.hp.clip_eps
+        old_target_kl = self.hp.target_kl
         old_lr_act = [pg["lr"] for pg in self.actor_optimizer.param_groups]
         old_lr_cri = [pg["lr"] for pg in self.critic_optimizer.param_groups]
-        extra_ep = max(int(critic_extra_epochs), 0)
+        extra_ep = 0 if scratch_mode else max(int(critic_extra_epochs), 0)
         try:
             self.ret_rms.count = float(min(float(self.ret_rms.count), 24.0))
-            # 1-Scalar EMA Bias Recalibration (Opus PopArt-Lite: 1 DOF trên critic[-1].bias, không overfit 16 mẫu)
-            if extra_ep > 0 and sanitized and hasattr(self.net, "critic") and len(self.net.critic) > 0:
+            # 1-Scalar EMA Bias Recalibration (chỉ dùng cho Online Fine-Tuning pretrained; tắt ở scratch_mode)
+            if (not scratch_mode) and extra_ep > 0 and sanitized and hasattr(self.net, "critic") and len(self.net.critic) > 0:
                 last_lin = self.net.critic[-1]
                 if getattr(last_lin, "bias", None) is not None:
                     cur_vals = np.asarray([self._compute_value_only(tr["obs"]) for tr in sanitized], dtype=np.float64)
@@ -1041,13 +1082,15 @@ class PPOAgent:
                         tr_s["value"] = float(cur_vals[idx_s] + bias_step)
 
             self.hp.ppo_epochs = max(int(ppo_epochs), 1)
-            self.hp.clip_eps = float(min(old_clip, clip_eps))
+            self.hp.clip_eps = float(clip_eps) if scratch_mode else float(min(old_clip, clip_eps))
+            if target_kl_override is not None:
+                self.hp.target_kl = float(target_kl_override)
             for pg in self.actor_optimizer.param_groups:
-                pg["lr"] = min(float(pg["lr"]), float(lr))
+                pg["lr"] = float(lr) if scratch_mode else min(float(pg["lr"]), float(lr))
             eff_critic_lr = (
                 float(critic_lr)
                 if critic_lr is not None
-                else min(float(self.hp.critic_lr), max(float(lr) * 15.0, 4e-4))
+                else (8e-4 if scratch_mode else min(float(self.hp.critic_lr), max(float(lr) * 15.0, 4e-4)))
             )
             for pg in self.critic_optimizer.param_groups:
                 pg["lr"] = eff_critic_lr
@@ -1056,11 +1099,15 @@ class PPOAgent:
                 sanitized,
                 anchor_net=anchor_net,
                 kl_anchor_coef=float(kl_anchor_coef),
+                entropy_coef_override=entropy_coef_override,
                 sigma_cap=sigma_cap,
                 mean_only_kl_anchor=bool(mean_only_kl_anchor),
+                bal_prior_coef=float(bal_prior_coef),
+                bal_prior_scale=float(bal_prior_scale),
             )
 
             if extra_ep > 0 and sanitized:
+                self._actor_embed_cache = None
                 self.net.train()
                 # Chỉ tinh chỉnh đầu MLP `self.net.critic` trong pha extra để chống overfit `critic_gat` trên 16 mẫu
                 gat_req_prev = [p.requires_grad for p in self.net.critic_gat.parameters()]
@@ -1109,8 +1156,10 @@ class PPOAgent:
 
             return stats
         finally:
+            self._actor_embed_cache = None
             self.hp.ppo_epochs = old_epochs
             self.hp.clip_eps = old_clip
+            self.hp.target_kl = old_target_kl
             for pg, prev_lr in zip(self.actor_optimizer.param_groups, old_lr_act):
                 pg["lr"] = prev_lr
             for pg, prev_lr in zip(self.critic_optimizer.param_groups, old_lr_cri):
@@ -1211,34 +1260,83 @@ class PPOAgent:
         src_idx = name_to_idx[src_name]
         dst_idx = name_to_idx[dst_name]
 
-        adj_out: Dict[int, List[Tuple[int, int]]] = {i: [] for i in range(len(node_names))}
-        for e_i, (u, v) in enumerate(zip(edge_index[0], edge_index[1])):
-            if 0 <= u < len(node_names) and 0 <= v < len(node_names):
-                adj_out[int(u)].append((int(v), int(e_i)))
-        for u in adj_out:
-            adj_out[u].sort(key=lambda item: node_names[item[0]])
-
         target_edim = int(self.hp.edge_in_dim)
-        norm_edge_attr = []
-        for row in edge_attr:
-            r_list = [float(v) for v in row]
-            if len(r_list) < target_edim:
-                r_list.extend([0.0] * (target_edim - len(r_list)))
-            elif len(r_list) > target_edim:
-                r_list = r_list[:target_edim]
-            norm_edge_attr.append(r_list)
-        edge_attr = norm_edge_attr
+        ea_arr = np.asarray(edge_attr, dtype=np.float32)
+        if ea_arr.ndim != 2:
+            return None
+        if ea_arr.shape[1] < target_edim:
+            pad_e = np.zeros((ea_arr.shape[0], target_edim - ea_arr.shape[1]), dtype=np.float32)
+            ea_arr = np.concatenate([ea_arr, pad_e], axis=1)
+        elif ea_arr.shape[1] > target_edim:
+            ea_arr = ea_arr[:, :target_edim]
 
-        src_tier = float(node_feats[src_idx][0])
-        dst_tier = float(node_feats[dst_idx][0])
-        uplinks = [(nxt, e_i) for nxt, e_i in adj_out[src_idx] if float(node_feats[nxt][0]) > src_tier]
-        if not uplinks:
-            if src_tier >= 0.9 and dst_tier < src_tier:
-                # Extra-DC Reverse (Core -> Access/Agg): chỉ đi xuống tầng thấp hơn (Clos Valley-Free)
-                uplinks = [(nxt, e_i) for nxt, e_i in adj_out[src_idx] if float(node_feats[nxt][0]) < src_tier]
-            else:
-                uplinks = adj_out[src_idx]
-        if len(uplinks) < 2:
+        # Cache thuần cấu trúc Topo Valley-Free BFS theo (node_names, edge_index, tiers, src, dst) —
+        # KHÔNG phụ thuộc edge_attr nên _path_cost luôn chấm động theo tải/link-down mới nhất (~1.8 ms -> ~0.15 ms)!
+        nf_arr = np.asarray(node_feats, dtype=np.float32)
+        ei_arr = np.asarray(edge_index, dtype=np.int64)
+        tiers_tuple = tuple(float(nf_arr[i, 0]) for i in range(len(node_names)))
+        bfs_cache = getattr(self, "_live_bfs_cache", None)
+        if bfs_cache is None or len(bfs_cache) > 512:
+            bfs_cache = {}
+            self._live_bfs_cache = bfs_cache
+        bfs_key = (tuple(node_names), ei_arr.tobytes(), tiers_tuple, src_idx, dst_idx)
+        cached_uplink_paths = bfs_cache.get(bfs_key)
+        if cached_uplink_paths is None:
+            adj_out: Dict[int, List[Tuple[int, int]]] = {i: [] for i in range(len(node_names))}
+            for e_i in range(ei_arr.shape[1]):
+                u = int(ei_arr[0, e_i])
+                v = int(ei_arr[1, e_i])
+                if 0 <= u < len(node_names) and 0 <= v < len(node_names):
+                    adj_out[u].append((v, e_i))
+            for u in adj_out:
+                adj_out[u].sort(key=lambda item: node_names[item[0]])
+
+            src_tier = tiers_tuple[src_idx]
+            dst_tier = tiers_tuple[dst_idx]
+            uplinks = [(nxt, e_i) for nxt, e_i in adj_out[src_idx] if tiers_tuple[nxt] > src_tier]
+            if not uplinks:
+                if src_tier >= 0.9 and dst_tier < src_tier:
+                    uplinks = [(nxt, e_i) for nxt, e_i in adj_out[src_idx] if tiers_tuple[nxt] < src_tier]
+                else:
+                    uplinks = adj_out[src_idx]
+            if len(uplinks) < 2:
+                bfs_cache[bfs_key] = []
+                return None
+
+            cached_uplink_paths = []
+            for nxt, first_e in uplinks:
+                nxt_tier = tiers_tuple[nxt]
+                init_going_down = nxt_tier < src_tier
+                if nxt == dst_idx:
+                    found = [([first_e], [src_idx, nxt])]
+                else:
+                    q = deque([(nxt, [first_e], [src_idx, nxt], {src_idx, nxt}, init_going_down)])
+                    found = []
+                    best_len = None
+                    while q:
+                        curr, pe, pn, vis, going_down = q.popleft()
+                        if best_len is not None and len(pe) >= best_len:
+                            continue
+                        curr_tier = tiers_tuple[curr]
+                        for nx2, e2 in adj_out.get(curr, []):
+                            if nx2 in vis:
+                                continue
+                            nx2_tier = tiers_tuple[nx2]
+                            if going_down and nx2_tier >= curr_tier:
+                                continue
+                            next_going_down = going_down or (nx2_tier < curr_tier)
+                            np2 = pe + [e2]
+                            nn2 = pn + [nx2]
+                            if nx2 == dst_idx:
+                                best_len = len(np2)
+                                found.append((np2, nn2))
+                            elif best_len is None or len(np2) < best_len:
+                                q.append((nx2, np2, nn2, vis | {nx2}, next_going_down))
+                if found:
+                    cached_uplink_paths.append((nxt, first_e, found))
+            bfs_cache[bfs_key] = cached_uplink_paths
+
+        if len(cached_uplink_paths) < 2:
             return None
 
         cand_paths, cand_first_edges, cand_next_nodes = [], [], []
@@ -1248,80 +1346,45 @@ class PPOAgent:
         used_core_nodes = set()
         used_dst_agg_nodes = set()
 
+        edge_p_all = (
+            ea_arr[:, 0]
+            + 0.35 * ea_arr[:, 4]
+            + 0.25 * ea_arr[:, 5]
+            + 0.50 * ea_arr[:, 2]
+        )
+        edge_dead_pen = np.where(ea_arr[:, 1] <= DEAD_CAP_NORM_THRESHOLD, 100.0, 0.0)
+        edge_cost_all = edge_p_all + edge_dead_pen
+
         def _path_cost(edge_seq, node_seq):
-            bot = max(
-                float(edge_attr[e][0])
-                + 0.35 * float(edge_attr[e][4])
-                + 0.25 * float(edge_attr[e][5])
-                + 0.50 * float(edge_attr[e][2])
-                + (100.0 if float(edge_attr[e][1]) <= DEAD_CAP_NORM_THRESHOLD else 0.0)
-                for e in edge_seq
-            )
+            bot = float(edge_cost_all[edge_seq].max())
             overlap_pen_core = sum(
-                2.5 for nid in node_seq[1:-1] if float(node_feats[nid][0]) >= 0.9 and nid in used_core_nodes
+                2.5 for nid in node_seq[1:-1] if tiers_tuple[nid] >= 0.9 and nid in used_core_nodes
             )
-            # Phạt đụng Aggregation đích trên nhánh Inter-Cluster (node_seq[2:-1], tier 0.3..0.85) để tách rời 2 Agg đích
             overlap_pen_agg = sum(
                 2.0 for nid in node_seq[2:-1]
-                if 0.3 <= float(node_feats[nid][0]) < 0.85 and nid in used_dst_agg_nodes
+                if 0.3 <= tiers_tuple[nid] < 0.85 and nid in used_dst_agg_nodes
             )
             return bot + overlap_pen_core + overlap_pen_agg
 
-        for nxt, first_e in uplinks:
-            nxt_tier = float(node_feats[nxt][0])
-            init_going_down = nxt_tier < src_tier
-            if nxt == dst_idx:
-                best_e_seq = [first_e]
-                best_n_seq = [src_idx, nxt]
+        for nxt, first_e, found in cached_uplink_paths:
+            if len(found) == 1:
+                best_e_seq, best_n_seq = found[0]
             else:
-                # BFS tuân thủ tuyệt đối Clos Valley-Free: một khi đã đi xuống (going_down=True), CẤM đi ngược lên
-                q = deque([(nxt, [first_e], [src_idx, nxt], {src_idx, nxt}, init_going_down)])
-                found = []
-                best_len = None
-                while q:
-                    curr, pe, pn, vis, going_down = q.popleft()
-                    if best_len is not None and len(pe) >= best_len:
-                        continue
-                    curr_tier = float(node_feats[curr][0])
-                    for nx2, e2 in adj_out.get(curr, []):
-                        if nx2 in vis:
-                            continue
-                        nx2_tier = float(node_feats[nx2][0])
-                        if going_down and nx2_tier >= curr_tier:
-                            continue
-                        next_going_down = going_down or (nx2_tier < curr_tier)
-                        np2 = pe + [e2]
-                        nn2 = pn + [nx2]
-                        if nx2 == dst_idx:
-                            best_len = len(np2)
-                            found.append((np2, nn2))
-                        elif best_len is None or len(np2) < best_len:
-                            q.append((nx2, np2, nn2, vis | {nx2}, next_going_down))
-                if found:
-                    best_e_seq, best_n_seq = min(found, key=lambda pair: _path_cost(pair[0], pair[1]))
-                else:
-                    # Bỏ qua uplink không có đường đi Clos Valley-Free hợp lệ tới dst_idx (vd Agg sai cụm từ Core)
-                    continue
+                best_e_seq, best_n_seq = min(found, key=lambda pair: _path_cost(pair[0], pair[1]))
 
             for nid in best_n_seq[1:-1]:
-                if float(node_feats[nid][0]) >= 0.9:
+                if tiers_tuple[nid] >= 0.9:
                     used_core_nodes.add(nid)
             for nid in best_n_seq[2:-1]:
-                if 0.3 <= float(node_feats[nid][0]) < 0.85:
+                if 0.3 <= tiers_tuple[nid] < 0.85:
                     used_dst_agg_nodes.add(nid)
 
-            path_p = max(
-                float(edge_attr[e][0])
-                + 0.35 * float(edge_attr[e][4])
-                + 0.25 * float(edge_attr[e][5])
-                + 0.50 * float(edge_attr[e][2])
-                for e in best_e_seq
-            )
-            path_q = max(float(edge_attr[e][4]) for e in best_e_seq)
-            path_ecn = max(float(edge_attr[e][5]) for e in best_e_seq)
-            path_u = max(float(edge_attr[e][0]) for e in best_e_seq)
+            path_p = float(edge_p_all[best_e_seq].max())
+            path_q = float(ea_arr[best_e_seq, 4].max())
+            path_ecn = float(ea_arr[best_e_seq, 5].max())
+            path_u = float(ea_arr[best_e_seq, 0].max())
             e_name_seq = [
-                (node_names[int(edge_index[0][e])], node_names[int(edge_index[1][e])])
+                (node_names[int(ei_arr[0, e])], node_names[int(ei_arr[1, e])])
                 for e in best_e_seq
             ]
             cand_paths.append(best_e_seq)
@@ -1330,21 +1393,22 @@ class PPOAgent:
             cand_node_paths.append([node_names[i] for i in best_n_seq])
             cand_uplink_names.append(node_names[nxt])
             cand_edge_name_paths.append(e_name_seq)
-            cand_pressures.append(float(path_p))
-            cand_max_qs.append(float(path_q))
-            cand_max_ecns.append(float(path_ecn))
-            cand_max_utils.append(float(path_u))
-            alive_caps = [float(edge_attr[e][1]) * 100.0 for e in best_e_seq if float(edge_attr[e][1]) > DEAD_CAP_NORM_THRESHOLD]
-            cand_caps_mbps.append(min(alive_caps) if alive_caps else 0.0)
+            cand_pressures.append(path_p)
+            cand_max_qs.append(path_q)
+            cand_max_ecns.append(path_ecn)
+            cand_max_utils.append(path_u)
+            caps_sub = ea_arr[best_e_seq, 1]
+            alive_caps = caps_sub[caps_sub > DEAD_CAP_NORM_THRESHOLD] * 100.0
+            cand_caps_mbps.append(float(alive_caps.min()) if alive_caps.size > 0 else 0.0)
 
         if len(cand_paths) < 2:
             return None
 
         return {
             "node_names": node_names,
-            "node_features": np.asarray(node_feats, dtype=np.float32),
-            "edge_index": np.asarray(edge_index, dtype=np.int64),
-            "edge_attr": np.asarray(edge_attr, dtype=np.float32),
+            "node_features": nf_arr,
+            "edge_index": ei_arr,
+            "edge_attr": ea_arr,
             "src_node_idx": src_idx,
             "dst_node_idx": dst_idx,
             "candidate_uplink_edges": cand_first_edges,
@@ -1381,7 +1445,24 @@ class PPOAgent:
         if self.net.training:
             self.net.eval()
         with torch.inference_mode():
-            det_weights, mu, sigma, _, alive_mask = self.net.forward_policy(obs, compute_value=False)
+            # 1-slot exact-bytes cache cho actor_gat.forward_msg_and_edge: nếu nhiều luồng Voi cùng thức dậy trong 1 tick 100ms
+            # có cùng graph_state_gt bit-for-bit, tái sử dụng (h_msg, edge_emb) -> giảm ~65% độ trễ GAT mà khớp 100% số học!
+            x_np_c = np.asarray(obs["node_features"], dtype=np.float32)
+            ei_np_c = np.asarray(obs["edge_index"], dtype=np.int64)
+            ea_np_c = np.asarray(obs["edge_attr"], dtype=np.float32)
+            g_sig = (x_np_c.tobytes(), ei_np_c.tobytes(), ea_np_c.tobytes())
+            c_ent = getattr(self, "_actor_embed_cache", None)
+            if c_ent is not None and c_ent[0] == g_sig:
+                cached_out = (c_ent[1], c_ent[2])
+            else:
+                h_m, e_m = self.net.actor_gat.forward_msg_and_edge(
+                    torch.from_numpy(x_np_c), torch.from_numpy(ei_np_c), torch.from_numpy(ea_np_c)
+                )
+                self._actor_embed_cache = (g_sig, h_m, e_m)
+                cached_out = (h_m, e_m)
+            det_weights, mu, sigma, _, alive_mask = self.net.forward_policy(
+                obs, compute_value=False, cached_actor_out=cached_out
+            )
             n_alive = int(alive_mask.sum().item())
 
             if return_meta:
@@ -1482,6 +1563,379 @@ class PPOAgent:
 
         best_idx = int(np.argmax(weights)) + 1
         return path_weights, best_idx, meta
+
+    def infer_proactive_weight_table(
+        self,
+        graph_state_gt: Dict,
+        pairs: Optional[List[Tuple[int, int]]] = None,
+        explore_noise: float = 0.0,
+        online_sigma_cap: float = 0.08,
+        explore_min_pressure: float = 0.18,
+    ) -> Dict[Tuple[int, int], Dict]:
+        """
+        TTS #11: Suy luận Batched Proactive GAT+PPO Weight Table cho toàn bộ 72 cặp
+        (56 cặp Intra-DC a1..a8 <-> a1..a8 + 16 cặp Extra-DC a1..a8 <-> c1) với
+        ĐÚNG 1 LẦN chạy actor_gat.forward_msg_and_edge() (< 5 ms toàn bảng!).
+        """
+        if not isinstance(graph_state_gt, dict):
+            return {}
+        node_names = graph_state_gt.get("node_names") or []
+        raw_nf = graph_state_gt.get("node_features") or []
+        raw_ei = graph_state_gt.get("edge_index") or [[], []]
+        if not node_names or not raw_nf or len(raw_ei) != 2 or not raw_ei[0]:
+            return {}
+
+        if pairs is None:
+            # 56 cặp Access <-> Access + 16 cặp Extra-DC Access <-> c1 (DPID 33)
+            access_dpids = []
+            core_dpids = []
+            for nm in node_names:
+                s = str(nm)
+                if s.startswith("a") and s[1:].isdigit():
+                    access_dpids.append(int(s[1:]))
+                elif s.startswith("c") and s[1:].isdigit():
+                    core_dpids.append(32 + int(s[1:]))
+            access_dpids = sorted(set(access_dpids))
+            core_dpids = sorted(set(core_dpids))
+            pairs = [(s, d) for s in access_dpids for d in access_dpids if s != d]
+            if core_dpids:
+                c_primary = core_dpids[0]
+                for a in access_dpids:
+                    pairs.append((a, c_primary))
+                    pairs.append((c_primary, a))
+
+        # Chuyển đổi tensor đồ thị 1 LẦN duy nhất cho cả 72 cặp (đọc sớm để khóa cache theo trạng thái sống/chết của cạnh)
+        x_np = np.asarray(raw_nf, dtype=np.float32)
+        ei_np = np.asarray(raw_ei, dtype=np.int64)
+        raw_ea = graph_state_gt.get("edge_attr")
+        if raw_ea and len(raw_ea) == len(raw_ei[0]):
+            ea_np = np.asarray(raw_ea, dtype=np.float32)
+        else:
+            utils = graph_state_gt.get("edge_attr_utilization") or [0.0] * len(raw_ei[0])
+            ea_np = np.zeros((len(raw_ei[0]), 6), dtype=np.float32)
+            ea_np[:, 0] = np.asarray(utils, dtype=np.float32)
+            ea_np[:, 1] = 1.0
+
+        # Xây dựng cache cấu trúc đồ thị + tensor vectorized [P, K_max, ...]
+        # Đưa alive_edge_sig vào khóa cache để tự dựng lại khi đứt link (cap <= 1e-4) mà edge_index không đổi!
+        alive_edge_sig = tuple(bool(v) for v in (ea_np[:, 1] > DEAD_CAP_NORM_THRESHOLD))
+        pairs_tuple = tuple(pairs)
+        ei_sig = (tuple(node_names), tuple(raw_ei[0]), tuple(raw_ei[1]), alive_edge_sig, pairs_tuple)
+        cache = getattr(self, "_proactive_path_cache", None)
+        if cache is None or cache.get("sig") != ei_sig:
+            ei_dst_np = np.asarray(raw_ei[1], dtype=np.int64)
+            ordered_pairs = []
+            ordered_meta = []
+            max_k = 0
+            max_l = 1
+            max_t = 1
+            for s_d, d_d in pairs:
+                obs_s = self.build_live_obs_from_graph_state(
+                    graph_state_gt, {"src_dpid": s_d, "dst_dpid": d_d}
+                )
+                if obs_s is not None and obs_s.get("candidate_paths"):
+                    c_paths = obs_s["candidate_paths"]
+                    k_p = len(c_paths)
+                    max_k = max(max_k, k_p)
+                    for pe in c_paths:
+                        max_l = max(max_l, len(pe))
+                        max_t = max(max_t, max(len(pe) - 1, 1))
+                    ordered_pairs.append((s_d, d_d))
+                    ordered_meta.append({
+                        "k": k_p,
+                        "src_node_idx": int(obs_s["src_node_idx"]),
+                        "dst_node_idx": int(obs_s["dst_node_idx"]),
+                        "candidate_paths": c_paths,
+                        "candidate_next_nodes": obs_s["candidate_next_nodes"],
+                        "candidate_uplink_edges": obs_s["candidate_uplink_edges"],
+                        "candidate_uplink_names": obs_s.get("candidate_uplink_names", []),
+                        "candidate_node_paths": obs_s.get("candidate_node_paths", []),
+                        "candidate_edge_name_paths": obs_s.get("candidate_edge_name_paths", []),
+                        "candidate_cap_mbps": obs_s.get("candidate_cap_mbps", []),
+                    })
+
+            P = len(ordered_pairs)
+            if P == 0:
+                cache = {"sig": ei_sig, "empty": True}
+            else:
+                path_edges_pad = np.zeros((P, max_k, max_l), dtype=np.int64)
+                edge_mask = np.zeros((P, max_k, max_l), dtype=bool)
+                path_lens = np.ones((P, max_k), dtype=np.float32)
+                valid_mask = np.zeros((P, max_k), dtype=bool)
+                first_edges_np = np.zeros((P, max_k), dtype=np.int64)
+                next_nodes_np = np.zeros((P, max_k), dtype=np.int64)
+                src_nodes_np = np.zeros(P, dtype=np.int64)
+                dst_nodes_np = np.zeros(P, dtype=np.int64)
+                transit_nodes_pad = np.zeros((P, max_k, max_t), dtype=np.int64)
+                transit_mask = np.zeros((P, max_k, max_t), dtype=bool)
+                transit_cnt = np.ones((P, max_k, 1), dtype=np.float32)
+
+                for p_i, st in enumerate(ordered_meta):
+                    src_nodes_np[p_i] = st["src_node_idx"]
+                    dst_nodes_np[p_i] = st["dst_node_idx"]
+                    for k_i, pe in enumerate(st["candidate_paths"]):
+                        valid_mask[p_i, k_i] = True
+                        L_p = len(pe)
+                        path_lens[p_i, k_i] = float(L_p)
+                        path_edges_pad[p_i, k_i, :L_p] = pe
+                        edge_mask[p_i, k_i, :L_p] = True
+                        first_edges_np[p_i, k_i] = int(st["candidate_uplink_edges"][k_i])
+                        next_nodes_np[p_i, k_i] = int(st["candidate_next_nodes"][k_i])
+                        t_edges = pe[:-1] if L_p > 1 else pe
+                        T_p = len(t_edges)
+                        transit_nodes_pad[p_i, k_i, :T_p] = ei_dst_np[t_edges]
+                        transit_mask[p_i, k_i, :T_p] = True
+                        transit_cnt[p_i, k_i, 0] = float(T_p)
+
+                cache = {
+                    "sig": ei_sig,
+                    "empty": False,
+                    "P": P,
+                    "K": max_k,
+                    "ordered_pairs": ordered_pairs,
+                    "ordered_meta": ordered_meta,
+                    "path_edges_pad": path_edges_pad,
+                    "edge_mask": edge_mask,
+                    "path_lens": path_lens,
+                    "valid_mask_np": valid_mask,
+                    "valid_mask_t": torch.from_numpy(valid_mask),
+                    "first_edges_t": torch.from_numpy(first_edges_np),
+                    "next_nodes_t": torch.from_numpy(next_nodes_np),
+                    "src_nodes_t": torch.from_numpy(src_nodes_np),
+                    "dst_nodes_t": torch.from_numpy(dst_nodes_np),
+                    "transit_nodes_t": torch.from_numpy(transit_nodes_pad),
+                    "transit_mask_t": torch.from_numpy(transit_mask),
+                    "transit_mask_f": torch.from_numpy(transit_mask.astype(np.float32)).unsqueeze(-1),
+                    "transit_cnt_t": torch.from_numpy(transit_cnt),
+                }
+            self._proactive_path_cache = cache
+
+        if cache.get("empty"):
+            return {}
+
+        P = cache["P"]
+        K = cache["K"]
+        ordered_pairs = cache["ordered_pairs"]
+        ordered_meta = cache["ordered_meta"]
+        path_edges_pad = cache["path_edges_pad"]
+        edge_mask = cache["edge_mask"]
+        path_lens = cache["path_lens"]
+        valid_mask_np = cache["valid_mask_np"]
+
+        # Vectorized NumPy path stats cho TOÀN BỘ [P, K] nhánh trong ~0.2 ms (0 vòng lặp cặp!)
+        ea_pad = ea_np[path_edges_pad]  # [P, K, L, 6]
+        u_col = ea_pad[:, :, :, 0]
+        c_col = ea_pad[:, :, :, 1]
+        d_col = ea_pad[:, :, :, 2]
+        q_col = ea_pad[:, :, :, 4]
+        e_col = ea_pad[:, :, :, 5]
+
+        min_cap = np.where(edge_mask, c_col, np.inf).min(axis=2)
+        min_cap = np.where(valid_mask_np, min_cap, 0.0)
+        is_dead = (min_cap <= DEAD_CAP_NORM_THRESHOLD) & valid_mask_np
+        alive_np = (~is_dead) & valid_mask_np
+        # Bảo toàn phòng hờ nếu tất cả nhánh hợp lệ của 1 cặp đều chết -> mở lại valid_mask
+        no_alive_row = ~np.any(alive_np, axis=1, keepdims=True)
+        alive_np = np.where(no_alive_row, valid_mask_np, alive_np)
+
+        fbw = np.maximum(c_col * (1.0 - np.clip(u_col, 0.0, 1.0)), 0.0)
+        min_fbw = np.where(edge_mask, fbw, np.inf).min(axis=2)
+        min_fbw = np.where(valid_mask_np, min_fbw, 0.0)
+
+        pressures = u_col + 0.35 * q_col + 0.25 * e_col + 0.50 * d_col
+        pressures = pressures + np.where(
+            is_dead[:, :, None] & (c_col <= DEAD_CAP_NORM_THRESHOLD), 10.0, 0.0
+        )
+        b_local = np.argmax(np.where(edge_mask, pressures, -1e9), axis=2)  # [P, K]
+        p_idx = np.arange(P)[:, None]
+        k_idx = np.arange(K)[None, :]
+        bottleneck_edges_np = path_edges_pad[p_idx, k_idx, b_local]
+
+        pm_np = np.zeros((P, K, 14), dtype=np.float32)
+        pm_np[:, :, 0] = u_col[p_idx, k_idx, b_local]
+        pm_np[:, :, 1] = c_col[p_idx, k_idx, b_local]
+        pm_np[:, :, 2] = d_col[p_idx, k_idx, b_local]
+        pm_np[:, :, 3] = np.where(edge_mask, q_col, -np.inf).max(axis=2)
+        pm_np[:, :, 4] = np.where(edge_mask, e_col, -np.inf).max(axis=2)
+        pm_np[:, :, 5] = pressures[p_idx, k_idx, b_local]
+        pm_np[:, :, 6] = np.where(edge_mask, u_col, 0.0).sum(axis=2) / path_lens
+        pm_np[:, :, 7] = np.where(edge_mask, q_col, 0.0).sum(axis=2) / path_lens
+        pm_np[:, :, 8] = np.where(edge_mask, e_col, 0.0).sum(axis=2) / path_lens
+        pm_np[:, :, 9] = np.minimum(path_lens / 6.0, 1.0)
+        pm_np[:, :, 10] = min_fbw
+        alive_f_np = alive_np.astype(np.float32)
+        min_fbw_alive = min_fbw * alive_f_np
+        fbw_sum = min_fbw_alive.sum(axis=1, keepdims=True)
+        n_alive_np = np.maximum(alive_f_np.sum(axis=1, keepdims=True), 1.0)
+        pm_np[:, :, 11] = np.where(fbw_sum > 1e-8, min_fbw_alive / np.maximum(fbw_sum, 1e-8), alive_f_np / n_alive_np)
+        pm_np[:, :, 12] = min_cap
+        pm_np[:, :, 13] = is_dead.astype(np.float32)
+        pm_np = np.where(valid_mask_np[:, :, None], pm_np, 0.0)
+
+        # Áp suất ứng viên [P, K] khớp 100% build_live_obs_from_graph_state (có +0.50*drop) cho Idle Immunity
+        cand_p_edge = u_col + 0.35 * q_col + 0.25 * e_col + 0.50 * d_col + np.where(c_col <= DEAD_CAP_NORM_THRESHOLD, 10.0, 0.0)
+        cand_p_np = np.where(edge_mask, cand_p_edge, -np.inf).max(axis=2)
+        cand_p_np = np.where(valid_mask_np, cand_p_np, 0.0)
+        # Băng thông khả dụng động [P, K] (Mbps) cập nhật mỗi lần gọi thay vì dùng giá trị tĩnh trong cache
+        alive_c_edges = np.where(edge_mask & (c_col > DEAD_CAP_NORM_THRESHOLD), c_col * 100.0, np.inf)
+        dyn_cap_mbps_np = alive_c_edges.min(axis=2)
+        dyn_cap_mbps_np = np.where(np.isfinite(dyn_cap_mbps_np) & valid_mask_np, dyn_cap_mbps_np, 0.0)
+
+        x_t = torch.from_numpy(x_np)
+        ei_t = torch.from_numpy(ei_np)
+        ea_t = torch.from_numpy(ea_np)
+        pm_t = torch.from_numpy(pm_np)
+        b_edge_t = torch.from_numpy(bottleneck_edges_np)
+        alive_mask_t = torch.from_numpy(alive_np)
+        valid_mask_t = cache["valid_mask_t"]
+        first_edges_t = cache["first_edges_t"]
+        next_nodes_t = cache["next_nodes_t"]
+        src_nodes_t = cache["src_nodes_t"]
+        dst_nodes_t = cache["dst_nodes_t"]
+        transit_nodes_t = cache["transit_nodes_t"]
+        transit_mask_t = cache["transit_mask_t"]
+        transit_mask_f = cache["transit_mask_f"]
+        transit_cnt_t = cache["transit_cnt_t"]
+
+        if self.net.training:
+            self.net.eval()
+
+        bound = float(getattr(self.hp, "logit_bound", 6.0))
+        p_bound = float(getattr(self.net, "phys_logit_bound", 0.65))
+        sigma_base = torch.clamp(torch.exp(self.net.log_sigma), self.hp.min_sigma, self.hp.max_sigma)
+        sigma_eff = (
+            torch.clamp(sigma_base, max=max(float(online_sigma_cap), 1e-3))
+            if explore_noise > 0.0
+            else sigma_base
+        )
+
+        with torch.inference_mode():
+            # ĐÚNG 1 LẦN chạy Actor GAT cho toàn mạng 14 nút (~0.8 ms)!
+            h_msg, edge_emb = self.net.actor_gat.forward_msg_and_edge(x_t, ei_t, ea_t)
+
+            valid_f = valid_mask_t.unsqueeze(-1).to(h_msg.dtype)
+            k_cnt = valid_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+
+            h_msg_next = h_msg[next_nodes_t]  # [P, K, ah]
+            h_t = h_msg[transit_nodes_t]      # [P, K, T, ah]
+            h_path_mean = (h_t * transit_mask_f).sum(dim=2) / transit_cnt_t
+            h_path_max = h_t.masked_fill(~transit_mask_t.unsqueeze(-1), -1e9).max(dim=2).values
+            h_path_mean_rel = h_path_mean - (h_path_mean * valid_f).sum(dim=1, keepdim=True) / k_cnt
+            h_path_max_rel = h_path_max - (h_path_max * valid_f).sum(dim=1, keepdim=True) / k_cnt
+            h_pair = (h_msg[src_nodes_t] - h_msg[dst_nodes_t]).unsqueeze(1).expand(P, K, -1)
+
+            gat_in = torch.cat(
+                [h_msg_next, h_path_mean, h_path_mean_rel, h_path_max, h_path_max_rel, h_pair],
+                dim=-1,
+            ).reshape(P * K, -1)
+
+            e_first = ea_t[first_edges_t]
+            e_bottle = ea_t[b_edge_t]
+            e_bottle_emb = edge_emb[b_edge_t]
+            pm_rel_mean = pm_t - (pm_t * valid_f).sum(dim=1, keepdim=True) / k_cnt
+            pm_rel_min = pm_t - pm_t.masked_fill(~valid_mask_t.unsqueeze(-1), 1e9).min(dim=1, keepdim=True).values
+            phys_in = torch.cat(
+                [e_first, e_bottle, e_bottle_emb, pm_t, pm_rel_mean, pm_rel_min],
+                dim=-1,
+            ).reshape(P * K, -1)
+
+            # ĐÚNG 1 LẦN forward batched gat_scorer & phys_scorer cho toàn bộ P*K nhánh!
+            lg = self.net.gat_scorer(gat_in).reshape(P, K)
+            pr = self.net.phys_scorer(phys_in).reshape(P, K)
+
+            alive_f = alive_mask_t.to(pr.dtype)
+            n_alive = alive_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+            pr_c = (pr - (pr * alive_f).sum(dim=1, keepdim=True) / n_alive) * alive_f
+            lp_b = p_bound * torch.tanh(pr_c / p_bound)
+            logits = lg + lp_b
+
+            mean_a1 = (logits * alive_f).sum(dim=1, keepdim=True) / n_alive
+            mu_a = (logits - mean_a1) * alive_f
+            mu_a = bound * torch.tanh(mu_a / bound)
+            mean_a2 = (mu_a * alive_f).sum(dim=1, keepdim=True) / n_alive
+            mu_centered = (mu_a - mean_a2) * alive_f
+            mu = torch.where(alive_mask_t, mu_centered, logits.new_full(logits.shape, -1e9))
+
+            # Vectorized exploration gate theo từng cặp (Idle Immunity)
+            max_p_np = np.where(valid_mask_np, cand_p_np, -np.inf).max(axis=1)
+            min_p_np = np.where(valid_mask_np, cand_p_np, np.inf).min(axis=1)
+            spread_p_np = np.maximum(max_p_np - min_p_np, 0.0)
+
+            allow_exp_np = (
+                (alive_np.sum(axis=1) >= 2)
+                & (explore_noise > 0.0)
+                & ((max_p_np >= float(explore_min_pressure)) | (spread_p_np >= 0.06))
+            )
+            if np.any(allow_exp_np):
+                eps = torch.randn_like(mu) * alive_f
+                eps_c = (eps - eps.sum(dim=1, keepdim=True) / n_alive) * alive_f
+                u_noisy = mu + sigma_eff * eps_c
+                u_m = (u_noisy * alive_f).sum(dim=1, keepdim=True) / n_alive
+                u_noisy_t = torch.where(alive_mask_t, (u_noisy - u_m) * alive_f, mu.new_full(mu.shape, -1e9))
+                allow_exp_t = torch.from_numpy(allow_exp_np).unsqueeze(1)
+                u_t = torch.where(allow_exp_t, u_noisy_t, mu)
+            else:
+                u_t = mu
+
+            w_vec = F.softmax(u_t, dim=-1)
+            w_vec = torch.where(alive_mask_t, w_vec, torch.zeros_like(w_vec))
+            w_vec = w_vec / w_vec.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+
+            # Vectorized zero_sum_log_prob cho toàn bộ P cặp cùng lúc
+            n_alive_1d = alive_f.sum(dim=1)
+            dof = (n_alive_1d - 1.0).clamp(min=0.0)
+            u_clean = torch.where(alive_mask_t, u_t, torch.zeros_like(u_t))
+            mu_clean = torch.where(alive_mask_t, mu, torch.zeros_like(mu))
+            u_mean = u_clean.sum(dim=1, keepdim=True) / n_alive
+            mu_mean = mu_clean.sum(dim=1, keepdim=True) / n_alive
+            diff_sq = (((u_clean - u_mean) - (mu_clean - mu_mean)) ** 2 * alive_f).sum(dim=1)
+            log_probs_t = torch.where(
+                n_alive_1d > 1.0,
+                -0.5 * diff_sq / (sigma_eff * sigma_eff)
+                - 0.5 * dof * math.log(2.0 * math.pi)
+                - dof * torch.log(sigma_eff),
+                torch.zeros_like(n_alive_1d),
+            )
+
+            w_all_np = w_vec.cpu().numpy().astype(np.float32)
+            u_all_np = u_t.cpu().numpy().astype(np.float32)
+            lp_all_np = log_probs_t.cpu().numpy().astype(np.float64)
+
+        results: Dict[Tuple[int, int], Dict] = {}
+        for p_i, ((s_d, d_d), st) in enumerate(zip(ordered_pairs, ordered_meta)):
+            k = st["k"]
+            w_np = w_all_np[p_i, :k]
+            u_np = u_all_np[p_i, :k]
+            norm_w = [round(float(w_np[i]), 4) for i in range(k)]
+            if k == 2:
+                norm_w[1] = round(max(1.0 - norm_w[0], 0.0), 4)
+                pw_dict = {"path_c1": norm_w[0], "path_c2": norm_w[1]}
+            else:
+                pw_dict = {f"path_u{i+1}": norm_w[i] for i in range(k)}
+
+            up_names = st["candidate_uplink_names"] or [f"u{i+1}" for i in range(k)]
+            n_paths = st["candidate_node_paths"] or [[] for _ in range(k)]
+            results[(s_d, d_d)] = {
+                "path_weights": pw_dict,
+                "selected_uplink_port": int(np.argmax(w_np)) + 1,
+                "routing_plan": {
+                    "uplink_neighbor_weights": {up_names[i]: norm_w[i] for i in range(k)},
+                    "explicit_paths": [
+                        {"uplink_neighbor": up_names[i], "weight": norm_w[i], "hops": n_paths[i]}
+                        for i in range(k)
+                    ],
+                },
+                "explored": bool(allow_exp_np[p_i]),
+                "max_cand_p": round(float(max_p_np[p_i]), 4),
+                "spread_p": round(float(spread_p_np[p_i]), 4),
+                "action": w_np,
+                "raw_u": u_np,
+                "log_prob": float(lp_all_np[p_i]),
+                "cand_edge_name_paths": st["candidate_edge_name_paths"],
+                "cand_cap_mbps": [round(float(dyn_cap_mbps_np[p_i, i]), 3) for i in range(k)],
+                "cand_pressures": [float(cand_p_np[p_i, i]) for i in range(k)],
+            }
+        return results
 
     def save_checkpoint(self, path: str, extra_meta: Optional[Dict] = None):
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)

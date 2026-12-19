@@ -20,7 +20,7 @@ from typing import Any, Dict, Optional, Tuple
 logger = logging.getLogger("ClassifierParameterLoader")
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_PARAMS_PATH = os.path.join(CURRENT_DIR, "optimized_balanced.json")
+DEFAULT_PARAMS_PATH = os.path.join(CURRENT_DIR, "xai_01_minimal_1se.json")
 
 HARDCODED_DEFAULT_CONFIG: Dict[str, Any] = {
     "parameter_set_id": "DEFAULT_BALANCED_SSOT",

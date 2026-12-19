@@ -133,21 +133,26 @@ DUAL_SCALE_22_NO_TOT_FEATURE_COLS = [
     if c not in ("tot_obs_bytes", "tot_obs_pkts", "tail_finished_early")
 ]
 
-# Dự phòng an toàn cho các tập XAI nếu chưa có xai_selected_profiles.json
+# Dự phòng an toàn cho các tập XAI nếu chưa có xai_selected_profiles.json (đã loại tail_finished_early trùng 100% với fin_rst_seen)
 XAI_FALLBACK_PROFILES = {
     "xai_minimal_1se": [
         "fin_rst_seen", "tot_obs_bytes", "delta_bytes_tail", "tot_obs_pkts",
-        "syn_ack_rtt_ms", "tail_finished_early", "tail_byte_rate", "non_mss_data_pkts",
+        "syn_ack_rtt_ms", "tail_byte_rate", "non_mss_data_pkts",
         "tail_vs_early_ratio", "smeansz", "dur", "pkt_rate", "Dload",
+    ],
+    "xai_ratio_guarded": [
+        "fin_rst_seen", "tot_obs_bytes", "delta_bytes_tail", "tot_obs_pkts",
+        "syn_ack_rtt_ms", "tail_byte_rate", "non_mss_data_pkts",
+        "tail_vs_early_ratio", "smeansz", "dur", "pkt_rate", "Dload", "Ratio",
     ],
     "xai_directional_guarded": [
         "fin_rst_seen", "tot_obs_bytes", "delta_bytes_tail", "tot_obs_pkts",
-        "syn_ack_rtt_ms", "tail_finished_early", "tail_byte_rate", "non_mss_data_pkts",
+        "syn_ack_rtt_ms", "tail_byte_rate", "non_mss_data_pkts",
         "tail_vs_early_ratio", "smeansz", "dur", "pkt_rate", "Dload", "Ratio", "dmeansz",
     ],
     "xai_clean_full": [
         "fin_rst_seen", "tot_obs_bytes", "delta_bytes_tail", "tot_obs_pkts",
-        "syn_ack_rtt_ms", "tail_finished_early", "tail_byte_rate", "non_mss_data_pkts",
+        "syn_ack_rtt_ms", "tail_byte_rate", "non_mss_data_pkts",
         "tail_vs_early_ratio", "smeansz", "Ratio", "dmeansz",
     ],
 }
@@ -409,9 +414,11 @@ def load_and_preprocess_dataset(
             xai_profiles = _load_xai_selected_profiles()
             if f_set_lower in xai_profiles:
                 target_features = xai_profiles[f_set_lower]
-            elif f_set_lower in ["dual_scale_xai_15", "xai_15", "xai_guarded"]:
+            elif f_set_lower in ["dual_scale_xai_14", "xai_14", "xai_guarded"]:
                 target_features = xai_profiles["xai_directional_guarded"]
-            elif f_set_lower in ["xai_13", "xai_minimal"]:
+            elif f_set_lower in ["xai_13", "xai_ratio"]:
+                target_features = xai_profiles["xai_ratio_guarded"]
+            elif f_set_lower in ["xai_12", "xai_minimal"]:
                 target_features = xai_profiles["xai_minimal_1se"]
             elif f_set_lower in ["xai_clean", "xai_clean_confirmed_tentative"]:
                 target_features = xai_profiles["xai_clean_full"]

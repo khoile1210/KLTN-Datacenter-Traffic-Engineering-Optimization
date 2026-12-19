@@ -284,6 +284,236 @@ def run_tail_dur_cross_load_audit(
     }
 
 
+def plot_composite_score_ranking(
+    records_df: pd.DataFrame,
+    k_cut: int,
+    chart_dir: str,
+    guards_added=None,
+    keep_tail_dur: bool = False,
+) -> str:
+    """Vẽ biểu đồ xai_06_composite_score_ranking.png thể hiện công thức composite_score,
+    phân rã các thành phần phạt (Boruta / Đa cộng tuyến cụm / Confounder) và mốc cắt 1-SE (k*)."""
+    os.makedirs(chart_dir, exist_ok=True)
+    df = records_df.copy()
+    df["composite_score"] = pd.to_numeric(df["composite_score"], errors="coerce")
+    df["is_cluster_rep"] = df["is_cluster_rep"].astype(str).str.lower().isin(["true", "1", "yes"])
+    df = df.sort_values("composite_score", ascending=True).reset_index(drop=True)
+    guards_set = set(guards_added or [])
+
+    # Tách chính xác các thành phần cộng dồn của composite_score
+    pen_boruta = df["boruta_status"].map({"Confirmed": 0.0, "Tentative": 40.0, "Rejected": 200.0}).fillna(0.0).values
+    pen_cluster = np.where(df["is_cluster_rep"].values, 0.0, 12.0)
+    is_confounder = (df["feature"].values == "tail_dur") & (not keep_tail_dur)
+    pen_confounder = np.where(is_confounder, 300.0, 0.0)
+    base_rank = np.clip(df["composite_score"].values - pen_boruta - pen_cluster - pen_confounder, 0.0, None)
+
+    df["base_rank"] = base_rank
+    df["pen_boruta"] = pen_boruta
+    df["pen_cluster"] = pen_cluster
+    df["pen_confounder"] = pen_confounder
+    df["is_confounder"] = is_confounder
+
+    # Tập ứng viên sạch (Confirmed + Tentative trừ confounder), hoặc ít nhất Top-(k_cut+2)
+    clean_mask = df["boruta_status"].isin(["Confirmed", "Tentative"]) & (~df["is_confounder"])
+    n_zoom = max(int(clean_mask.sum()), min(len(df), k_cut + 2))
+    df_zoom = df.iloc[:n_zoom].copy()
+
+    fig, (ax1, ax2) = plt.subplots(
+        1, 2, figsize=(17.2, 8.8), gridspec_kw={"width_ratios": [1.15, 1.0]}
+    )
+
+    # --- Panel Trái: Zoom-in phân rã composite_score cho nhóm Ứng viên Sạch ---
+    y_z = np.arange(len(df_zoom))[::-1]
+    h_z = 0.66
+    base_colors = [
+        "#2ca02c" if st == "Confirmed" else "#3498db"
+        for st in df_zoom["boruta_status"].values
+    ]
+    ax1.barh(y_z, df_zoom["base_rank"].values, height=h_z, color=base_colors, alpha=0.88, edgecolor="#222222", lw=0.4)
+    ax1.barh(
+        y_z,
+        df_zoom["pen_boruta"].values,
+        left=df_zoom["base_rank"].values,
+        height=h_z,
+        color="#f39c12",
+        alpha=0.82,
+        edgecolor="#222222",
+        lw=0.4,
+        label="Phạt Boruta Tentative (+40)",
+    )
+    ax1.barh(
+        y_z,
+        df_zoom["pen_cluster"].values,
+        left=df_zoom["base_rank"].values + df_zoom["pen_boruta"].values,
+        height=h_z,
+        color="#e74c3c",
+        alpha=0.88,
+        hatch="///",
+        edgecolor="#7b241c",
+        lw=0.6,
+        label="Phạt Đa cộng tuyến Cụm (+12, phụ)",
+    )
+
+    # Legend proxy cho 2 màu Base Rank
+    from matplotlib.patches import Patch
+    handles_l = [
+        Patch(facecolor="#2ca02c", edgecolor="#222222", alpha=0.88, label="Hạng gốc — Confirmed (+0)"),
+        Patch(facecolor="#3498db", edgecolor="#222222", alpha=0.88, label="Hạng gốc — Tentative"),
+        Patch(facecolor="#f39c12", edgecolor="#222222", alpha=0.82, label="Phạt Boruta Tentative (+40)"),
+        Patch(facecolor="#e74c3c", edgecolor="#7b241c", alpha=0.88, hatch="///", label="Phạt Cụm trùng lặp (+12, d ≤ 0.08)"),
+    ]
+
+    z_labels = [f"#{i + 1:02d}  {row['feature']}" for i, (_, row) in enumerate(df_zoom.iterrows())]
+    ax1.set_yticks(y_z)
+    ax1.set_yticklabels(z_labels, fontsize=9.2)
+    for tick_idx, tick_lbl in enumerate(ax1.get_yticklabels()):
+        if tick_idx >= k_cut:
+            tick_lbl.set_color("#b03a2e")
+            tick_lbl.set_fontweight("bold")
+        elif df_zoom.iloc[tick_idx]["boruta_status"] == "Confirmed":
+            tick_lbl.set_fontweight("bold")
+
+    max_z = float(df_zoom["composite_score"].max()) if len(df_zoom) else 80.0
+    for i, (_, row) in enumerate(df_zoom.iterrows()):
+        y_pos = y_z[i]
+        cid = int(row["cluster_id"])
+        tag = f"{row['composite_score']:.1f}  [C{cid}" + (", phụ +12]" if not row["is_cluster_rep"] else "]")
+        ax1.text(
+            row["composite_score"] + max_z * 0.015,
+            y_pos,
+            tag,
+            va="center",
+            ha="left",
+            fontsize=8.3,
+            color="#b03a2e" if i >= k_cut else "#1b2631",
+            fontweight="bold" if i >= k_cut or i == k_cut - 1 else "normal",
+        )
+
+    if 0 < k_cut < len(df_zoom):
+        cut_y = (y_z[k_cut - 1] + y_z[k_cut]) / 2.0
+        ax1.axhline(cut_y, color="#8e44ad", ls="--", lw=2.0, zorder=5)
+        ax1.axhspan(-0.55, cut_y, color="#fadbd8", alpha=0.25, zorder=0)
+        dropped_cids = sorted({int(c) for c in df_zoom.iloc[k_cut:]["cluster_id"].values})
+        cid_str = ", ".join(f"C{c}" for c in dropped_cids)
+        ax1.text(
+            max_z * 1.60,
+            cut_y + 0.14,
+            f"▲ GIỮ ({k_cut}f — Profile 1-SE)",
+            ha="right",
+            va="bottom",
+            fontsize=8.3,
+            fontweight="bold",
+            color="#1e8449",
+        )
+        ax1.text(
+            max_z * 1.60,
+            cut_y - 0.14,
+            f"▼ CẮT BỎ (phụ {cid_str})" if cid_str else "▼ CẮT BỎ",
+            ha="right",
+            va="top",
+            fontsize=8.3,
+            fontweight="bold",
+            color="#922b21",
+        )
+
+    ax1.set_xlim(0, max_z * 1.63)
+    ax1.set_ylim(-0.6, len(df_zoom) - 0.35)
+    ax1.set_xlabel("Điểm tổng hợp composite_score (Thấp = Hạng cao / Tốt hơn)", fontsize=9.8, fontweight="bold")
+    ax1.set_title(
+        f"Phân rã Composite Score — Nhóm Ứng viên Sạch (Top-{len(df_zoom)})\n"
+        f"Tách rõ lý do cắt tại k* = {k_cut}",
+        fontsize=11.0,
+        fontweight="bold",
+    )
+    ax1.grid(axis="x", alpha=0.28)
+    ax1.legend(handles=handles_l, loc="upper right", fontsize=8.1, framealpha=0.96)
+
+    # --- Panel Phải: Toàn cảnh phân tầng toàn bộ 43 đặc trưng ---
+    y_all = np.arange(len(df))[::-1]
+    all_colors = []
+    for i, (_, row) in enumerate(df.iterrows()):
+        if row["is_confounder"]:
+            all_colors.append("#6c3483")
+        elif row["boruta_status"] == "Confirmed":
+            all_colors.append("#2ca02c")
+        elif row["boruta_status"] == "Tentative":
+            all_colors.append("#f39c12" if i < k_cut else "#e67e22")
+        else:
+            all_colors.append("#2e86c1" if row["feature"] in guards_set else "#d62728")
+
+    bars_all = ax2.barh(y_all, df["composite_score"].values, height=0.72, color=all_colors, alpha=0.85, edgecolor="#222222", lw=0.3)
+    for i, (_, row) in enumerate(df.iterrows()):
+        if row["boruta_status"] == "Tentative" and i >= k_cut and not row["is_confounder"]:
+            bars_all[i].set_hatch("///")
+            bars_all[i].set_edgecolor("#7b241c")
+
+    all_labels = []
+    for i, (_, row) in enumerate(df.iterrows()):
+        suffix = " ★" if row["feature"] in guards_set else (" [Confounder]" if row["is_confounder"] else "")
+        all_labels.append(f"#{i + 1:02d} {row['feature']}{suffix}")
+    ax2.set_yticks(y_all)
+    ax2.set_yticklabels(all_labels, fontsize=7.2)
+    for i, tick_lbl in enumerate(ax2.get_yticklabels()):
+        feat = df.iloc[i]["feature"]
+        if feat in guards_set:
+            tick_lbl.set_color("#1b4f72")
+            tick_lbl.set_fontweight("bold")
+        elif df.iloc[i]["is_confounder"]:
+            tick_lbl.set_color("#6c3483")
+            tick_lbl.set_fontweight("bold")
+
+    max_all = float(df["composite_score"].max()) if len(df) else 350.0
+    for i, (_, row) in enumerate(df.iterrows()):
+        if i < n_zoom or row["feature"] in guards_set or row["is_confounder"] or i in (n_zoom, len(df) - 2):
+            ax2.text(
+                row["composite_score"] + max_all * 0.012,
+                y_all[i],
+                f"{row['composite_score']:.1f}",
+                va="center",
+                ha="left",
+                fontsize=7.0,
+                color="#222222",
+            )
+
+    if 0 < k_cut < len(df):
+        cut_y2 = (y_all[k_cut - 1] + y_all[k_cut]) / 2.0
+        ax2.axhline(cut_y2, color="#8e44ad", ls="--", lw=1.6, zorder=5)
+
+    handles_r = [
+        Patch(facecolor="#2ca02c", alpha=0.85, label=f"Confirmed (Phạt +0)"),
+        Patch(facecolor="#f39c12", alpha=0.85, label=f"Tentative giữ trong {k_cut}f (+40)"),
+        Patch(facecolor="#e67e22", edgecolor="#7b241c", hatch="///", alpha=0.85, label="Tentative bị cắt (+40, cụm +12)"),
+        Patch(facecolor="#2e86c1", alpha=0.85, label="★ Directional Guard (14f / 15f)"),
+        Patch(facecolor="#d62728", alpha=0.85, label="Rejected Boruta (+200)"),
+        Patch(facecolor="#6c3483", alpha=0.85, label="Confounder tail_dur (+300)"),
+    ]
+    ax2.set_xlim(0, max_all * 1.14)
+    ax2.set_ylim(-0.7, len(df) - 0.3)
+    ax2.set_xlabel("Điểm tổng hợp composite_score (Thấp = Hạng cao / Tốt hơn)", fontsize=9.8, fontweight="bold")
+    ax2.set_title(
+        f"Toàn cảnh Phân tầng {len(df)} Đặc trưng theo Composite Score\n"
+        f"(4 tầng: Confirmed | Tentative | Rejected | Confounder)",
+        fontsize=11.0,
+        fontweight="bold",
+    )
+    ax2.grid(axis="x", alpha=0.28)
+    ax2.legend(handles=handles_r, loc="upper right", fontsize=7.6, framealpha=0.95)
+
+    fig.suptitle(
+        "Xếp hạng Đặc trưng XAI theo Điểm Tổng hợp (Composite Score)\n"
+        "Score = 0.50·rank(SHAP_global) + 0.30·rank(PFI_PR-AUC) + 0.20·rank(SHAP_Pull) "
+        "+ Phạt_Boruta (0/+40/+200) + Phạt_Cụm (0/+12) + Phạt_Confounder (+300)",
+        fontsize=11.8,
+        fontweight="bold",
+        y=0.995,
+    )
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.945])
+    out_path = os.path.join(chart_dir, "xai_06_composite_score_ranking.png")
+    fig.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
 def _write_profile_json(filename: str, param_id: str, desc: str, feature_set_key: str):
     payload = {
         "parameter_set_id": param_id,
@@ -337,7 +567,37 @@ def main():
     parser = argparse.ArgumentParser(description="XAI 6-Step Feature Selection & Dynamic Profile Generator (P0.4)")
     parser.add_argument("--dataset", default=DEFAULT_DATASET, help="Đường dẫn dataset CSV hậu-P0")
     parser.add_argument("--out-dir", default=None, help="Thư mục xuất kết quả XAI")
+    parser.add_argument(
+        "--render-composite-dir",
+        default=None,
+        help="Chỉ vẽ lại xai_06_composite_score_ranking.png từ thư mục kết quả XAI có sẵn (không chạy lại 6 bước)",
+    )
     args = parser.parse_args()
+
+    if args.render_composite_dir:
+        target_dir = os.path.abspath(args.render_composite_dir)
+        rank_csv = os.path.join(target_dir, "xai_feature_ranking.csv")
+        if not os.path.exists(rank_csv):
+            raise FileNotFoundError(f"Không tìm thấy {rank_csv}")
+        summary_json = os.path.join(target_dir, "xai_selection_summary.json")
+        k_cut = 13
+        guards = ["Ratio", "dmeansz"]
+        keep_td = False
+        if os.path.exists(summary_json):
+            with open(summary_json, "r", encoding="utf-8") as sf:
+                sm = json.load(sf)
+            k_cut = len(sm.get("profiles", {}).get("xai_minimal_1se", [])) or k_cut
+            guards = sm.get("directional_guards_added", guards)
+            keep_td = bool(sm.get("tail_dur_audit", {}).get("pre_registered_keep_tail_dur", False))
+        out_png = plot_composite_score_ranking(
+            pd.read_csv(rank_csv),
+            k_cut=k_cut,
+            chart_dir=os.path.join(target_dir, "charts"),
+            guards_added=guards,
+            keep_tail_dur=keep_td,
+        )
+        print(f"[DONE] Đã sinh biểu đồ Composite Score: {out_png}")
+        return
 
     t0 = time.perf_counter()
     ts_tag = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
@@ -679,6 +939,15 @@ def main():
     fig.tight_layout()
     fig.savefig(os.path.join(chart_dir, "xai_04_shap_rfe_pareto_curve.png"), dpi=300, bbox_inches="tight")
     plt.close(fig)
+
+    # Chart xai_06: Xếp hạng Composite Score & phân rã thành phần phạt
+    plot_composite_score_ranking(
+        pd.DataFrame(records),
+        k_cut=int(p1_row["k"]),
+        chart_dir=chart_dir,
+        guards_added=guards_added,
+        keep_tail_dur=keep_tail_dur,
+    )
 
     # Write dynamic registry & 3 JSON profiles
     reg_payload = {

@@ -1,0 +1,34 @@
+{
+  "scenario_name": "congestion_hotspot",
+  "extends": "congestion_peak",
+  "description": "Nghẽn cao điểm + Tải Hotspot TCP Paced đa vùng (Intra-DC + Intra-Cluster + Extra-DC Pull) chạy chung trên 5201..5204 và được AI Steering bình đẳng; tách subprocess.Popen chống starvation tải Facebook chính.",
+  "hotspot_background": {
+    "enabled": true,
+    "mode": "tcp_paced_streams",
+    "phase_duration_sec": 75.0,
+    "stream_duration_sec": 18.0,
+    "rounds_per_phase": 4,
+    "stagger_sec": 2.0,
+    "phase_transition_gap_sec": 3.0,
+    "phases": [
+      {
+        "name": "plane_A_pod1",
+        "flows": [
+          {"src": "h1_1", "dst": "h5_1", "dst_port": 5201, "proto": "tcp", "mode": "bg_stream", "rate_mbps": 6.5, "locality": "Intra-DC"},
+          {"src": "h2_1", "dst": "h6_1", "dst_port": 5202, "proto": "tcp", "mode": "bg_stream", "rate_mbps": 6.0, "locality": "Intra-DC"},
+          {"src": "h3_1", "dst": "h4_1", "dst_port": 5203, "proto": "tcp", "mode": "bg_stream", "rate_mbps": 5.5, "locality": "Intra-Cluster"},
+          {"src": "h4_2", "dst": "inet", "dst_port": 5204, "proto": "tcp", "mode": "pull", "bytes": 10485760, "locality": "Extra-DC"}
+        ]
+      },
+      {
+        "name": "plane_B_pod2",
+        "flows": [
+          {"src": "h5_2", "dst": "h1_2", "dst_port": 5201, "proto": "tcp", "mode": "bg_stream", "rate_mbps": 6.5, "locality": "Intra-DC"},
+          {"src": "h6_2", "dst": "h2_2", "dst_port": 5202, "proto": "tcp", "mode": "bg_stream", "rate_mbps": 6.0, "locality": "Intra-DC"},
+          {"src": "h7_2", "dst": "h8_2", "dst_port": 5203, "proto": "tcp", "mode": "bg_stream", "rate_mbps": 5.5, "locality": "Intra-Cluster"},
+          {"src": "h8_1", "dst": "inet", "dst_port": 5204, "proto": "tcp", "mode": "pull", "bytes": 10485760, "locality": "Extra-DC"}
+        ]
+      }
+    ]
+  }
+}

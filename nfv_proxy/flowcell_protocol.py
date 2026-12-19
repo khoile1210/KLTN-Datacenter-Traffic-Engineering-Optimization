@@ -16,6 +16,47 @@ TCP_RST = 0x04
 
 INGRESS_VLAN_BASE = 1000
 EGRESS_VLAN_BASE = 2000
+# TTS #6: Fabric VLAN Path-ID (0xC00..0xFFF = 3072..4095, 2 bit cao 0b11, không trùng 1000..1099 / 2000..2099)
+FABRIC_VLAN_BASE = 0xC00       # 3072
+FABRIC_VLAN_MASK = 0xC00
+FABRIC_EGRESS_PROXY_BIT = 0x200  # bit 9: 1 = qua Egress Proxy, 0 = đơn đường GotoTable(1) (Extra-DC Reverse)
+
+
+def encode_fabric_vlan_vid(
+    dst_rack_id: int,
+    core_plane_idx: int = 0,
+    dst_agg_slot: int = 0,
+    egress_to_proxy: bool = True,
+) -> int:
+    """
+    Mã hóa Fabric VLAN Path-ID 12-bit (0xC00..0xFFF):
+      [11:10] Magic = 0b11 (0xC00)
+      [9]     P     = 1 (Egress Proxy) | 0 (GotoTable 1)
+      [8:7]   C     = core_plane_idx (0..3)
+      [6:5]   A     = dst_agg_slot (0..3)
+      [4:0]   R     = dst_rack_id (0=inet, 1..31=a1..a31)
+    """
+    r = int(dst_rack_id) & 0x1F
+    a = int(dst_agg_slot) & 0x03
+    c = int(core_plane_idx) & 0x03
+    p = 1 if egress_to_proxy else 0
+    return FABRIC_VLAN_BASE | (p << 9) | (c << 7) | (a << 5) | r
+
+
+def is_fabric_vlan_vid(vid: Optional[int]) -> bool:
+    return vid is not None and (int(vid) & FABRIC_VLAN_MASK) == FABRIC_VLAN_BASE
+
+
+def decode_fabric_vlan_vid(vid: int) -> Optional[dict]:
+    if not is_fabric_vlan_vid(vid):
+        return None
+    v = int(vid) & 0x0FFF
+    return {
+        "dst_rack_id": v & 0x1F,
+        "dst_agg_slot": (v >> 5) & 0x03,
+        "core_plane_idx": (v >> 7) & 0x03,
+        "egress_to_proxy": bool((v >> 9) & 0x01),
+    }
 
 
 @dataclass(slots=True)

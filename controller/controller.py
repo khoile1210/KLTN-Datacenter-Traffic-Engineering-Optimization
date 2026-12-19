@@ -19,6 +19,7 @@ import math
 import os
 import queue
 import socket
+import struct
 import threading
 import time
 
@@ -38,6 +39,79 @@ try:
     import zmq
 except ImportError:
     zmq = None
+
+try:
+    import zmq.green as zmq_green
+except Exception:
+    zmq_green = None
+
+try:
+    from ryu.ofproto import ofproto_v1_4
+except Exception:
+    ofproto_v1_4 = None
+
+
+class _FastTcpView:
+    """Lightweight TCP header view matching ryu.lib.packet.tcp fields used by _record_micro_packet."""
+    __slots__ = ("src_port", "dst_port", "bits", "window_size")
+
+    def __init__(self, src_port: int, dst_port: int, bits: int, window_size: int):
+        self.src_port = src_port
+        self.dst_port = dst_port
+        self.bits = bits
+        self.window_size = window_size
+
+
+def _fast_parse_eth_l3_l4(raw_bytes):
+    """
+    Fast-Path struct.unpack_from parser (TTS #1) trên memoryview không khởi tạo ryu.lib.packet.Packet.
+    Trả về tuple: (eth_type, src_mac, dst_mac, src_ip, dst_ip, proto, src_port, dst_port, tcp_view)
+    hoặc None nếu khung lỗi / không phải IPv4/ARP.
+    """
+    if not raw_bytes or len(raw_bytes) < 14:
+        return None
+    mv = memoryview(raw_bytes)
+    n = len(mv)
+    dst_mac = ":".join(f"{b:02x}" for b in mv[0:6])
+    src_mac = ":".join(f"{b:02x}" for b in mv[6:12])
+    eth_type = struct.unpack_from("!H", mv, 12)[0]
+    off = 14
+    # Bóc tối đa 2 thẻ IEEE 802.1Q / QinQ
+    for _ in range(2):
+        if eth_type in (0x8100, 0x88A8) and off + 4 <= n:
+            eth_type = struct.unpack_from("!H", mv, off + 2)[0]
+            off += 4
+        else:
+            break
+    if eth_type == 0x88CC:  # LLDP
+        return (eth_type, src_mac, dst_mac, None, None, 0, 0, 0, None)
+    if eth_type == 0x0806:  # ARP -> caller falls back to full packet.Packet for Proxy ARP
+        return (eth_type, src_mac, dst_mac, None, None, 0, 0, 0, None)
+    if eth_type != 0x0800 or off + 20 > n:
+        return None
+    ver_ihl = mv[off]
+    if (ver_ihl >> 4) != 4:
+        return None
+    ihl = (ver_ihl & 0x0F) * 4
+    if ihl < 20 or off + ihl > n:
+        return None
+    # Carbon #1: Bỏ qua các mảnh IPv4 phân mảnh không phải mảnh đầu (frag_offset != 0) -> tránh đọc sai cổng L4
+    flags_frag = struct.unpack_from("!H", mv, off + 6)[0]
+    if (flags_frag & 0x1FFF) != 0:
+        return None
+    proto = mv[off + 9]
+    src_ip = socket.inet_ntoa(bytes(mv[off + 12 : off + 16]))
+    dst_ip = socket.inet_ntoa(bytes(mv[off + 16 : off + 20]))
+    l4_off = off + ihl
+    if proto == 6 and l4_off + 16 <= n:
+        s_pt, d_pt = struct.unpack_from("!HH", mv, l4_off)
+        tcp_bits = mv[l4_off + 13]
+        win_sz = struct.unpack_from("!H", mv, l4_off + 14)[0]
+        return (eth_type, src_mac, dst_mac, src_ip, dst_ip, 6, s_pt, d_pt, _FastTcpView(s_pt, d_pt, tcp_bits, win_sz))
+    if proto == 17 and l4_off + 4 <= n:
+        s_pt, d_pt = struct.unpack_from("!HH", mv, l4_off)
+        return (eth_type, src_mac, dst_mac, src_ip, dst_ip, 17, s_pt, d_pt, None)
+    return (eth_type, src_mac, dst_mac, src_ip, dst_ip, proto, 0, 0, None)
 
 # ==============================================================================
 # CẤU HÌNH
@@ -83,7 +157,11 @@ except Exception:
 
 
 class MultiTierEcmpController(app_manager.RyuApp):
-    OFP_VERSIONS = [ofproto_v1_3.OFP_VERSION]
+    OFP_VERSIONS = (
+        [ofproto_v1_4.OFP_VERSION, ofproto_v1_3.OFP_VERSION]
+        if ofproto_v1_4 is not None
+        else [ofproto_v1_3.OFP_VERSION]
+    )
 
     def __init__(self, *args, **kwargs):
         """
@@ -219,7 +297,14 @@ class MultiTierEcmpController(app_manager.RyuApp):
         self.wcmp_allowed_dpids = {
             int(d) for name, d in self.sw_name_to_dpid.items() if str(name).startswith("ag")
         } or {17, 18, 19, 20}
-        self.port_stats_poll_interval_sec = 0.10
+        fgt_cfg = cfg_data.get("fast_graph_telemetry", {}) if isinstance(cfg_data, dict) else {}
+        if bool(fgt_cfg.get("enabled", True)):
+            self.port_stats_poll_interval_sec = max(
+                float(fgt_cfg.get("ryu_port_stats_interval_ms", 250)) / 1000.0,
+                0.05,
+            )
+        else:
+            self.port_stats_poll_interval_sec = 0.10
         self.early_probe_timestamps = {}  # (dpid, biflow_sig) -> dict(t0_packet_in, t1_flow_init_done, t2_probe_req_sent)
 
         # [CHANGED] Cấu hình viễn trắc vi mô động hai chiều đọc từ traffic_config.json (Mở rộng cho Inter-Rack & Client-Pull)
@@ -307,12 +392,51 @@ class MultiTierEcmpController(app_manager.RyuApp):
                 # [CHANGED] Giữ nguyên các ngưỡng mặc định nếu file cấu hình vắng mặt hoặc lỗi đọc
                 pass
 
+        # Cấu hình tối ưu hóa Time-to-Steer (Tầng 0 + #1..#8 + #10..#12) đọc từ topology_config.json
+        tts_cfg = cfg_data.get("tts_optimization", {}) if isinstance(cfg_data, dict) else {}
+        self.tts_profile = str(tts_cfg.get("profile", "legacy_ovs")).strip().lower()
+        is_legacy = (self.tts_profile == "legacy_ovs")
+        self.fast_struct_parser = (not is_legacy) and bool(tts_cfg.get("fast_struct_parser", True))
+        self.tap_snaplen_bytes = 128 if is_legacy else max(64, int(tts_cfg.get("tap_snaplen_bytes", 74)))
+        self.quiet_hotpath_logs = (not is_legacy) and bool(tts_cfg.get("quiet_hotpath_logs", True))
+        self.event_driven_zmq_green = (not is_legacy) and bool(tts_cfg.get("event_driven_zmq_green", True))
+        self.steer_priority_queue = (not is_legacy) and bool(tts_cfg.get("steer_priority_queue", True))
+        self.defer_cut_through_after_steer = (not is_legacy) and bool(tts_cfg.get("defer_cut_through_after_steer", True))
+        if not is_legacy and "tap_candidate_cut_timeout_sec" in tts_cfg:
+            self.tap_candidate_cut_timeout_sec = max(0.015, float(tts_cfg.get("tap_candidate_cut_timeout_sec", 0.040)))
+
+        ag_cfg = tts_cfg.get("adaptive_gate", {}) if isinstance(tts_cfg, dict) else {}
+        self.adaptive_gate_enabled = (not is_legacy) and bool(ag_cfg.get("enabled", True))
+        self.adaptive_gate_high_prob = float(ag_cfg.get("high_prob_threshold", 0.85))
+        self.adaptive_gate_min_delta_bytes = int(ag_cfg.get("min_tail_delta_bytes", 8192))
+        self.adaptive_gate_low_byte_threshold = int(ag_cfg.get("low_byte_threshold", 16384))
+
+        self.fabric_vlan_path_id_enabled = (not is_legacy) and bool(tts_cfg.get("fabric_vlan_path_id_enabled", False))
+        self.of14_bundles_enabled = (not is_legacy) and bool(tts_cfg.get("of14_bundles_enabled", False))
+        ebpf_ec_cfg = tts_cfg.get("ebpf_early_classifier", {}) if isinstance(tts_cfg, dict) else {}
+        self.ebpf_early_classifier_enabled = (self.tts_profile == "ebpf_proactive") and bool(ebpf_ec_cfg.get("enabled", False))
+        self.ebpf_shadow_mode = bool(ebpf_ec_cfg.get("shadow_mode", False))
+        self._installed_fabric_vlan_dpids = set()
+        self._fabric_ff_groups = {}  # (core_dpid, dst_rack, dst_agg_slot) -> group_id
+        self._bundle_id_counter = 1
+        self._pending_bundle_steers = {}  # (dpid, bundle_id) -> list[steer_ctx]
+
+        # Cấu hình Sharding (#12a) qua env hoặc topology_config.json
+        sh_cfg = tts_cfg.get("sharding", {}) if isinstance(tts_cfg, dict) else {}
+        self.sharding_enabled = bool(sh_cfg.get("enabled", False)) or (os.environ.get("SDN_SHARD_ID") is not None)
+        self.shard_id = int(os.environ.get("SDN_SHARD_ID", 0))
+        self.shard_sync_bus_port = int(sh_cfg.get("sync_bus_port", 6657))
+        self.shard_steer_ipc_ports = list(sh_cfg.get("steer_ipc_ports", [6655, 6665, 6675]))
+
         # Cấu hình cổng IPC nhận lệnh điều hướng trực tiếp từ ZmqAiBridgeClient (Cổng 6655)
         # Mặc định TẮT (enable=False) trong giai đoạn thu thập Dataset trước khi train model AI
         ai_bridge_cfg = cfg_data.get("ai_plane_bridge", {})
         self.ai_bridge_enabled = bool(ai_bridge_cfg.get("enable", False))
         self.steer_ipc_host = ai_bridge_cfg.get("ryu_steer_ipc_host", STEER_IPC_BIND_HOST)
-        self.steer_ipc_port = int(ai_bridge_cfg.get("ryu_steer_ipc_port", STEER_IPC_BIND_PORT))
+        default_steer_port = int(ai_bridge_cfg.get("ryu_steer_ipc_port", STEER_IPC_BIND_PORT))
+        if self.sharding_enabled and 0 <= self.shard_id < len(self.shard_steer_ipc_ports):
+            default_steer_port = int(self.shard_steer_ipc_ports[self.shard_id])
+        self.steer_ipc_port = int(os.environ.get("SDN_STEER_IPC_PORT", default_steer_port))
 
         # ======================================================================
         # HẠ TẦNG TELEMETRY SỰ KIỆN THỜI GIAN THỰC (ZERO-BLOCKING EVENTLET HUB IPC STREAMER)
@@ -385,6 +509,18 @@ class MultiTierEcmpController(app_manager.RyuApp):
         self.dormant_flows = {k: v for k, v in self.dormant_flows.items() if k[0] != dpid}
         self.awakened_flows = {k: v for k, v in self.awakened_flows.items() if k[0] != dpid}
         self.early_micro_stats = {k: v for k, v in self.early_micro_stats.items() if k[0] != dpid}
+        # Carbon P0-2: Dọn cache Fabric VLAN / OFPGT_FF / Proxy split rules cho đúng DPID vừa reconnect
+        # vì OFPGroupMod(DELETE, OFPG_ALL) ngay bên dưới xóa sạch nhóm 5000+ trên OVS!
+        if hasattr(self, "_installed_fabric_vlan_dpids"):
+            self._installed_fabric_vlan_dpids.discard(int(dpid))
+        if hasattr(self, "_fabric_ff_groups"):
+            self._fabric_ff_groups = {k: v for k, v in self._fabric_ff_groups.items() if int(k[0]) != int(dpid)}
+        if hasattr(self, "_installed_proxy_uplink_rules"):
+            self._installed_proxy_uplink_rules.discard(int(dpid))
+        if hasattr(self, "_installed_egress_proxy_rules"):
+            self._installed_egress_proxy_rules = {
+                k for k in self._installed_egress_proxy_rules if int(k[0]) != int(dpid)
+            }
 
         # Xóa các Group Table cũ còn tồn đọng trên switch phần cứng
         del_mod = parser.OFPGroupMod(
@@ -499,7 +635,7 @@ class MultiTierEcmpController(app_manager.RyuApp):
                 )
 
     def _port_stats_polling_loop(self):
-        """GreenThread nhẹ (100ms) phát OFPPortStatsRequest tới các switch để đẩy về :6654."""
+        """GreenThread nhẹ (250ms khi bật Fast Graph Telemetry, 100ms legacy) phát OFPPortStatsRequest đẩy về :6654."""
         interval = float(getattr(self, "port_stats_poll_interval_sec", 0.10))
         while getattr(self, "ipc_running", True):
             hub.sleep(interval)
@@ -572,11 +708,23 @@ class MultiTierEcmpController(app_manager.RyuApp):
         if "proxy-int" in p_name:
             if is_down:
                 self.proxy_ports.pop(dpid, None)
+                if hasattr(self, "_installed_fabric_vlan_dpids"):
+                    self._installed_fabric_vlan_dpids.discard(int(dpid))
             else:
                 self.proxy_ports[dpid] = p_no
                 self.logger.info(
                     f"[+] Phát hiện cổng NFV Proxy '{p_name}' qua PortStatus trên Switch DPID={dpid}: Port {p_no}"
                 )
+                # Carbon P0-2 & P0-3: Cài ngay luật Proxy Split + Fabric VLAN + đồng bộ SYNC_HOST_PORTS khi proxy-int lên muộn sau net.start()
+                dp_cur = self.datapaths.get(dpid)
+                if dp_cur is not None:
+                    try:
+                        self._ensure_proxy_split_rules(dp_cur, dpid)
+                        if getattr(self, "fabric_vlan_path_id_enabled", False):
+                            self._install_static_fabric_vlan_rules(dp_cur, dpid)
+                            self._sync_proxy_host_ports()
+                    except Exception:
+                        pass
         try:
             self.telemetry_queue.put_nowait({
                 "type": "PORT_STATUS_EVENT",
@@ -732,6 +880,14 @@ class MultiTierEcmpController(app_manager.RyuApp):
             f"[*] Topo đã ổn định: {num_switches} Switches, {num_links} Links LLDP. Bắt đầu nạp luật ECMP..."
         )
         self.install_all_ecmp_paths()
+        if getattr(self, "nfv_proxy_enabled", False):
+            for sw_dpid, dp in list(self.datapaths.items()):
+                if 1 <= int(sw_dpid) <= int(getattr(self, "num_access", DEFAULT_NUM_ACCESS)):
+                    self._ensure_proxy_split_rules(dp, sw_dpid)
+        if getattr(self, "fabric_vlan_path_id_enabled", False):
+            for sw_dpid, dp in list(self.datapaths.items()):
+                self._install_static_fabric_vlan_rules(dp, sw_dpid)
+            self._sync_proxy_host_ports()
 
     # ==========================================================================
     # 3. DYNAMIC HOST DISCOVERY, PROXY ARP & 5-TUPLE SYMMETRIC BIFLOW
@@ -768,6 +924,8 @@ class MultiTierEcmpController(app_manager.RyuApp):
                 current["port"] = in_port
             self.install_local_host_rules(dpid)
             self.install_ecmp_for_single_host(ip)
+            if getattr(self, "fabric_vlan_path_id_enabled", False):
+                self._sync_proxy_host_ports()
             return
         if not current or current["dpid"] != dpid or current["port"] != in_port:
             self.host_db[ip] = {"mac": mac, "dpid": dpid, "port": in_port}
@@ -778,6 +936,8 @@ class MultiTierEcmpController(app_manager.RyuApp):
             )
             self.install_local_host_rules(dpid)
             self.install_ecmp_for_single_host(ip)
+            if getattr(self, "fabric_vlan_path_id_enabled", False):
+                self._sync_proxy_host_ports()
 
             # Cài bổ sung luật bắt Table 0 Priority 50 cho host_port mới
             datapath = self.datapaths.get(dpid)
@@ -810,44 +970,67 @@ class MultiTierEcmpController(app_manager.RyuApp):
         dpid = datapath.id
         in_port = msg.match['in_port']
 
-        pkt = packet.Packet(msg.data)
-        eth = pkt.get_protocols(ethernet.ethernet)[0]
+        src_mac = None
+        eth_type = 0
+        ip_src = None
+        ip_dst = None
+        ip_proto = 0
+        src_port = 0
+        dst_port = 0
+        tcp_pkt = None
+        used_fast_parser = False
 
-        if eth.ethertype == ether.ETH_TYPE_LLDP:
-            return
+        if getattr(self, "fast_struct_parser", False) and msg.data:
+            fp = _fast_parse_eth_l3_l4(msg.data)
+            if fp is not None:
+                eth_type, src_mac, _dst_mac, ip_src, ip_dst, ip_proto, src_port, dst_port, tcp_pkt = fp
+                if eth_type == ether.ETH_TYPE_LLDP:
+                    return
+                if eth_type == 0x0800 and ip_src is not None:
+                    used_fast_parser = True
 
-        # 3.1. Xử lý bản tin ARP bằng Proxy ARP + Dynamic Host Learning
-        arp_pkt = pkt.get_protocol(arp.arp)
-        if arp_pkt:
-            src_ip = arp_pkt.src_ip
-            dst_ip = arp_pkt.dst_ip
-            self.learn_host(src_ip, eth.src, dpid, in_port)
+        if not used_fast_parser:
+            pkt = packet.Packet(msg.data)
+            eth = pkt.get_protocols(ethernet.ethernet)[0]
+            eth_type = eth.ethertype
+            src_mac = eth.src
 
-            if arp_pkt.opcode == arp.ARP_REQUEST:
-                if dst_ip in self.host_db:
-                    target_mac = self.host_db[dst_ip]["mac"]
-                    self.send_arp_reply(datapath, in_port, eth.src, src_ip, target_mac, dst_ip)
-            return
+            if eth_type == ether.ETH_TYPE_LLDP:
+                return
+
+            # 3.1. Xử lý bản tin ARP bằng Proxy ARP + Dynamic Host Learning
+            arp_pkt = pkt.get_protocol(arp.arp)
+            if arp_pkt:
+                src_ip = arp_pkt.src_ip
+                dst_ip = arp_pkt.dst_ip
+                self.learn_host(src_ip, src_mac, dpid, in_port)
+
+                if arp_pkt.opcode == arp.ARP_REQUEST:
+                    if dst_ip in self.host_db:
+                        target_mac = self.host_db[dst_ip]["mac"]
+                        self.send_arp_reply(datapath, in_port, src_mac, src_ip, target_mac, dst_ip)
+                return
+
+            ip_pkt = pkt.get_protocol(ipv4.ipv4)
+            if ip_pkt:
+                ip_src = ip_pkt.src
+                ip_dst = ip_pkt.dst
+                ip_proto = ip_pkt.proto
+                tcp_pkt = pkt.get_protocol(tcp.tcp)
+                udp_pkt = pkt.get_protocol(udp.udp)
+                if tcp_pkt:
+                    src_port = tcp_pkt.src_port
+                    dst_port = tcp_pkt.dst_port
+                elif udp_pkt:
+                    src_port = udp_pkt.src_port
+                    dst_port = udp_pkt.dst_port
 
         # 3.2. Xử lý gói tin IPv4: Cài đặt 5-tuple Bi-flow đối xứng trên cả Egress và Ingress Switch
-        ip_pkt = pkt.get_protocol(ipv4.ipv4)
-        if ip_pkt:
-            src_ip = ip_pkt.src
-            dst_ip = ip_pkt.dst
-            proto = ip_pkt.proto
-            self.learn_host(src_ip, eth.src, dpid, in_port)
-
-            # Bóc tách cổng L4 nếu là TCP hoặc UDP
-            src_port = 0
-            dst_port = 0
-            tcp_pkt = pkt.get_protocol(tcp.tcp)
-            udp_pkt = pkt.get_protocol(udp.udp)
-            if tcp_pkt:
-                src_port = tcp_pkt.src_port
-                dst_port = tcp_pkt.dst_port
-            elif udp_pkt:
-                src_port = udp_pkt.src_port
-                dst_port = udp_pkt.dst_port
+        if ip_src is not None:
+            src_ip = ip_src
+            dst_ip = ip_dst
+            proto = ip_proto
+            self.learn_host(src_ip, src_mac, dpid, in_port)
 
             if src_port > 0 and dst_port > 0:
                 # [CHANGED] Phân tách rõ Gói khởi tạo đầu tiên (is_first_pkt) và Gói bản sao Dual-Instruction Tap
@@ -887,9 +1070,12 @@ class MultiTierEcmpController(app_manager.RyuApp):
                         self.install_ecmp_for_single_host(dst_ip)
 
                     # [CHANGED] Cài đặt cặp Flow Rule 5-tuple đối xứng tại Table 0:
-                    # Bật Dual-Instruction Tap cho cả TCP và UDP trên Ingress Switch để đếm sbytes/dbytes tức thời
-                    # trong RAM, loại bỏ hoàn toàn OFPFlowStatsRequest khỏi Beat 1/Beat 2 và Gate 32KB.
-                    enable_tap = proto in (inet.IPPROTO_TCP, inet.IPPROTO_UDP)
+                    # Khi #10 eBPF Early Classifier bật (và không chạy Shadow-Mode), tắt hoàn toàn Dual-Instruction Tap!
+                    skip_tap_for_ebpf = bool(
+                        getattr(self, "ebpf_early_classifier_enabled", False)
+                        and not getattr(self, "ebpf_shadow_mode", False)
+                    )
+                    enable_tap = (not skip_tap_for_ebpf) and (proto in (inet.IPPROTO_TCP, inet.IPPROTO_UDP))
                     self.install_symmetric_biflow(
                         datapath, dpid, src_ip, dst_ip, src_port, dst_port, proto, enable_tap=enable_tap
                     )
@@ -930,12 +1116,14 @@ class MultiTierEcmpController(app_manager.RyuApp):
 
                     # [ZERO-FLOWSTATS] Luồng TCP và UDP đi thẳng vào Awakened Tap (0 OFPFlowStatsRequest):
                     # chờ payload (TCP) hoặc thức dậy ngay từ gói #1 (UDP không có bắt tay) để mở cửa sổ 8ms + 8ms thuần RAM.
-                    if proto in (inet.IPPROTO_TCP, inet.IPPROTO_UDP) and getattr(self, "zero_flowstats_tcp_enabled", True):
+                    if enable_tap and proto in (inet.IPPROTO_TCP, inet.IPPROTO_UDP) and getattr(self, "zero_flowstats_tcp_enabled", True):
                         single_th = getattr(self, "handshake_single_dir_bytes", 140)
                         if proto == inet.IPPROTO_UDP or pkt_wire_len > single_th:
-                            self.early_probe_timestamps[(dpid, biflow_signature)]["t2_probe_req_sent"] = now_ts
+                            # Tầng 0: sửa lỗi UDP t2 = t0 < t1 (đảm bảo t2 >= t1 để không đếm đúp stage1 vào stage3)
+                            t2_wake = max(t1_flow_init_done, now_ts)
+                            self.early_probe_timestamps[(dpid, biflow_signature)]["t2_probe_req_sent"] = t2_wake
                             self.awakened_flows[(dpid, biflow_signature)] = {
-                                "t_data_start": now_ts,
+                                "t_data_start": t2_wake,
                                 "flow_instance_id": flow_instance_id,
                                 "src_ip": src_ip,
                                 "dst_ip": dst_ip,
@@ -965,7 +1153,7 @@ class MultiTierEcmpController(app_manager.RyuApp):
                                 "datapath": datapath,
                                 "t0_birth": now_ts,
                             }
-                    else:
+                    elif not skip_tap_for_ebpf:
                         # Đăng ký truy vấn sớm Sub-10ms (8ms kể từ khi luồng xuất hiện) cho giao thức khác trên Ingress Switch
                         sw_probes = self.pending_early_probes.setdefault(dpid, {})
                         if len(sw_probes) > 5000:
@@ -1132,9 +1320,9 @@ class MultiTierEcmpController(app_manager.RyuApp):
 
             is_ingress = (sw_dpid == ingress_dpid)
             if is_ingress and enable_tap and proto in (inet.IPPROTO_TCP, inet.IPPROTO_UDP):
-                # [CHANGED] Chỉ thị kép (Dual-Instruction Tap): Vừa chuyển tiếp tức thì ở Kernel sang Table 1,
-                # vừa gửi bản sao 128-byte header (chứa msg.total_len) lên Controller để đếm sbytes/dbytes tức thời
-                tap_act = [parser.OFPActionOutput(ofproto.OFPP_CONTROLLER, 128)]
+                # [CHANGED] Chỉ thị kép (Dual-Instruction Tap): snaplen 74B (TTS #1) hoặc 128B (legacy)
+                snaplen = int(getattr(self, "tap_snaplen_bytes", 128))
+                tap_act = [parser.OFPActionOutput(ofproto.OFPP_CONTROLLER, snaplen)]
                 fwd_inst = [
                     parser.OFPInstructionActions(ofproto.OFPIT_APPLY_ACTIONS, tap_act),
                     parser.OFPInstructionGotoTable(1)
@@ -1879,8 +2067,15 @@ class MultiTierEcmpController(app_manager.RyuApp):
 
         prev_meta = self.flow_gate_meta.get(f_key, {})
         combined_fin = bool(fin_rst_seen or prev_meta.get("fin_rst_seen", 0))
+        # Opus P1 #9: Không ghi đè tail_delta_bytes bằng kích thước 1 gói đơn <=1514B (sẽ vô hiệu hóa Adaptive Gate 8KB!)
+        tail_delta = int(prev_meta.get("tail_delta_bytes", prev_meta.get("delta_bytes", 0)) or 0)
+        cum_post_delta = int(prev_meta.get("post_beat1_cum_delta", 0) or 0) + int(delta_now)
+        gate_delta = max(tail_delta, cum_post_delta)
         self.flow_gate_meta[f_key] = {
-            "delta_bytes": int(delta_now),
+            "delta_bytes": int(gate_delta),
+            "tail_delta_bytes": int(tail_delta),
+            "post_beat1_cum_delta": int(cum_post_delta),
+            "last_pkt_delta": int(delta_now),
             "fin_rst_seen": int(combined_fin),
             "finished_early": int(prev_meta.get("finished_early", 0)),
             "last_ts": now_ts,
@@ -1890,8 +2085,9 @@ class MultiTierEcmpController(app_manager.RyuApp):
             promoted = self._try_promote_gated_candidate(
                 f_key,
                 total_bytes=new_tot,
-                delta_bytes=delta_now,
+                delta_bytes=gate_delta,
                 fin_rst_seen=combined_fin,
+                active_delta=delta_now,
             )
             if promoted or combined_fin or (f_key in self.gated_steered_flows):
                 self._promote_tap_cut_through_once(
@@ -1966,7 +2162,7 @@ class MultiTierEcmpController(app_manager.RyuApp):
         else:
             if len(self.tcp_tap_cut_deadlines) > 10000:
                 self.tcp_tap_cut_deadlines.clear()
-            cut_dl = now_ts + float(getattr(self, "tap_candidate_cut_timeout_sec", 0.060))
+            cut_dl = now_ts + float(getattr(self, "tap_candidate_cut_timeout_sec", 0.040))
             self.tcp_tap_cut_deadlines[(dpid, biflow_sig)] = (
                 cut_dl, f_key, datapath, src_ip, dst_ip, src_port, dst_port, proto
             )
@@ -2102,8 +2298,12 @@ class MultiTierEcmpController(app_manager.RyuApp):
         prev_tot = int(self.flow_total_bytes.get(f_key, 0))
         self.flow_total_bytes[f_key] = max(prev_tot, int(tot_16ms))
         fin_rst_flag = bool(rec.get("fin_rst_seen", 0) or tail_finished_flag)
+        prev_meta_t = self.flow_gate_meta.get(f_key, {})
+        cum_prev = int(prev_meta_t.get("post_beat1_cum_delta", 0) or 0)
         self.flow_gate_meta[f_key] = {
-            "delta_bytes": int(delta_bytes_tail),
+            "delta_bytes": max(int(delta_bytes_tail), cum_prev),
+            "tail_delta_bytes": int(delta_bytes_tail),
+            "post_beat1_cum_delta": cum_prev,
             "fin_rst_seen": int(fin_rst_flag),
             "finished_early": int(tail_finished_flag),
             "last_ts": now_ts,
@@ -2537,6 +2737,7 @@ class MultiTierEcmpController(app_manager.RyuApp):
         Đầu vào   : Không có (sử dụng trạng thái self.ipc_running và self.telemetry_queue).
         Đầu ra    : None.
         """
+        ipc_port_eff = int(os.environ.get("SDN_TELEMETRY_IPC_PORT", IPC_BIND_PORT))
         # Ưu tiên 1: Sử dụng ZeroMQ PUSH (pyzmq) tốc độ cao cho Management Plane
         if zmq is not None:
             ctx = zmq.Context()
@@ -2544,7 +2745,7 @@ class MultiTierEcmpController(app_manager.RyuApp):
             push_sock.setsockopt(zmq.SNDHWM, TELEMETRY_QUEUE_MAXSIZE)
             push_sock.setsockopt(zmq.SNDTIMEO, 0)
             push_sock.setsockopt(zmq.LINGER, 0)
-            zmq_endpoint = f"tcp://{IPC_BIND_HOST}:{IPC_BIND_PORT}"
+            zmq_endpoint = f"tcp://{IPC_BIND_HOST}:{ipc_port_eff}"
             try:
                 push_sock.bind(zmq_endpoint)
                 self.logger.info(
@@ -3092,9 +3293,291 @@ class MultiTierEcmpController(app_manager.RyuApp):
             except Exception:
                 pass
 
+    def send_flowmods_atomic_bundle(self, datapath, msgs):
+        """
+        TTS #8: Gửi danh sách bản tin FlowMod/GroupMod theo OpenFlow 1.4 Atomic Bundle
+        (OFPBF_ATOMIC | OFPBF_ORDERED) khi có >= 2 lệnh trên cùng switch và switch đàm phán OF1.4;
+        nếu chỉ 1 lệnh hoặc switch OF1.3 thì gửi trực tiếp dạng pipelined không overhead.
+        Trả về: ("of14_bundle" | "of13_direct" | "empty", bundle_id_or_None).
+        """
+        if not datapath or not msgs:
+            return "empty", None
+        if len(msgs) == 1:
+            datapath.send_msg(msgs[0])
+            return "of13_direct", None
+
+        parser = datapath.ofproto_parser
+        ofproto = datapath.ofproto
+        can_bundle = (
+            bool(getattr(self, "of14_bundles_enabled", False))
+            and int(getattr(ofproto, "OFP_VERSION", 0)) >= 0x05
+            and hasattr(parser, "OFPBundleCtrlMsg")
+            and hasattr(parser, "OFPBundleAddMsg")
+        )
+        if not can_bundle:
+            for m in msgs:
+                datapath.send_msg(m)
+            return "of13_direct", None
+
+        bid = int(getattr(self, "_bundle_id_counter", 1))
+        self._bundle_id_counter = (bid % 0xFFFFFFFE) + 1
+        b_flags = getattr(ofproto, "OFPBF_ATOMIC", 1) | getattr(ofproto, "OFPBF_ORDERED", 2)
+        try:
+            open_req = parser.OFPBundleCtrlMsg(
+                datapath, bid, getattr(ofproto, "OFPBCT_OPEN_REQUEST", 0), b_flags, []
+            )
+            datapath.send_msg(open_req)
+            for m in msgs:
+                add_req = parser.OFPBundleAddMsg(datapath, bid, b_flags, m, [])
+                datapath.send_msg(add_req)
+            commit_req = parser.OFPBundleCtrlMsg(
+                datapath, bid, getattr(ofproto, "OFPBCT_COMMIT_REQUEST", 4), b_flags, []
+            )
+            datapath.send_msg(commit_req)
+            return "of14_bundle", bid
+        except Exception:
+            for m in msgs:
+                datapath.send_msg(m)
+            return "of13_direct", None
+
+    def _encode_fabric_vid(self, dst_rack_id, core_plane_idx=0, dst_agg_slot=0, egress_to_proxy=True):
+        """Mã hóa 12-bit Fabric VLAN Path-ID (0xC00..0xFFF) khớp nfv_proxy.flowcell_protocol."""
+        r = int(dst_rack_id) & 0x1F
+        a = int(dst_agg_slot) & 0x03
+        c = int(core_plane_idx) & 0x03
+        p = 1 if egress_to_proxy else 0
+        return 0xC00 | (p << 9) | (c << 7) | (a << 5) | r
+
+    def _sync_proxy_host_ports(self):
+        """TTS #6: Nạp bảng tĩnh dst_ip -> (dpid, host_port) xuống nfv_proxy (:6656) cho Egress Make-Before-Break 0ms."""
+        sock = getattr(self, "_proxy_ctrl_sock", None)
+        if not sock or not getattr(self, "host_db", None):
+            return
+        hosts_map = {}
+        for ip, info in self.host_db.items():
+            if isinstance(info, dict) and int(info.get("dpid", 0) or 0) > 0 and int(info.get("port", 0) or 0) > 0:
+                hosts_map[str(ip)] = {"dpid": int(info["dpid"]), "port": int(info["port"])}
+        if not hosts_map:
+            return
+        payload = {"cmd": "SYNC_HOST_PORTS", "hosts": hosts_map, "allow_fallback": True, "timestamp": time.time()}
+        try:
+            sock.sendto(json.dumps(payload).encode("utf-8"), (self.proxy_control_host, self.proxy_control_port))
+        except Exception:
+            pass
+
+    def _compute_branch_fabric_vids(self, src_dpid, dst_dpid, explicit_paths=None, uplink_ports=None):
+        """
+        TTS #6: Tính ánh xạ uplink_port -> Fabric VLAN Path-ID (0xC00..0xFFF) từ explicit_paths
+        để Ingress Proxy gắn thẻ cho Flowcell bay xuyên Agg/Core/Egress với 0 Mid-Hop FlowMod.
+        """
+        is_extra_dc = (int(dst_dpid) >= 33 or int(dst_dpid) <= 0)
+        dst_rack_id = 0 if is_extra_dc else int(dst_dpid)
+        egress_to_proxy = (not is_extra_dc)
+        branch_vids = {}
+
+        if explicit_paths:
+            for ep in explicit_paths:
+                if not isinstance(ep, dict):
+                    continue
+                nbr_name = ep.get("uplink_neighbor")
+                u_port = self._resolve_port_for_neighbor(src_dpid, nbr_name)
+                if u_port <= 0:
+                    continue
+                hops = ep.get("hops") or []
+                core_idx = 0
+                dst_agg_slot = 0
+                for h_sw in hops:
+                    hs = str(h_sw)
+                    if hs.startswith("c") and hs[1:].isdigit():
+                        core_idx = max(0, int(hs[1:]) - 1)
+                # Agg áp chót trước Access đích quyết định dst_agg_slot (0 cho ag1/ag3, 1 cho ag2/ag4)
+                if len(hops) >= 2:
+                    penult = str(hops[-2])
+                    if penult.startswith("ag") and penult[2:].isdigit():
+                        dst_agg_slot = (int(penult[2:]) - 1) % 2
+                branch_vids[str(u_port)] = self._encode_fabric_vid(
+                    dst_rack_id=dst_rack_id,
+                    core_plane_idx=core_idx,
+                    dst_agg_slot=dst_agg_slot,
+                    egress_to_proxy=egress_to_proxy,
+                )
+
+        if not branch_vids:
+            u_ports = uplink_ports or self._get_switch_uplink_ports(src_dpid)
+            for idx, u_p in enumerate(u_ports):
+                branch_vids[str(u_p)] = self._encode_fabric_vid(
+                    dst_rack_id=dst_rack_id,
+                    core_plane_idx=(idx % 2),
+                    dst_agg_slot=(idx % 2),
+                    egress_to_proxy=egress_to_proxy,
+                )
+        return branch_vids
+
+    def _install_static_fabric_vlan_rules(self, datapath, dpid):
+        """
+        TTS #6: Nạp bộ luật tĩnh Fabric VLAN Path-ID (0xC00..0xFFF) 1 lần trên Access/Agg/Core:
+        - Access Ingress (Pri 1015): in_port=proxy, vlan=0xC00/0xC00, vlan_pcp=u_port -> Output(u_port) (giữ thẻ!)
+        - Access Egress  (Pri 960):  in_port=u_port, vlan=0xE00/0xE00 (P=1) -> PopVlan -> Output(proxy-int)
+        - Access Egress  (Pri 955):  in_port=u_port, vlan=0xC00/0xE00 (P=0) -> PopVlan -> GotoTable(1)
+        - Agg (Pri 900 > Pri 850):   xuống rack nội cụm (R) ưu tiên hơn lên Core (C) -> 100% Valley-Free
+        - Core (Pri 900 inet, Pri 880 OFPGT_FF xuống đúng Agg đích (R, A) có failover 0ms).
+        """
+        if not datapath or not getattr(self, "fabric_vlan_path_id_enabled", False):
+            return 0
+        parser = datapath.ofproto_parser
+        ofproto = datapath.ofproto
+        vid_present = getattr(ofproto, "OFPVID_PRESENT", 0x1000)
+        dpid_i = int(dpid)
+        installed = 0
+
+        # 1. Access Switches (DPID 1..NUM_ACCESS)
+        if 1 <= dpid_i <= int(getattr(self, "num_access", DEFAULT_NUM_ACCESS)):
+            proxy_port = self._get_proxy_port(dpid_i)
+            u_ports = self._get_switch_uplink_ports(dpid_i)
+            if proxy_port:
+                for u_p in u_ports:
+                    m_ing = parser.OFPMatch(
+                        in_port=int(proxy_port),
+                        vlan_vid=(vid_present | 0xC00, vid_present | 0xC00),
+                        vlan_pcp=(int(u_p) & 0x07),
+                    )
+                    self.add_flow(datapath, priority=1015, match=m_ing, actions=[parser.OFPActionOutput(int(u_p))], table_id=0)
+                    installed += 1
+                for u_p in u_ports:
+                    # P = 1 -> PopVlan -> dst proxy-int (vượt lọc vlan >= 1000 trong proxy_daemon!)
+                    m_eg1 = parser.OFPMatch(
+                        in_port=int(u_p),
+                        vlan_vid=(vid_present | 0xE00, vid_present | 0xE00),
+                    )
+                    self.add_flow(
+                        datapath,
+                        priority=960,
+                        match=m_eg1,
+                        actions=[parser.OFPActionPopVlan(), parser.OFPActionOutput(int(proxy_port))],
+                        table_id=0,
+                    )
+                    installed += 1
+                    # P = 0 -> PopVlan -> GotoTable(1) (Extra-DC Reverse đơn đường)
+                    m_eg0 = parser.OFPMatch(
+                        in_port=int(u_p),
+                        vlan_vid=(vid_present | 0xC00, vid_present | 0xE00),
+                    )
+                    inst_eg0 = [
+                        parser.OFPInstructionActions(ofproto.OFPIT_APPLY_ACTIONS, [parser.OFPActionPopVlan()]),
+                        parser.OFPInstructionGotoTable(1),
+                    ]
+                    self.add_flow(datapath, priority=955, match=m_eg0, actions=[], instructions=inst_eg0, table_id=0)
+                    installed += 1
+            # Carbon P0-2: Chỉ đánh dấu đã cài khi thực sự có proxy_port & u_ports (installed > 0), tránh boot-race blackhole!
+            if installed > 0 and proxy_port and u_ports:
+                self._installed_fabric_vlan_dpids.add(dpid_i)
+            return installed
+
+        # 2. Aggregation Switches (DPID 17..20)
+        if 17 <= dpid_i <= 32:
+            if self.topo_graph.has_node(dpid_i):
+                for nbr in self.topo_graph.neighbors(dpid_i):
+                    edge = self.topo_graph.get_edge_data(dpid_i, nbr) or {}
+                    p_no = int(edge.get("port", 0) or 0)
+                    if p_no <= 0:
+                        continue
+                    nbr_i = int(nbr)
+                    if 1 <= nbr_i <= int(getattr(self, "num_access", DEFAULT_NUM_ACCESS)):
+                        # Xuống Access rack nội cụm (Pri 900 > Pri 850 -> Valley-Free)
+                        m_dn = parser.OFPMatch(
+                            vlan_vid=(vid_present | 0xC00 | (nbr_i & 0x1F), vid_present | 0xC1F)
+                        )
+                        self.add_flow(datapath, priority=900, match=m_dn, actions=[parser.OFPActionOutput(p_no)], table_id=0)
+                        installed += 1
+                    elif nbr_i >= 33:
+                        # Lên Core plane C = nbr_i - 33 (Pri 850)
+                        c_idx = (nbr_i - 33) & 0x03
+                        m_up = parser.OFPMatch(
+                            vlan_vid=(vid_present | 0xC00 | (c_idx << 7), vid_present | 0xD80)
+                        )
+                        self.add_flow(datapath, priority=850, match=m_up, actions=[parser.OFPActionOutput(p_no)], table_id=0)
+                        installed += 1
+            if installed > 0:
+                self._installed_fabric_vlan_dpids.add(dpid_i)
+            return installed
+
+        # 3. Core Switches (DPID 33, 34...)
+        if dpid_i >= 33:
+            # R = 0 (inet Extra-DC) -> PopVlan -> Output(inet_port=1)
+            inet_port = int(getattr(self, "inet_port", DEFAULT_INET_PORT))
+            m_inet = parser.OFPMatch(vlan_vid=(vid_present | 0xC00, vid_present | 0xC1F))
+            self.add_flow(
+                datapath,
+                priority=900,
+                match=m_inet,
+                actions=[parser.OFPActionPopVlan(), parser.OFPActionOutput(inet_port)],
+                table_id=0,
+            )
+            installed += 1
+
+            # Xuống đúng Agg đích theo (R, A) sử dụng OFPGT_FF Fast-Failover Group
+            n_acc = int(getattr(self, "num_access", DEFAULT_NUM_ACCESS))
+            for r_id in range(1, n_acc + 1):
+                # Tìm 2 Agg nối với rack r_id
+                cand_aggs = sorted(
+                    int(nb) for nb in (self.topo_graph.neighbors(r_id) if self.topo_graph.has_node(r_id) else [])
+                    if 17 <= int(nb) <= 32 and self.topo_graph.has_edge(dpid_i, nb)
+                )
+                if not cand_aggs:
+                    continue
+                for a_slot in range(min(2, len(cand_aggs))):
+                    primary_agg = cand_aggs[a_slot]
+                    backup_agg = cand_aggs[1 - a_slot] if len(cand_aggs) >= 2 else primary_agg
+                    p_pri = int((self.topo_graph.get_edge_data(dpid_i, primary_agg) or {}).get("port", 0) or 0)
+                    p_bak = int((self.topo_graph.get_edge_data(dpid_i, backup_agg) or {}).get("port", 0) or 0)
+                    if p_pri <= 0:
+                        continue
+                    gid = 5000 + r_id * 4 + a_slot
+                    buckets = [
+                        parser.OFPBucket(
+                            watch_port=p_pri,
+                            watch_group=ofproto.OFPG_ANY,
+                            actions=[parser.OFPActionOutput(p_pri)],
+                        )
+                    ]
+                    if p_bak > 0 and p_bak != p_pri:
+                        buckets.append(
+                            parser.OFPBucket(
+                                watch_port=p_bak,
+                                watch_group=ofproto.OFPG_ANY,
+                                actions=[parser.OFPActionOutput(p_bak)],
+                            )
+                        )
+                    ff_key = (dpid_i, r_id, a_slot)
+                    g_cmd = ofproto.OFPGC_MODIFY if ff_key in self._fabric_ff_groups else ofproto.OFPGC_ADD
+                    try:
+                        req_g = parser.OFPGroupMod(datapath, g_cmd, ofproto.OFPGT_FF, gid, buckets)
+                        datapath.send_msg(req_g)
+                        self._fabric_ff_groups[ff_key] = gid
+                        m_ra = parser.OFPMatch(
+                            vlan_vid=(vid_present | 0xC00 | (a_slot << 5) | (r_id & 0x1F), vid_present | 0xC7F)
+                        )
+                        self.add_flow(
+                            datapath, priority=880, match=m_ra, actions=[parser.OFPActionGroup(group_id=gid)], table_id=0
+                        )
+                        installed += 1
+                    except Exception:
+                        # Fallback trực tiếp output primary port nếu mock parser không hỗ trợ OFPGT_FF
+                        m_ra = parser.OFPMatch(
+                            vlan_vid=(vid_present | 0xC00 | (a_slot << 5) | (r_id & 0x1F), vid_present | 0xC7F)
+                        )
+                        self.add_flow(
+                            datapath, priority=880, match=m_ra, actions=[parser.OFPActionOutput(p_pri)], table_id=0
+                        )
+                        installed += 1
+            if installed > 0:
+                self._installed_fabric_vlan_dpids.add(dpid_i)
+        return installed
+
     def _push_proxy_flow_rule(
         self, src_dpid, dst_dpid, src_ip, dst_ip, src_port, dst_port, proto,
-        path_weights=None, selected_uplink_port=0, dst_host_port=0, explicit_paths=None
+        path_weights=None, selected_uplink_port=0, dst_host_port=0, explicit_paths=None,
+        branch_vids=None
     ):
         """Gửi bản tin UDP JSON cập nhật trọng số phân rải GAT+PPO cho tiến trình nfv_proxy (khớp đúng neighbor port)."""
         if not self._proxy_ctrl_sock:
@@ -3145,6 +3628,8 @@ class MultiTierEcmpController(app_manager.RyuApp):
             "dst_host_port": int(dst_host_port),
             "timestamp": time.time(),
         }
+        if branch_vids:
+            payload["branch_vids"] = branch_vids
         try:
             self._proxy_ctrl_sock.sendto(
                 json.dumps(payload).encode("utf-8"),
@@ -3198,7 +3683,13 @@ class MultiTierEcmpController(app_manager.RyuApp):
         dst_host_info = self.host_db.get(dst_ip, {})
         dst_dpid = int(dst_host_info.get("dpid", 0))
         dst_host_port = int(dst_host_info.get("port", 0))
-        src_host_port = src_host_info.get("port") if int(src_host_info.get("dpid", 0)) == int(src_dpid) else None
+        src_ports_by_dpid = src_host_info.get("ports_by_dpid") or {}
+        if int(src_dpid) in src_ports_by_dpid:
+            src_host_port = src_ports_by_dpid[int(src_dpid)]
+        elif int(src_host_info.get("dpid", 0)) == int(src_dpid):
+            src_host_port = src_host_info.get("port")
+        else:
+            src_host_port = None
 
         # Lưu lượng Intra-Rack (cùng Access Switch) đi 1 hop trực tiếp, không đẩy ra proxy/uplink
         # Trả False để không gửi OFPBarrierRequest giả và không ghi dòng rác vào time_to_steer_11_stages.csv
@@ -3226,6 +3717,17 @@ class MultiTierEcmpController(app_manager.RyuApp):
             if dst_dp and dst_proxy_port and dst_host_port > 0:
                 self._ensure_proxy_split_rules(dst_dp, dst_dpid)
 
+            use_fabric_vlan = bool(getattr(self, "fabric_vlan_path_id_enabled", False))
+            branch_vids = None
+            if use_fabric_vlan:
+                if src_dpid not in getattr(self, "_installed_fabric_vlan_dpids", set()):
+                    self._install_static_fabric_vlan_rules(datapath, src_dpid)
+                if dst_dp and dst_dpid not in getattr(self, "_installed_fabric_vlan_dpids", set()):
+                    self._install_static_fabric_vlan_rules(dst_dp, dst_dpid)
+                branch_vids = self._compute_branch_fabric_vids(
+                    src_dpid=src_dpid, dst_dpid=dst_dpid, explicit_paths=explicit_paths
+                )
+
             # [MAKE-BEFORE-BREAK - P0.2.2]
             # Bước 1: Đẩy trọng số phân tải & vai trò INGRESS/EGRESS cho daemon nfv_proxy (:6656) TRƯỚC TIÊN
             self._push_proxy_flow_rule(
@@ -3240,39 +3742,42 @@ class MultiTierEcmpController(app_manager.RyuApp):
                 selected_uplink_port=selected_uplink_port,
                 dst_host_port=dst_host_port,
                 explicit_paths=explicit_paths,
+                branch_vids=branch_vids,
             )
 
-            # Bước 2: Cài đặt Egress Rule (Priority 950, cookie=0x950) trên dst_dpid đón gói từ Uplink -> dst proxy-int
-            if dst_dp and dst_proxy_port and dst_host_port > 0:
-                dst_parser = dst_dp.ofproto_parser
-                dst_ofproto = dst_dp.ofproto
-                for u_port in self._get_switch_uplink_ports(dst_dpid):
-                    m_eg_in = self._build_l4_match(
-                        dst_parser, proto, src_ip, dst_ip, src_port, dst_port, in_port=u_port
-                    )
-                    if m_eg_in:
-                        self.add_flow(
-                            dst_dp,
-                            priority=950,
-                            match=m_eg_in,
-                            actions=[dst_parser.OFPActionOutput(dst_proxy_port)],
-                            idle_timeout=idle_to,
-                            flags=dst_ofproto.OFPFF_SEND_FLOW_REM,
-                            table_id=0,
-                            cookie=0x950,
+            mid_rules = 0
+            if not use_fabric_vlan:
+                # Bước 2 (Legacy per-flow): Cài đặt Egress Rule (Priority 950, cookie=0x950) trên dst_dpid
+                if dst_dp and dst_proxy_port and dst_host_port > 0:
+                    dst_parser = dst_dp.ofproto_parser
+                    dst_ofproto = dst_dp.ofproto
+                    for u_port in self._get_switch_uplink_ports(dst_dpid):
+                        m_eg_in = self._build_l4_match(
+                            dst_parser, proto, src_ip, dst_ip, src_port, dst_port, in_port=u_port
                         )
+                        if m_eg_in:
+                            self.add_flow(
+                                dst_dp,
+                                priority=950,
+                                match=m_eg_in,
+                                actions=[dst_parser.OFPActionOutput(dst_proxy_port)],
+                                idle_timeout=idle_to,
+                                flags=dst_ofproto.OFPFF_SEND_FLOW_REM,
+                                table_id=0,
+                                cookie=0x950,
+                            )
 
-            # Bước 3: Cài đặt luật End-to-End tại các Switch trung gian (Aggregation & Core) nếu có explicit_paths
-            mid_rules = self._install_end_to_end_hop_rules(
-                explicit_paths=explicit_paths,
-                proto=proto,
-                src_ip=src_ip,
-                dst_ip=dst_ip,
-                src_port=src_port,
-                dst_port=dst_port,
-                idle_to=idle_to,
-                prio=prio,
-            )
+                # Bước 3 (Legacy per-flow): Cài đặt luật End-to-End tại các Switch trung gian (Aggregation & Core)
+                mid_rules = self._install_end_to_end_hop_rules(
+                    explicit_paths=explicit_paths,
+                    proto=proto,
+                    src_ip=src_ip,
+                    dst_ip=dst_ip,
+                    src_port=src_port,
+                    dst_port=dst_port,
+                    idle_to=idle_to,
+                    prio=prio,
+                )
 
             # Bước 4 (SAU CÙNG): Bật Ingress Rule (Priority 1000, cookie=0x1000) dẫn lưu lượng host vào proxy-int
             self.add_flow(
@@ -3295,10 +3800,11 @@ class MultiTierEcmpController(app_manager.RyuApp):
                 proto=proto,
                 idle_to=idle_to,
             )
-            self.logger.info(
+            log_st = self.logger.debug if getattr(self, "quiet_hotpath_logs", False) else self.logger.info
+            log_st(
                 f"[STEER-PROXY] Luồng Voi {src_ip}:{src_port} -> {dst_ip}:{dst_port} (DPID {src_dpid}->{dst_dpid}) "
-                f"đã bẻ lái an toàn (Make-Before-Break) qua proxy-int (in_port={src_host_port} -> Port {proxy_port}, "
-                f"mid_e2e_rules={mid_rules}, weights={path_weights})."
+                f"đã bẻ lái an toàn (Make-Before-Break, fabric_vlan={use_fabric_vlan}) qua proxy-int "
+                f"(in_port={src_host_port} -> Port {proxy_port}, mid_e2e_rules={mid_rules}, weights={path_weights})."
             )
             return True
 
@@ -3408,9 +3914,11 @@ class MultiTierEcmpController(app_manager.RyuApp):
             barrier_req = parser.OFPBarrierRequest(datapath)
             datapath.set_xid(barrier_req)
             barrier_xid = barrier_req.xid
+            t10b_barrier_sent = time.time()
             ctx_copy = dict(steer_ctx)
             ts_env = dict(ctx_copy.get("timestamps_envelope") or {})
             ts_env["t10_flowmod_sent"] = t10_flowmod_sent
+            ts_env["t10b_barrier_sent"] = t10b_barrier_sent
             ctx_copy["timestamps_envelope"] = ts_env
             self.pending_steer_barriers[(eff_src_dpid, barrier_xid)] = ctx_copy
             datapath.send_msg(barrier_req)
@@ -3439,6 +3947,7 @@ class MultiTierEcmpController(app_manager.RyuApp):
         t5 = float(env.get("t5_mp_ipc_recv") or t4)
         t6 = float(env.get("t6_mp_zmq_send") or t5)
         t10 = float(env.get("t10_flowmod_sent") or t11_barrier_ack)
+        t10b = float(env.get("t10b_barrier_sent") or t10)
         t11 = t11_barrier_ack
 
         dt_cls = float(sw.get("dt_cls", 0.0))
@@ -3465,6 +3974,17 @@ class MultiTierEcmpController(app_manager.RyuApp):
             t8 = t7 + dt_cls
             t9 = t8 + dt_gat_ppo
 
+        t9b_eff = float(t9b_ryu) if (t9b_ryu is not None and float(t9b_ryu) >= t9) else min(max(t9, t10), t10)
+        stage10_ms = round(max(0.0, t10 - t9) * 1000.0, 4)
+        stage10a_ms = round(max(0.0, min(t9b_eff, t10) - t9) * 1000.0, 4)
+        stage10b_ms = round(max(0.0, stage10_ms - stage10a_ms), 4)
+        stage11_ms = round(max(0.0, t11 - t10) * 1000.0, 4)
+        stage11a_ms = round(max(0.0, min(t10b, t11) - t10) * 1000.0, 4)
+        stage11b_ms = round(max(0.0, stage11_ms - stage11a_ms), 4)
+        active_tts_ms = round(max(0.0, t11 - t2) * 1000.0, 4)
+        is_catchup = (abs(t1 - t0) < 1e-6 and abs(t3 - t0) < 1e-6 and abs(t5 - t0) < 1e-6)
+        steer_source = str(steer_ctx.get("steer_source") or ("catchup_500ms" if is_catchup else "early"))
+
         tts_record = {
             "type": "TIME_TO_STEER_COMPLETED",
             "flow_instance_id": steer_ctx.get("flow_instance_id", "unknown"),
@@ -3487,9 +4007,15 @@ class MultiTierEcmpController(app_manager.RyuApp):
             "stage7_ms": round(max(0.0, t7 - t6) * 1000.0, 4),
             "stage8_ms": round(dt_cls * 1000.0, 4),
             "stage9_ms": round(dt_gat_ppo * 1000.0, 4),
-            "stage10_ms": round(max(0.0, t10 - t9) * 1000.0, 4),
-            "stage11_ms": round(max(0.0, t11 - t10) * 1000.0, 4),
+            "stage10_ms": stage10_ms,
+            "stage11_ms": stage11_ms,
             "total_tts_ms": round(max(0.0, t11 - t0) * 1000.0, 4),
+            "active_tts_ms": active_tts_ms,
+            "stage10a_ipc_ms": stage10a_ms,
+            "stage10b_gate_wait_ms": stage10b_ms,
+            "stage11a_flowmod_build_ms": stage11a_ms,
+            "stage11b_barrier_rtt_ms": stage11b_ms,
+            "steer_source": steer_source,
             "timestamp": t11,
         }
         try:
@@ -3502,7 +4028,7 @@ class MultiTierEcmpController(app_manager.RyuApp):
         f_key = (dpid, src_ip, dst_ip, src_port, dst_port, proto)
         return int(self.flow_total_bytes.get(f_key, 0))
 
-    def _try_promote_gated_candidate(self, flow_key, total_bytes, delta_bytes=None, fin_rst_seen=False):
+    def _try_promote_gated_candidate(self, flow_key, total_bytes, delta_bytes=None, fin_rst_seen=False, active_delta=None):
         """
         Kiểm tra hợp nhất Stage 2 Gate:
         Chỉ chuyển hướng khi luồng nằm trong elephant_candidates, tổng byte >= ngưỡng Gate (32KB),
@@ -3522,29 +4048,47 @@ class MultiTierEcmpController(app_manager.RyuApp):
             return False
 
         gate_thresh = int(getattr(self, "gated_byte_threshold", 32768))
+        # TTS #4: Confidence-Adaptive Byte-Gate (Precision OOF 99.50% tại P >= 0.85 trên LightGBM 13f)
+        if (
+            getattr(self, "adaptive_gate_enabled", False)
+            and float(cand.get("elephant_prob", 0.0) or 0.0) >= float(getattr(self, "adaptive_gate_high_prob", 0.85))
+            and not fin_rst_seen
+        ):
+            min_d = int(getattr(self, "adaptive_gate_min_delta_bytes", 8192))
+            if delta_bytes is None or int(delta_bytes) >= min_d or int(total_bytes) >= gate_thresh:
+                gate_thresh = min(gate_thresh, int(getattr(self, "adaptive_gate_low_byte_threshold", 16384)))
+
         if int(total_bytes) < gate_thresh:
             return False
         # Giữ chặn active delta cho vùng 32-48KB (chống Ghost Rules), nhưng cho phép thăng cấp
         # nếu đã >= 48KB và chưa FIN/RST (tránh bỏ sót luồng 64-120KB khi bộ đếm OVS trễ 1 nhịp)
         strong_gate_thresh = max(gate_thresh + 16384, 49152)
+        eff_active_delta = delta_bytes if active_delta is None else active_delta
         if (
             getattr(self, "gated_require_active_delta", True)
             and int(total_bytes) < strong_gate_thresh
-            and delta_bytes is not None
-            and int(delta_bytes) <= 0
+            and eff_active_delta is not None
+            and int(eff_active_delta) <= 0
         ):
             return False
 
-        self.logger.info(
+        log_fn = self.logger.debug if getattr(self, "quiet_hotpath_logs", False) else self.logger.info
+        log_fn(
             f"[GATED-STAGE2] Luồng {cand['src_ip']}:{cand['src_port']} -> {cand['dst_ip']}:{cand['dst_port']} "
-            f"trên DPID={cand['src_dpid']} đạt {total_bytes}B >= {gate_thresh}B (delta={delta_bytes}). "
+            f"trên DPID={cand['src_dpid']} đạt {total_bytes}B >= {gate_thresh}B (delta={delta_bytes}, p={cand.get('elephant_prob', 0.0):.3f}). "
             f"Kích hoạt FlowMod Priority {self.gated_flowmod_priority}!"
         )
         self.gated_steered_flows.add(flow_key)
         self.elephant_candidates.pop(flow_key, None)
-        if proto in (inet.IPPROTO_TCP, inet.IPPROTO_UDP):
+        # TTS #5: Tránh gửi 2x OFPFC_MODIFY_STRICT Cut-Through ngay trước Priority 1000 + Barrier trên cùng dpid
+        defer_cut = bool(getattr(self, "defer_cut_through_after_steer", False))
+        if proto in (inet.IPPROTO_TCP, inet.IPPROTO_UDP) and not defer_cut:
             self._promote_tap_cut_through_once(self.datapaths.get(dpid), dpid, sig, s_ip, d_ip, s_pt, d_pt, proto)
-        return self.execute_steer_with_barrier(cand)
+        res = self.execute_steer_with_barrier(cand)
+        if proto in (inet.IPPROTO_TCP, inet.IPPROTO_UDP) and defer_cut:
+            # Priority 1000 đã ghi đè chiều forward trên Table 0; chỉ đánh dấu cắt Tap nhẹ cho chiều ngược sau Barrier
+            self._promote_tap_cut_through_once(self.datapaths.get(dpid), dpid, sig, s_ip, d_ip, s_pt, d_pt, proto)
+        return res
 
     def _candidate_gate_poller_loop(self):
         """
@@ -3601,6 +4145,40 @@ class MultiTierEcmpController(app_manager.RyuApp):
         return self._promote_tap_cut_through_once(
             self.datapaths.get(src_dpid), src_dpid, sig, src_ip, dst_ip, src_port, dst_port, proto
         )
+
+    def apply_cross_shard_sync_event(self, evt):
+        """
+        TTS #12a: Đồng bộ sự kiện PORT_STATUS_EVENT / HOST_LEARNED giữa 3 Sharded Controllers
+        (qua Cross-Shard ZMQ PUB/SUB :6657) để mọi Shard giữ topo_graph & host_db nhất quán < 0.5 ms.
+        """
+        if not isinstance(evt, dict):
+            return False
+        etype = evt.get("type")
+        if etype == "PORT_STATUS_EVENT":
+            dpid_ev = int(evt.get("dpid", 0) or 0)
+            port_no = int(evt.get("port_no", 0) or 0)
+            is_up = bool(evt.get("is_up", True))
+            if dpid_ev > 0 and port_no > 0 and self.topo_graph.has_node(dpid_ev):
+                changed = False
+                for nbr in list(self.topo_graph.neighbors(dpid_ev)):
+                    ed = self.topo_graph.get_edge_data(dpid_ev, nbr) or {}
+                    if int(ed.get("port", 0) or 0) == port_no:
+                        if not is_up:
+                            self.topo_graph.remove_edge(dpid_ev, nbr)
+                            changed = True
+                if changed:
+                    self.next_hop_cache.clear()
+                return changed
+            return False
+        if etype == "HOST_LEARNED":
+            ip = evt.get("ip")
+            mac = evt.get("mac")
+            h_dpid = int(evt.get("dpid", 0) or 0)
+            h_port = int(evt.get("port", 0) or 0)
+            if ip and h_dpid > 0 and h_port > 0:
+                self.host_db[str(ip)] = {"mac": mac or "00:00:00:00:00:00", "dpid": h_dpid, "port": h_port}
+                return True
+        return False
 
     def _dispatch_steer_ipc_msg(self, msg):
         """Bộ điều phối thống nhất các bản tin điều khiển gửi từ Management Plane xuống cổng 6655."""
@@ -3659,6 +4237,8 @@ class MultiTierEcmpController(app_manager.RyuApp):
             "dst_port": dst_port,
             "proto": proto,
             "steer_direction": str(ai_dec.get("steer_direction", "forward")),
+            "elephant_prob": float(ai_dec.get("elephant_prob", 0.0) or 0.0),
+            "steer_source": str(steer_msg.get("steer_source") or "early"),
             "selected_uplink_port": uplink_port,
             "path_weights": ai_dec.get("path_weights") or {},
             "explicit_paths": ai_dec.get("explicit_paths") or [],
@@ -3677,9 +4257,10 @@ class MultiTierEcmpController(app_manager.RyuApp):
             if isinstance(dl_map, dict):
                 sig_cand = tuple(sorted([(src_ip, src_port), (dst_ip, dst_port)])) + (proto,)
                 dl_map.pop((src_dpid, sig_cand), None)
-            self.logger.info(
+            log_s1 = self.logger.debug if getattr(self, "quiet_hotpath_logs", False) else self.logger.info
+            log_s1(
                 f"[GATED-STAGE1] Gắn cờ Elephant Candidate cho {src_ip}:{src_port} -> {dst_ip}:{dst_port} "
-                f"trên DPID={src_dpid}->{dst_dpid} (dir={steer_ctx['steer_direction']}, chờ Gate {self.gated_byte_threshold}B)."
+                f"trên DPID={src_dpid}->{dst_dpid} (dir={steer_ctx['steer_direction']}, p={steer_ctx['elephant_prob']:.3f}, chờ Gate {self.gated_byte_threshold}B)."
             )
 
             current_bytes = self._get_flow_current_bytes(src_dpid, src_ip, dst_ip, src_port, dst_port, proto)
@@ -3708,33 +4289,54 @@ class MultiTierEcmpController(app_manager.RyuApp):
         Đầu vào   : Không có.
         Đầu ra    : None.
         """
-        if zmq is not None:
-            ctx = zmq.Context()
-            pull_sock = ctx.socket(zmq.PULL)
-            pull_sock.setsockopt(zmq.RCVHWM, 10000)
-            pull_sock.setsockopt(zmq.RCVTIMEO, 0)
-            pull_sock.setsockopt(zmq.LINGER, 0)
+        zmq_mod = zmq_green if (getattr(self, "event_driven_zmq_green", False) and zmq_green is not None) else zmq
+        if zmq_mod is not None:
+            ctx = zmq_mod.Context()
+            pull_sock = ctx.socket(zmq_mod.PULL)
+            pull_sock.setsockopt(zmq_mod.RCVHWM, 10000)
+            use_green_ev = (zmq_mod is zmq_green)
+            pull_sock.setsockopt(zmq_mod.RCVTIMEO, 50 if use_green_ev else 0)
+            pull_sock.setsockopt(zmq_mod.LINGER, 0)
             endpoint = f"tcp://{self.steer_ipc_host}:{self.steer_ipc_port}"
             try:
                 pull_sock.bind(endpoint)
-                self.logger.info(f"[+] ZeroMQ Fast Steer PULL Receiver đã lắng nghe trên {endpoint}")
+                self.logger.info(
+                    f"[+] ZeroMQ Fast Steer PULL Receiver ({'zmq.green event-driven' if use_green_ev else 'noblock'}) đã lắng nghe trên {endpoint}"
+                )
             except Exception as e:
                 self.logger.warning(f"[!] Không thể mở cổng ZeroMQ Steer {endpoint}: {e}")
                 return
 
             while self.ipc_running:
-                drained = 0
-                while drained < 64:
+                batch_msgs = []
+                if use_green_ev:
                     try:
-                        # PHẢI dùng NOBLOCK + hub.sleep() dưới Eventlet của Ryu để không chặn luồng OpenFlow/ARP!
-                        msg = pull_sock.recv_json(flags=zmq.NOBLOCK)
-                        self._dispatch_steer_ipc_msg(msg)
-                        drained += 1
-                    except zmq.Again:
-                        break
+                        first_m = pull_sock.recv_json()
+                        if isinstance(first_m, dict):
+                            batch_msgs.append(first_m)
+                    except Exception:
+                        continue
+                while len(batch_msgs) < 64:
+                    try:
+                        msg = pull_sock.recv_json(flags=zmq_mod.NOBLOCK)
+                        if isinstance(msg, dict):
+                            batch_msgs.append(msg)
                     except Exception:
                         break
-                hub.sleep(0.002 if drained == 0 else 0)
+
+                if batch_msgs:
+                    # TTS #3: Hàng đợi 2 mức ưu tiên — luôn xử lý STEER_DECISION_REP trước FLOW_CUT_THROUGH / WCMP
+                    if getattr(self, "steer_priority_queue", True) and len(batch_msgs) > 1:
+                        hi_msgs = [m for m in batch_msgs if m.get("msg_type") not in ("FLOW_CUT_THROUGH", "WCMP_WEIGHTS_UPDATE")]
+                        lo_msgs = [m for m in batch_msgs if m.get("msg_type") in ("FLOW_CUT_THROUGH", "WCMP_WEIGHTS_UPDATE")]
+                        ordered = hi_msgs + lo_msgs
+                    else:
+                        ordered = batch_msgs
+                    for m in ordered:
+                        self._dispatch_steer_ipc_msg(m)
+                    hub.sleep(0)
+                elif not use_green_ev:
+                    hub.sleep(0.0005 if getattr(self, "event_driven_zmq_green", False) else 0.002)
             return
 
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

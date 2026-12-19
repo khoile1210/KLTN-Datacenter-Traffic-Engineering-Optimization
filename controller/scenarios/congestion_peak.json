@@ -1,0 +1,28 @@
+{
+  "scenario_name": "congestion_peak",
+  "description": "Môi trường nghẽn giờ cao điểm có kiểm soát (util ~35-70%, an toàn CPU Containernet/dockerd, kích hoạt hàng đợi & RED/ECN K=30KB)",
+  "cpu_time_dilation": {
+    "arrival_scale_factor": 0.15
+  },
+  "bandwidth_scaling": {
+    "elephant_scale_factor": 76.0
+  },
+  "destination_locality": {
+    "clustered": {
+      "r_intra_rack": 0.06,
+      "r_intra_cluster": 0.513,
+      "r_intra_dc": 0.25,
+      "r_extra_dc": 0.177
+    }
+  },
+  "microburst_settings": {
+    "p_burst": 0.03,
+    "burst_cluster_flows": 4,
+    "burst_size_min_bytes": 36864,
+    "burst_size_max_bytes": 61440
+  },
+  "network_runtime": {
+    "max_active_flows": 96,
+    "client_timeout_sec": 30
+  }
+}

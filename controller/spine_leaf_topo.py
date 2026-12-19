@@ -145,7 +145,7 @@ INET_NODE = hosts_cfg.get("inet_node", {
 })
 INET_RES = INET_NODE.get("resources", HOST_RES)
 
-# 5. NFV Proxy settings
+# 5. NFV Proxy & TTS Optimization (#12 Sharding / TFO) settings
 proxy_cfg = cfg.get("nfv_proxy", {})
 ENABLE_PROXY_INT = proxy_cfg.get("enable", True)
 PROXY_PORT_NAME = proxy_cfg.get("port_name", "proxy-int")
@@ -153,6 +153,42 @@ PROXY_AUTO_START = bool(proxy_cfg.get("auto_start_daemon", True))
 PROXY_CTRL_PORT = int(proxy_cfg.get("control_udp_port", 6656))
 PROXY_SUBNET_PREFIX = proxy_cfg.get("subnet_prefix", "10.255.0.")
 PROXY_SUBNET_MASK = proxy_cfg.get("subnet_mask", "/24")
+
+tts_opt_cfg = cfg.get("tts_optimization", {}) if isinstance(cfg, dict) else {}
+sharding_cfg = tts_opt_cfg.get("sharding", {}) if isinstance(tts_opt_cfg, dict) else {}
+SHARDING_ENABLED = bool(sharding_cfg.get("enabled", False))
+SHARD_PORTS = list(sharding_cfg.get("ports", [6653, 6663, 6673]))
+TCP_FASTOPEN_ENABLED = bool(tts_opt_cfg.get("tcp_fastopen_enabled", False))
+
+
+def _apply_netns_sysctl(container_name: str, sysctl_kv_list: list):
+    """Áp dụng sysctl từ Root Host qua ip netns exec (an toàn khi /proc/sys trong Docker chỉ đọc)."""
+    try:
+        pid = subprocess.check_output(
+            ["docker", "inspect", "-f", "{{.State.Pid}}", f"mn.{container_name}"],
+            stderr=subprocess.DEVNULL,
+        ).decode().strip()
+        if pid.isdigit() and int(pid) > 0:
+            os.makedirs("/var/run/netns", exist_ok=True)
+            ns_name = f"mn_{container_name}_{pid}"
+            ns_link = f"/var/run/netns/{ns_name}"
+            if os.path.lexists(ns_link):
+                os.unlink(ns_link)
+            os.symlink(f"/proc/{pid}/ns/net", ns_link)
+            try:
+                subprocess.run(
+                    ["ip", "netns", "exec", ns_name, "sysctl", "-w", *sysctl_kv_list],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            finally:
+                if os.path.lexists(ns_link):
+                    os.unlink(ns_link)
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def build_docker_dcn():
@@ -184,13 +220,26 @@ def build_docker_dcn():
     info(f"    - Băng thông phân tầng: Host={BW_HOST_ACC}M | Agg-Access={BW_AGG_ACC}M | Core-Agg={BW_CORE_AGG}M | Inet={BW_CORE_INET}M\n")
     info("=" * 80 + "\n\n")
 
-    info(f"[*] Bước 1: Khởi tạo Ryu Remote Controller ({CONTROLLER_IP}:{CONTROLLER_PORT})...\n")
-    c0 = net.addController(
-        name="c0",
-        controller=RemoteController,
-        ip=CONTROLLER_IP,
-        port=CONTROLLER_PORT
-    )
+    shard_controllers = []
+    if SHARDING_ENABLED and len(SHARD_PORTS) >= 3:
+        info(f"[*] Bước 1: Khởi tạo 3 Sharded Ryu Controllers ({CONTROLLER_IP}:{SHARD_PORTS})...\n")
+        for s_idx, s_port in enumerate(SHARD_PORTS[:3]):
+            sc = net.addController(
+                name=f"c_s{s_idx}",
+                controller=RemoteController,
+                ip=CONTROLLER_IP,
+                port=int(s_port),
+            )
+            shard_controllers.append(sc)
+        c0 = shard_controllers[0]
+    else:
+        info(f"[*] Bước 1: Khởi tạo Ryu Remote Controller ({CONTROLLER_IP}:{CONTROLLER_PORT})...\n")
+        c0 = net.addController(
+            name="c0",
+            controller=RemoteController,
+            ip=CONTROLLER_IP,
+            port=CONTROLLER_PORT
+        )
 
     info("[*] Bước 2: Khởi tạo các Switch theo 3 phân tầng Spine-Leaf...\n")
     # Core Switches (c1, c2, ...)
@@ -284,9 +333,17 @@ def build_docker_dcn():
 
     info("[*] Bước 5: Khởi động mạng và các switch OVS...\n")
     net.build()
-    c0.start()
-    for sw in core_switches + agg_switches + access_switches:
-        sw.start([c0])
+    if SHARDING_ENABLED and len(shard_controllers) >= 3:
+        for sc in shard_controllers:
+            sc.start()
+        for sw in core_switches + agg_switches:
+            sw.start([shard_controllers[0]])
+        for idx_a, a_sw in enumerate(access_switches, 1):
+            a_sw.start([shard_controllers[1] if idx_a <= 4 else shard_controllers[2]])
+    else:
+        c0.start()
+        for sw in core_switches + agg_switches + access_switches:
+            sw.start([c0])
 
     # Thiết lập default route và cấu hình dual-homing (c1 + c2) cho container Internet
     inet_gw_dev = INET_NODE.get("default_gw_dev", "inet-eth0")
@@ -398,6 +455,19 @@ def build_docker_dcn():
                         f"|| tc qdisc add dev {intf.name} parent 10: handle 20: {red_params} 2>/dev/null "
                         f"|| tc qdisc add dev {intf.name} parent 5:1 handle 10: {red_params} 2>/dev/null || true"
                     )
+
+    # Bước 5.3 (TTS #12b): Bật TCP Fast Open đồng bộ cho tất cả Hosts + inet khi tcp_fastopen_enabled = true
+    if TCP_FASTOPEN_ENABLED:
+        info("[*] Bước 5.3: Bật TCP Fast Open (net.ipv4.tcp_fastopen=3) đồng bộ cho 32 Hosts + inet...\n")
+        tfo_kv = [
+            "net.ipv4.tcp_fastopen=3",
+            "net.ipv4.tcp_fastopen_blackhole_timeout_sec=0",
+        ]
+        for h_name, h_obj in hosts.items():
+            if not _apply_netns_sysctl(h_name, tfo_kv):
+                h_obj.cmd("sysctl -w " + " ".join(tfo_kv) + " >/dev/null 2>&1")
+        if not _apply_netns_sysctl(INET_NODE["name"], tfo_kv):
+            inet_host.cmd("sysctl -w " + " ".join(tfo_kv) + " >/dev/null 2>&1")
 
     info("[+] Đang đợi 2s để Ryu Controller quét cấu trúc liên kết qua LLDP...\n")
     time.sleep(2)

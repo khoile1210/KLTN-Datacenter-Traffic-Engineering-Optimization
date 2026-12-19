@@ -187,5 +187,70 @@
     ],
     "output_csv": "results/device_resource_utilization.csv",
     "note": "Cho phép đo đạc chính xác mức độ sử dụng tài nguyên (CPU %, RAM MB) của từng Switch và Host container."
+  },
+  "tts_optimization": {
+    "profile": "fast_openflow",
+    "fast_struct_parser": true,
+    "tap_snaplen_bytes": 74,
+    "quiet_hotpath_logs": true,
+    "disable_hotpath_rest_poll": true,
+    "rest_flow_stats_interval_sec": 3.0,
+    "buffered_tts_csv_writer": true,
+    "event_driven_zmq_green": true,
+    "steer_priority_queue": true,
+    "defer_cut_through_after_steer": true,
+    "tap_candidate_cut_timeout_sec": 0.040,
+    "adaptive_gate": {
+      "enabled": true,
+      "high_prob_threshold": 0.85,
+      "min_tail_delta_bytes": 8192,
+      "low_byte_threshold": 16384
+    },
+    "fabric_vlan_path_id_enabled": true,
+    "direct_dealer_router_enabled": true,
+    "graph_pub_port": 5556,
+    "proactive_pub_port": 5557,
+    "of14_bundles_enabled": true,
+    "ebpf_early_classifier": {
+      "enabled": false,
+      "beat1_window_ms": 10.0,
+      "beat2_window_ms": 10.0,
+      "shadow_mode": false,
+      "threshold_override": null,
+      "disable_veth_offloads": true
+    },
+    "proactive_weight_table": {
+      "enabled": false,
+      "refresh_ms": 100,
+      "shm_path": "/dev/shm/dcn_proactive_weights.json",
+      "online_ft_window_ms": 250,
+      "online_ft_max_pairs_per_pod": 2
+    },
+    "sharding": {
+      "enabled": false,
+      "num_shards": 3,
+      "ports": [6653, 6663, 6673],
+      "steer_ipc_ports": [6655, 6665, 6675],
+      "sync_bus_port": 6657
+    },
+    "tcp_fastopen_enabled": false,
+    "note": "Quản trị tập trung tối ưu Time-to-Steer 3 thế hệ (legacy_ovs | fast_openflow | ebpf_proactive) + opt-in #12. Cửa sổ eBPF mặc định 10ms+10ms=20ms chống Feature Drift #10A cho LightGBM 13f."
+  },
+  "fast_graph_telemetry": {
+    "enabled": true,
+    "use_netlink_qdisc": true,
+    "use_proc_net_dev": true,
+    "poll_interval_ms": 50,
+    "ryu_port_stats_interval_ms": 250,
+    "csv_flush_interval_ms": 500,
+    "ema_tau_attack_sec": 0.08,
+    "ema_tau_decay_sec": 0.14,
+    "ecn_drop_window_ms": 100,
+    "ecn_min_pkts_denom": 8,
+    "queue_peak_hold_decay": 0.50,
+    "pub_change_util_thresh": 0.04,
+    "pub_change_queue_thresh": 0.04,
+    "pub_heartbeat_ms": 100,
+    "note": "Tầng 1 Zero-Fork Kernel Telemetry (AF_NETLINK + /proc/net/dev) + chuẩn hóa bất biến theo dt. Đổi poll_interval_ms giữa 50 và 25 không cần sửa code; đặt enabled=false để rollback về 100ms cũ."
   }
 }

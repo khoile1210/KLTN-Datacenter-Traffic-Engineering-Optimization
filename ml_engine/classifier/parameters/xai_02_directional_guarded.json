@@ -1,6 +1,6 @@
 {
-  "parameter_set_id": "TIERED_3CLASS_XAI_DIRECTIONAL_GUARDED_15F",
-  "description": "XAI Profile 2: Directional-Guarded (15f) — Tự động sinh từ xai_feature_selection.py (2026-12-10_09-34-47)",
+  "parameter_set_id": "TIERED_3CLASS_XAI_DIRECTIONAL_GUARDED_14F",
+  "description": "XAI Profile 3: Directional-Guarded Clean (14f = 12f + Ratio + dmeansz)",
   "data_preprocessing": {
     "test_size": 0.2,
     "random_state": 42,

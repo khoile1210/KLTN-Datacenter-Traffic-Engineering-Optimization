@@ -1,7 +1,9 @@
 {
-  "generated_at": "2026-12-10_09-34-47",
+  "generated_at": "2026-12-17_00-55-00",
   "dataset": "c:\\Users\\USER\\Desktop\\SDN KLTN\\results\\2026-12-03_14-48\\early_8ms_labeled_dataset.csv",
   "tail_dur_audit_keep": false,
+  "tail_finished_early_dedup_removed": true,
+  "dedup_note": "Removed tail_finished_early (100.00% exact duplicate of fin_rst_seen across 38,895 train and 26,749 live flows; Gain=0.00% in LightGBM/XGBoost).",
   "directional_guards_added": [
     "Ratio",
     "dmeansz"
@@ -13,7 +15,6 @@
       "delta_bytes_tail",
       "tot_obs_pkts",
       "syn_ack_rtt_ms",
-      "tail_finished_early",
       "tail_byte_rate",
       "non_mss_data_pkts",
       "tail_vs_early_ratio",
@@ -22,13 +23,27 @@
       "pkt_rate",
       "Dload"
     ],
+    "xai_ratio_guarded": [
+      "fin_rst_seen",
+      "tot_obs_bytes",
+      "delta_bytes_tail",
+      "tot_obs_pkts",
+      "syn_ack_rtt_ms",
+      "tail_byte_rate",
+      "non_mss_data_pkts",
+      "tail_vs_early_ratio",
+      "smeansz",
+      "dur",
+      "pkt_rate",
+      "Dload",
+      "Ratio"
+    ],
     "xai_directional_guarded": [
       "fin_rst_seen",
       "tot_obs_bytes",
       "delta_bytes_tail",
       "tot_obs_pkts",
       "syn_ack_rtt_ms",
-      "tail_finished_early",
       "tail_byte_rate",
       "non_mss_data_pkts",
       "tail_vs_early_ratio",
@@ -45,7 +60,6 @@
       "delta_bytes_tail",
       "tot_obs_pkts",
       "syn_ack_rtt_ms",
-      "tail_finished_early",
       "tail_byte_rate",
       "non_mss_data_pkts",
       "tail_vs_early_ratio",
@@ -53,13 +67,12 @@
       "Ratio",
       "dmeansz"
     ],
-    "13f": [
+    "12f": [
       "fin_rst_seen",
       "tot_obs_bytes",
       "delta_bytes_tail",
       "tot_obs_pkts",
       "syn_ack_rtt_ms",
-      "tail_finished_early",
       "tail_byte_rate",
       "non_mss_data_pkts",
       "tail_vs_early_ratio",
@@ -68,13 +81,12 @@
       "pkt_rate",
       "Dload"
     ],
-    "14f": [
+    "13f": [
       "fin_rst_seen",
       "tot_obs_bytes",
       "delta_bytes_tail",
       "tot_obs_pkts",
       "syn_ack_rtt_ms",
-      "tail_finished_early",
       "tail_byte_rate",
       "non_mss_data_pkts",
       "tail_vs_early_ratio",
@@ -84,13 +96,12 @@
       "Dload",
       "Ratio"
     ],
-    "15f": [
+    "14f": [
       "fin_rst_seen",
       "tot_obs_bytes",
       "delta_bytes_tail",
       "tot_obs_pkts",
       "syn_ack_rtt_ms",
-      "tail_finished_early",
       "tail_byte_rate",
       "non_mss_data_pkts",
       "tail_vs_early_ratio",

@@ -71,6 +71,10 @@ class NfvProxyDaemon:
         self.flow_roles: Dict[Tuple[int, Tuple[str, str, int, int, int]], str] = {}
         self.flow_last_seen: Dict[Tuple[int, Tuple[str, str, int, int, int]], float] = {}
         self.egress_flow_iface: Dict[Tuple[str, str, int, int, int], str] = {}
+        # TTS #6/#11: Bảng tĩnh host -> (dpid, port) và bảng trọng số Proactive theo cặp (src_dpid, dst_dpid)
+        self.host_dpid_port_map: Dict[str, Tuple[int, int]] = {}
+        self.proactive_weight_table: Dict[Tuple[int, int], Dict] = {}
+        self.proactive_table_version: int = 0
         self.unregistered_drops: int = 0
         self.flows_evicted_ttl: int = 0
 
@@ -79,11 +83,41 @@ class NfvProxyDaemon:
         self.ctrl_sock: Optional[socket.socket] = None
 
     def handle_control_message(self, payload: dict, now_ts: Optional[float] = None):
-        """Xử lý lệnh UPSERT_FLOW / DELETE_FLOW gửi từ controller.py qua UDP :6656."""
+        """Xử lý lệnh UPSERT_FLOW / DELETE_FLOW / SYNC_HOST_PORTS / SYNC_WEIGHT_TABLE qua UDP :6656."""
         if not isinstance(payload, dict):
             return
         ts = time.time() if now_ts is None else float(now_ts)
         cmd = str(payload.get("cmd", "")).upper()
+
+        if cmd == "SYNC_HOST_PORTS":
+            raw_hosts = payload.get("hosts") or {}
+            ip_to_port = {}
+            for ip, info in raw_hosts.items():
+                if isinstance(info, dict):
+                    d_id = int(info.get("dpid", 0) or 0)
+                    h_pt = int(info.get("port", 0) or 0)
+                    if d_id > 0 and h_pt > 0:
+                        self.host_dpid_port_map[str(ip)] = (d_id, h_pt)
+                        ip_to_port[str(ip)] = h_pt
+            if ip_to_port:
+                self.reassembler.sync_host_ports(ip_to_port, allow_fallback=bool(payload.get("allow_fallback", True)))
+            return
+
+        if cmd == "SYNC_WEIGHT_TABLE":
+            self.proactive_table_version = int(payload.get("table_version_id", self.proactive_table_version + 1))
+            entries = payload.get("entries") or {}
+            for pair_str, ent in entries.items():
+                try:
+                    s_d, d_d = (int(x) for x in str(pair_str).split(":", 1))
+                except Exception:
+                    continue
+                if isinstance(ent, dict):
+                    uw = {int(k): float(v) for k, v in (ent.get("uplink_weights") or {}).items() if str(k).isdigit()}
+                    bv = {int(k): int(v) for k, v in (ent.get("branch_vids") or {}).items() if str(k).isdigit()}
+                    if uw:
+                        self.proactive_weight_table[(s_d, d_d)] = {"uplink_weights": uw, "branch_vids": bv}
+            return
+
         ft = payload.get("five_tuple") or {}
         src_ip = ft.get("src_ip")
         dst_ip = ft.get("dst_ip")
@@ -115,13 +149,21 @@ class NfvProxyDaemon:
 
         raw_weights = payload.get("uplink_weights") or {}
         port_weights = {int(k): float(v) for k, v in raw_weights.items() if str(k).isdigit()}
+        raw_vids = payload.get("branch_vids") or {}
+        branch_vids = {int(k): int(v) for k, v in raw_vids.items() if str(k).isdigit() and int(v) > 0}
         dst_host_port = int(payload.get("dst_host_port", 0))
 
         if src_dpid > 0:
             self.flow_roles[(src_dpid, fk)] = "INGRESS"
             self.flow_last_seen[(src_dpid, fk)] = ts
             if port_weights:
-                self.slicer.upsert_flow_weights(fk, port_weights, now_ts=ts)
+                self.slicer.upsert_flow_weights(
+                    fk,
+                    port_weights,
+                    now_ts=ts,
+                    branch_vids=branch_vids if branch_vids else None,
+                    pair_key=(src_dpid, dst_dpid) if dst_dpid > 0 else None,
+                )
         if dst_dpid > 0 and dst_host_port > 0:
             self.flow_roles[(dst_dpid, fk)] = "EGRESS"
             self.flow_last_seen[(dst_dpid, fk)] = ts
@@ -177,6 +219,34 @@ class NfvProxyDaemon:
             self.flow_last_seen[role_key] = ts
             res = self.slicer.process_packet(pkt, now_ts=ts)
             return [res[0]] if res is not None else []
+        # TTS #6/#11: Make-Before-Break 0ms khi bảng SYNC_HOST_PORTS / SYNC_WEIGHT_TABLE đã nạp trước
+        if self.reassembler.allow_host_fallback:
+            dst_info = self.host_dpid_port_map.get(pkt.dst_ip)
+            src_info = self.host_dpid_port_map.get(pkt.src_ip)
+            if dst_info is not None and dst_info[0] == dpid:
+                self.flow_roles[role_key] = "EGRESS"
+                self.flow_last_seen[role_key] = ts
+                self.reassembler.register_flow(pkt.flow_key, dst_info[1], now_ts=ts)
+                # Carbon P0-3: Gán luôn egress_flow_iface để watchdog 4ms _flush_timeouts() không drop gói OOO!
+                for iface in self.interfaces:
+                    if _extract_dpid_from_iface(iface, -1) == dpid:
+                        self.egress_flow_iface[pkt.flow_key] = iface
+                        break
+                return self.reassembler.process_packet(pkt, now_ts=ts)
+            if src_info is not None and src_info[0] == dpid and dst_info is not None:
+                p_ent = self.proactive_weight_table.get((dpid, dst_info[0]))
+                if p_ent:
+                    self.flow_roles[role_key] = "INGRESS"
+                    self.flow_last_seen[role_key] = ts
+                    self.slicer.upsert_flow_weights(
+                        pkt.flow_key,
+                        p_ent["uplink_weights"],
+                        now_ts=ts,
+                        branch_vids=p_ent.get("branch_vids"),
+                        pair_key=(dpid, dst_info[0]),
+                    )
+                    res = self.slicer.process_packet(pkt, now_ts=ts)
+                    return [res[0]] if res is not None else []
         # Phòng vệ chống bounce-back loop (P0.2.2): không gán bừa INGRESS VLAN khi role chưa đăng ký
         self.unregistered_drops += 1
         return []

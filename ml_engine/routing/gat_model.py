@@ -89,16 +89,17 @@ class EdgeAwareGATLayer(nn.Module):
         if num_edges == 0:
             return self.norm(F.gelu(res_self + self.bias))
 
-        src = edge_index[0].long()
-        dst = edge_index[1].long()
+        src = edge_index[0] if edge_index.dtype == torch.long else edge_index[0].long()
+        dst = edge_index[1] if edge_index.dtype == torch.long else edge_index[1].long()
 
         e_proj = self.W_edge(edge_attr).view(num_edges, self.num_heads, self.out_dim_per_head)
 
         # Logit chú ý e_ij = LeakyReLU(a_src^T h_i + a_dst^T h_j + a_edge^T e_ij) / sqrt(d)
-        score_src = (h_proj[src] * self.att_src.unsqueeze(0)).sum(dim=-1)   # [E, H]
-        score_dst = (h_proj[dst] * self.att_dst.unsqueeze(0)).sum(dim=-1)   # [E, H]
-        score_edge = (e_proj * self.att_edge.unsqueeze(0)).sum(dim=-1)      # [E, H]
-        logits = self.leaky_relu(score_src + score_dst + score_edge) / math.sqrt(self.out_dim_per_head)
+        # Tính trước trên [N, H] rồi lập chỉ mục [src]/[dst] thay vì tạo 2 tensor trung gian [E, H, D_h] (bảo toàn 100% giá trị số học)
+        score_src_n = (h_proj * self.att_src).sum(dim=-1)          # [N, H]
+        score_dst_n = (h_proj * self.att_dst).sum(dim=-1)          # [N, H]
+        score_edge = (e_proj * self.att_edge).sum(dim=-1)          # [E, H]
+        logits = self.leaky_relu(score_src_n[src] + score_dst_n[dst] + score_edge) * (1.0 / math.sqrt(self.out_dim_per_head))
 
         # Scatter-Softmax ổn định số theo nút đích dst:
         # Khởi tạo max theo nút đích để tránh exp overflow
@@ -110,7 +111,8 @@ class EdgeAwareGATLayer(nn.Module):
         sum_exp = x.new_zeros((num_nodes, self.num_heads))
         sum_exp.index_add_(0, dst, exp_logits)
         alpha = exp_logits / (sum_exp[dst] + 1e-9)  # [E, H]
-        alpha = self.dropout(alpha)
+        if self.training:
+            alpha = self.dropout(alpha)
 
         # Tổng hợp thông điệp cạnh lân cận về nút đích (kết hợp thông tin cả nút nguồn & cạnh)
         msg = (h_proj[src] + 0.5 * e_proj) * alpha.unsqueeze(-1)  # [E, H, D_h]

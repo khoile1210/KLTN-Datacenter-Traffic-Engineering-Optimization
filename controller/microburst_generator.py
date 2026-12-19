@@ -497,7 +497,9 @@ def parse_duration_arg(val):
         return None
     val_str = str(val).strip().lower()
     try:
-        if val_str.endswith("h"):
+        if val_str.endswith("ms"):
+            return float(val_str[:-2]) / 1000.0
+        elif val_str.endswith("h"):
             return float(val_str[:-1]) * 3600.0
         elif val_str.endswith("m"):
             return float(val_str[:-1]) * 60.0
@@ -554,7 +556,12 @@ def main():
     parser.add_argument("--maxinterval", "--max-interval", type=parse_duration_arg, default=None,
                         help="Khoảng thời gian ngẫu nhiên tối đa giữa các đợt burst (ví dụ: 30s, 15, 1m).")
     parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="Đường dẫn file cấu hình traffic_config.json")
+    parser.add_argument("--seed", type=int, default=None, help="Seed ngẫu nhiên cố định để tái lập chính xác chuỗi microburst khi so sánh A/B")
     args = parser.parse_args()
+
+    if args.seed is not None:
+        random.seed(int(args.seed))
+        print(f"[*] Microburst Generator: Đã cố định seed ngẫu nhiên = {args.seed}")
 
     cfg = load_config(args.config)
     burst_min = cfg["burst_size_min_bytes"]

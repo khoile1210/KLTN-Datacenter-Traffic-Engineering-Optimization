@@ -1,6 +1,6 @@
 {
-  "parameter_set_id": "TIERED_3CLASS_XAI_MINIMAL_1SE_13F",
-  "description": "XAI Profile 1: Minimal 1-SE (13f) — Tự động sinh từ xai_feature_selection.py (2026-12-10_09-34-47)",
+  "parameter_set_id": "TIERED_3CLASS_XAI_MINIMAL_1SE_12F",
+  "description": "XAI Profile 1: Minimal 1-SE Clean (12f = loại tail_finished_early trùng 100% fin_rst_seen)",
   "data_preprocessing": {
     "test_size": 0.2,
     "random_state": 42,
